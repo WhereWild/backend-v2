@@ -4,6 +4,7 @@
 
 import asyncio
 import csv
+import hmac
 import io
 import json
 import math
@@ -3310,6 +3311,81 @@ def _clear_temporal_versioned_caches() -> None:
 
 _STUDY_DIR = Path(os.environ.get("STUDY_DATA_DIR", "data/study"))
 _STUDY_MAX_BYTES = 16_384
+# Comma-separated access keys (the `k` in the study link). When set, the study
+# only accepts responses carrying one; when unset (local dev) nothing is checked.
+_STUDY_ACCESS_KEYS = [
+    k.strip() for k in os.environ.get("STUDY_ACCESS_KEYS", "").split(",") if k.strip()
+]
+_STUDY_PARTICIPANT_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def _study_key_ok(key: object) -> bool:
+    if not _STUDY_ACCESS_KEYS:
+        return True
+    if not isinstance(key, str):
+        return False
+    return any(hmac.compare_digest(key, valid) for valid in _STUDY_ACCESS_KEYS)
+
+
+_STUDY_VARIABLES = ("bio1", "bio12", "rsdsmean", "scdur", "cfvo")
+_study_assign_lock = threading.Lock()
+
+
+@app.post("/study/assign")
+@limiter.limit(_RATE_LIMIT_CHEAP)
+async def study_assign(request: Request) -> JSONResponse:
+    """Assign a participant to one study variable (between-subjects design).
+
+    Round-robin by fewest assigned so far, so every variable gets an equal share
+    in arrival order. Idempotent per participantId (a reload or retry returns the
+    same variable). Body is text/plain JSON like /study/responses:
+    {"participantId": ..., "accessKey": ...}.
+    """
+    raw = await request.body()
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Body must be JSON")
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Body must be a JSON object")
+    if not _study_key_ok(payload.get("accessKey")):
+        raise HTTPException(status_code=403, detail="Invalid study link")
+    participant_id = payload.get("participantId")
+    if not isinstance(participant_id, str) or not _STUDY_PARTICIPANT_ID.match(
+        participant_id
+    ):
+        raise HTTPException(status_code=400, detail="Invalid participantId")
+
+    def _assign() -> str:
+        path = _STUDY_DIR / "assignments.json"
+        with _study_assign_lock:
+            assignments: dict[str, str] = {}
+            if path.exists():
+                assignments = json.loads(path.read_text(encoding="utf-8"))
+            existing = assignments.get(participant_id)
+            if existing in _STUDY_VARIABLES:
+                return existing
+            counts = Counter(assignments.values())
+            variable = min(_STUDY_VARIABLES, key=lambda v: counts[v])
+            assignments[participant_id] = variable
+            _STUDY_DIR.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(assignments, separators=(",", ":")), encoding="utf-8")
+            tmp.replace(path)
+            return variable
+
+    variable = await run_in_threadpool(_assign)
+    return JSONResponse({"variable": variable})
+
+
+@app.get("/study/access")
+@limiter.limit(_RATE_LIMIT_CHEAP)
+async def study_access(request: Request, k: str = "") -> JSONResponse:
+    """Whether `k` is a valid study access key (lets the page refuse a bad link
+    up front instead of after the participant has done trials)."""
+    if not _study_key_ok(k):
+        raise HTTPException(status_code=403, detail="Invalid study link")
+    return JSONResponse({"ok": True})
 
 
 @app.post("/study/responses", status_code=201)
@@ -3331,6 +3407,13 @@ async def study_response(request: Request) -> JSONResponse:
         raise HTTPException(status_code=400, detail="Body must be JSON")
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="Body must be a JSON object")
+    if not _study_key_ok(payload.get("accessKey")):
+        raise HTTPException(status_code=403, detail="Invalid study link")
+    participant_id = payload.get("participantId")
+    if not isinstance(participant_id, str) or not _STUDY_PARTICIPANT_ID.match(
+        participant_id
+    ):
+        raise HTTPException(status_code=400, detail="Invalid participantId")
     record = {"received_at": datetime.now(UTC).isoformat(), **payload}
 
     def _append() -> None:

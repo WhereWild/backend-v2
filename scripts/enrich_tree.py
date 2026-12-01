@@ -722,6 +722,11 @@ def _finalize_enrichment(
 def _sample_batches(layers: list[dict], staging_dir: Path) -> None:
     """Stream the worklist and stage every batch's sampled values to staging_dir."""
     layer_ids = [layer["id"] for layer in layers]
+    catalog = load_catalog()
+    missing_roots = [r for r in CONFIG.taxonomy_roots if str(r) not in catalog]
+    if missing_roots:
+        # Otherwise the worklist is silently empty and every row goes unenriched.
+        raise RuntimeError(f"Unknown root taxon(s) {missing_roots}")
     batch_count = 0
     for batch in _iter_worklist_batches(layer_ids, CONFIG.taxonomy_roots, row_limit=ROW_LIMIT):
         if batch.num_rows == 0:

@@ -232,6 +232,16 @@ def test_worklist_batches_scopes_by_taxon_key_subtree(tmp_path):
     assert batches[0].column("catalogNumber").to_pylist() == ["obs1"]  # Fungi row excluded
 
 
+def test_sample_batches_raises_on_unknown_root(tmp_path, monkeypatch):
+    """An unknown root would otherwise yield an empty worklist and enrich nothing."""
+    monkeypatch.setattr(et.CONFIG, "taxonomy_roots", ("6", "P"))
+    with patch.object(et, "load_catalog", return_value=FAKE_CATALOG), \
+         patch.object(et, "_iter_worklist_batches") as iter_batches, \
+         pytest.raises(RuntimeError, match=r"\['P'\]"):
+        et._sample_batches([{"id": "bio1"}], tmp_path)
+    iter_batches.assert_not_called()
+
+
 def test_scope_taxon_keys_unknown_root(tmp_path):
     with patch.object(et, "load_catalog", return_value=FAKE_CATALOG):
         assert et._scope_taxon_keys("999") is None

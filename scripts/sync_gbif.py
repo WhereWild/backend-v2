@@ -19,6 +19,7 @@ one occurrence.txt/multimedia.txt) unchanged regardless of how many roots are
 configured.
 """
 
+import csv
 import json
 import os
 import shutil
@@ -41,7 +42,8 @@ INAT_DATASET_KEY = "50c9509d-22c7-4a22-a47d-8c48425ef4a7"
 # Catalogue of Life Extended Release — required on TAXON_KEY predicates since
 # taxonomy_roots entries are COL XR ids (e.g. "7HS"), not legacy numeric GBIF
 # Backbone keys. Without this, GBIF resolves TAXON_KEY against the obsolete
-# Backbone by default, where the value doesn't exist.
+# Backbone by default, where the value doesn't exist. Also required at the
+# top level of each download request — see _predicate_matches.
 COL_XR_CHECKLIST_KEY = "7ddf754f-d193-4cc9-b351-99906754a03b"
 
 CONFIG = load_config("global")
@@ -94,6 +96,12 @@ def _predicate_matches(request: dict, fmt: str, has_coordinate: bool) -> bool:
     (order-independent), same checklist, same HAS_COORDINATE presence.
     Ignores fields GBIF injects that we never set (e.g. matchCase)."""
     if request.get("format") != fmt:
+        return False
+    # Top-level checklistKey sets the taxonomy of the export's own key columns
+    # (kingdomKey, taxonKey, ...). GBIF defaults it to the Backbone when absent
+    # (as of late Nov 2026), even when the TAXON_KEY filter is COL XR — so an
+    # export without it is keyed by Backbone ids and must never be reused.
+    if request.get("checklistKey") != COL_XR_CHECKLIST_KEY:
         return False
     predicates = request.get("predicate", {}).get("predicates", [])
     taxon_pred = next((p for p in predicates if p.get("key") == "TAXON_KEY"), None)
@@ -184,6 +192,7 @@ def request_download(crawl_finished: str | None = None) -> str:
         "notificationAddresses": [GBIF_EMAIL],
         "sendNotification": True,
         "format": "SPECIES_LIST",
+        "checklistKey": COL_XR_CHECKLIST_KEY,
         "predicate": {
             "type": "and",
             "predicates": [
@@ -289,6 +298,33 @@ def extract(src_dir: Path | None = None, output_name: str = "species_list.csv") 
     print(f"Extracted to {d}/: {files}")
 
 
+def check_species_list_roots(csv_path: Path | None = None) -> None:
+    """Fail fast unless every configured root id appears in the species list's
+    taxon key columns (kingdomKey, familyKey, ...).
+
+    Catches an export keyed by a different taxonomy than CONFIG.taxonomy_roots
+    (real incident, Dec 2026: GBIF began defaulting export key columns to the
+    Backbone, so Plantae came out as "6" instead of "P"). Without this the
+    pipeline only failed hours later in enrich_temporal, after enrich_tree had
+    already silently skipped every row.
+    """
+    path = csv_path if csv_path is not None else CATALOG_DIR / "species_list.csv"
+    missing = {str(r) for r in CONFIG.taxonomy_roots}
+    with open(path, newline="", encoding="utf-8") as f:
+        reader = csv.DictReader(f, delimiter="\t")
+        key_cols = [c for c in (reader.fieldnames or []) if c.endswith("Key")]
+        for row in reader:
+            for col in key_cols:
+                missing.discard(row.get(col) or "")
+            if not missing:
+                return
+    raise RuntimeError(
+        f"Species list {path} has no taxon key matching configured roots "
+        f"{sorted(missing)} — the export is likely keyed by another taxonomy "
+        f"(check the download request's top-level checklistKey)."
+    )
+
+
 def _cleanup_occurrences_dir() -> None:
     """Delete everything in the occurrences dir except occurrence.txt and multimedia.txt."""
     if not OCCURRENCES_DIR.exists():
@@ -314,6 +350,7 @@ def request_occurrence_download(crawl_finished: str | None = None) -> str:
         "notificationAddresses": [GBIF_EMAIL],
         "sendNotification": True,
         "format": "DWCA",
+        "checklistKey": COL_XR_CHECKLIST_KEY,
         "predicate": {
             "type": "and",
             "predicates": [
@@ -382,6 +419,7 @@ def main() -> bool:
     gbif_meta = poll_until_ready(download_key)
     download_zip(gbif_meta["downloadLink"])
     extract()
+    check_species_list_roots()
 
     state["gbif_taxonomy"] = _download_state_entry(crawl_finished, download_key, gbif_meta)
     save_sync_state(state)

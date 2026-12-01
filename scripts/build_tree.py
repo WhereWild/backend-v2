@@ -1454,6 +1454,12 @@ def main() -> None:
         raise FileNotFoundError(f"Species list not found: {csv_path} — run sync_gbif first")
     print(f"Building catalog from {csv_path}...")
     catalog, combined_index = build_catalog(csv_path)
+    missing_roots = [r for r in CONFIG.taxonomy_roots if str(r) not in catalog]
+    if missing_roots:
+        raise RuntimeError(
+            f"Configured taxonomy roots {missing_roots} are missing from the built "
+            f"catalog — species_list.csv is keyed by a different taxonomy."
+        )
     payload: dict = {"catalog": catalog, "combined_name_index": combined_index}
     with open(CATALOG_PATH, "wb") as f:
         pickle.dump(payload, f, protocol=pickle.HIGHEST_PROTOCOL)

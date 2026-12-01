@@ -300,6 +300,7 @@ def test_build_catalog_path_structure(tmp_path):
 # --- main ---
 
 def test_main_writes_pickle(tmp_path, monkeypatch):
+    monkeypatch.setattr(build_tree.CONFIG, "taxonomy_roots", ("6",))
     monkeypatch.setattr(build_tree, "CATALOG_DIR", tmp_path)
     monkeypatch.setattr(build_tree, "CATALOG_PATH", tmp_path / "taxon_catalog.pkl")
     monkeypatch.setattr(build_tree, "fetch_inat_dwca", lambda: b"")
@@ -323,6 +324,17 @@ def test_main_writes_pickle(tmp_path, monkeypatch):
     payload = pickle.loads(pkl.read_bytes())
     assert "catalog" in payload
     assert "combined_name_index" in payload
+
+
+def test_main_raises_when_root_missing_from_catalog(tmp_path, monkeypatch):
+    """A species list keyed by another taxonomy must fail before anything is written."""
+    monkeypatch.setattr(build_tree.CONFIG, "taxonomy_roots", ("P",))
+    monkeypatch.setattr(build_tree, "CATALOG_DIR", tmp_path)
+    monkeypatch.setattr(build_tree, "CATALOG_PATH", tmp_path / "taxon_catalog.pkl")
+    _make_csv([SPECIES_ROW], tmp_path)
+    with pytest.raises(RuntimeError, match=r"\['P'\]"):
+        build_tree.main()
+    assert not (tmp_path / "taxon_catalog.pkl").exists()
 
 
 def test_main_missing_csv(tmp_path, monkeypatch):

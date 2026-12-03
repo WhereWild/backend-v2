@@ -45,7 +45,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from config.config import load_config
-from scripts.build_tree import _is_usable_license, _normalize_license_url, clean_name
+from scripts.build_tree import _is_usable_license, _normalize_license_url, clean_name, name_rank
 from util.gis import hilbert_index
 from util.taxa import load_catalog, load_name_index, normalize_name
 
@@ -275,6 +275,38 @@ def _build_catalog_number_index() -> None:
     tmp_dest.replace(dest)
 
 
+# Share of name-routable occurrence rows (leaf rank, coordinates, catalog
+# number, scientific name) that may be dropped before populate aborts.
+# Ambiguous = name maps to >1 catalog taxon; the Dec 2026 GBIF synonym-rank
+# change silently dropped ~10M rows (~15%) this way. Unmatched = name not in
+# the catalog at all; that baseline wasn't measured yet, so its limit is a
+# loose guess meant only to catch wholesale breakage.
+MAX_AMBIGUOUS_FRACTION = 0.005
+MAX_UNMATCHED_FRACTION = 0.10
+
+
+def check_routing_losses(written: int, unmatched: int, ambiguous: int) -> None:
+    total = written + unmatched + ambiguous
+    if not total:
+        return
+    amb, unm = ambiguous / total, unmatched / total
+    print(
+        f"  Routing: {written:,} written, {unmatched:,} unmatched ({unm:.2%}), "
+        f"{ambiguous:,} ambiguous ({amb:.2%}) of {total:,} routable rows",
+        flush=True,
+    )
+    problems = []
+    if amb > MAX_AMBIGUOUS_FRACTION:
+        problems.append(f"{ambiguous:,} rows ({amb:.2%}) matched >1 catalog taxon by name (limit {MAX_AMBIGUOUS_FRACTION:.2%})")
+    if unm > MAX_UNMATCHED_FRACTION:
+        problems.append(f"{unmatched:,} rows ({unm:.2%}) matched no catalog taxon (limit {MAX_UNMATCHED_FRACTION:.2%})")
+    if problems:
+        raise RuntimeError(
+            "populate_tree would drop too many occurrences: " + "; ".join(problems)
+            + ". Likely a GBIF export format change; previous occurrences.parquet left untouched."
+        )
+
+
 def main() -> None:
     catalog = load_catalog()
     # Keyed by normalize_name'd scientific name (accepted + synonym names,
@@ -287,6 +319,8 @@ def main() -> None:
 
     rows_read = 0
     rows_written = 0
+    skipped_unmatched = 0
+    skipped_ambiguous = 0
     buffer: list[dict] = []
     writer_holder: dict = {}
     tmp_path = OCCURRENCES_FILE.parent / ".occurrences_unsorted.tmp.parquet"
@@ -298,7 +332,8 @@ def main() -> None:
             if rows_read % 1_000_000 == 0:  # pragma: no cover
                 print(f"  {rows_read:,} rows read, {rows_written:,} written...", flush=True)
 
-            rank = (row.get("taxonRank") or "").strip()
+            # Normalized from the name itself, as in build_catalog — see name_rank.
+            rank = name_rank((row.get("scientificName") or "").strip(), (row.get("taxonRank") or "").strip())
             if rank not in CONFIG.leaf_rank_set:
                 continue
 
@@ -322,11 +357,16 @@ def main() -> None:
             matches = name_index.get(name_key)
             # Skip unmatched and ambiguous (homonym) names rather than guess —
             # same conservative behavior as the old "taxon is None" skip.
-            if not matches or len(matches) != 1:
+            if not matches:
+                skipped_unmatched += 1
+                continue
+            if len(matches) != 1:
+                skipped_ambiguous += 1
                 continue
 
             taxon = catalog.get(matches[0])
             if taxon is None:
+                skipped_unmatched += 1
                 continue
 
             uncertainty_raw = (row.get("coordinateUncertaintyInMeters") or "").strip()
@@ -369,6 +409,13 @@ def main() -> None:
         writer.close()
 
     print(f"Done reading. {rows_read:,} rows read, {rows_written:,} written.")
+    try:
+        check_routing_losses(rows_written, skipped_unmatched, skipped_ambiguous)
+    except RuntimeError:
+        # Keep the previous occurrences.parquet and occurrence.txt so the
+        # stage can be rerun once the catalog is fixed.
+        tmp_path.unlink(missing_ok=True)
+        raise
 
     if rows_written:
         print("  Consolidating into occurrences.parquet...", flush=True)

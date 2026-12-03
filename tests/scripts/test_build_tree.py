@@ -1705,3 +1705,62 @@ def test_infer_species_inat_ids_no_infer_when_no_matched_children():
     dwca = _make_dwca_with_parents([])
     updated = build_tree.infer_species_inat_ids(catalog, dwca)
     assert updated == 0
+
+
+# --- name_rank / synonym rank normalization (Dec 2026 GBIF change) ---
+
+@pytest.mark.parametrize(("name", "reported", "expected"), [
+    ("Trifolium pratense var. pratense", "SPECIES", "VARIETY"),
+    ("Opuntia macrorhiza var. greenii (J.M.Coult.) Bulot", "SPECIES", "VARIETY"),
+    ("Ferocactus wislizeni subsp. herrerae (J.G.Ortega) Pilbeam", "SPECIES", "SUBSPECIES"),
+    ("Rosa canina f. dumalis", "SPECIES", "FORM"),
+    ("Opuntia tortispina Engelm. & J.M.Bigelow", "SUBSPECIES", "SPECIES"),
+    ("Opuntia tortispina", "VARIETY", "SPECIES"),
+    ("Erysimum × cheiri", "SUBSPECIES", "SPECIES"),
+    ("Opuntia macrorhiza Engelm.", "SPECIES", "SPECIES"),
+    ("Opuntia fragilis subsp. novena", "SUBSPECIES", "SUBSPECIES"),
+    ("Opuntia", "GENUS", "GENUS"),
+])
+def test_name_rank(name, reported, expected):
+    assert build_tree.name_rank(name, reported) == expected
+
+
+def test_build_catalog_infra_synonym_reported_as_species_does_not_collide(tmp_path):
+    """A variety synonym exported with its accepted species' rank must stay a
+    distinct variety node, not a second "Opuntia_macrorhiza"."""
+    base = {
+        "kingdom": "Plantae", "kingdomKey": "P", "family": "Cactaceae", "familyKey": "7HS",
+        "genus": "Opuntia", "genusKey": "69B3", "species": "Opuntia macrorhiza", "speciesKey": "753MS",
+    }
+    accepted = {**base, "taxonRank": "SPECIES", "taxonKey": "753MS", "taxonomicStatus": "ACCEPTED",
+                "scientificName": "Opuntia macrorhiza Engelm."}
+    synonym = {**base, "taxonRank": "SPECIES", "taxonKey": "B2CWQ", "taxonomicStatus": "SYNONYM",
+               "scientificName": "Opuntia macrorhiza var. greenii (J.M.Coult.) Bulot"}
+    catalog, _ = build_tree.build_catalog(_make_csv([accepted, synonym], tmp_path))
+    assert catalog["753MS"]["scientific_name"] == "Opuntia_macrorhiza"
+    assert catalog["B2CWQ"]["scientific_name"] == "Opuntia_macrorhiza_var._greenii"
+    assert catalog["B2CWQ"]["rank"] == "VARIETY"
+    build_tree.check_leaf_name_collisions(catalog)
+
+
+def test_check_leaf_name_collisions_raises_over_limit(monkeypatch):
+    monkeypatch.setattr(build_tree, "MAX_LEAF_NAME_COLLISION_FRACTION", 0.1)
+    catalog = {
+        "A": {"rank": "SPECIES", "scientific_name": "Opuntia_macrorhiza"},
+        "B": {"rank": "SPECIES", "scientific_name": "Opuntia_macrorhiza"},
+        "C": {"rank": "SPECIES", "scientific_name": "Opuntia_humifusa"},
+        "G": {"rank": "GENUS", "scientific_name": "Opuntia"},
+    }
+    with pytest.raises(RuntimeError, match="opuntia macrorhiza"):
+        build_tree.check_leaf_name_collisions(catalog)
+
+
+@pytest.mark.parametrize(("name", "reported", "expected"), [
+    ("Puccinia liberta F. Kern", "SPECIES", "SPECIES"),
+    ("Mentha × piperita var. piperita", "VARIETY", "VARIETY"),
+    ("Mentha × piperita var. citrata", "SPECIES", "VARIETY"),
+    ("Mentha × piperita L.", "SUBSPECIES", "SPECIES"),
+    ("Plantago monanthos d'Urv.", "SUBSPECIES", "SPECIES"),
+])
+def test_name_rank_author_initials_and_hybrids(name, reported, expected):
+    assert build_tree.name_rank(name, reported) == expected

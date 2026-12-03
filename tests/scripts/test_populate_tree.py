@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import pyarrow as pa
 import pyarrow.parquet as pq
+import pytest
 
 import scripts.populate_tree as pt
 
@@ -498,3 +499,19 @@ def test_main_does_not_dedupe_duplicate_catalog_number(tmp_path):
     out_rows = _read_rows(occurrences_file)
     assert len(out_rows) == 2
     assert {r["catalogNumber"] for r in out_rows} == {"shared"}
+
+
+# --- routing loss checks ---
+
+def test_check_routing_losses_passes_within_limits():
+    pt.check_routing_losses(written=10_000, unmatched=100, ambiguous=10)
+
+
+def test_check_routing_losses_raises_on_ambiguous():
+    with pytest.raises(RuntimeError, match="matched >1 catalog taxon"):
+        pt.check_routing_losses(written=850, unmatched=0, ambiguous=150)
+
+
+def test_check_routing_losses_raises_on_unmatched():
+    with pytest.raises(RuntimeError, match="matched no catalog taxon"):
+        pt.check_routing_losses(written=500, unmatched=500, ambiguous=0)

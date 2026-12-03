@@ -122,6 +122,58 @@ def normalize_name(value: str) -> str:
     return " ".join(cleaned.split())
 
 
+_MARKER_RANKS = {
+    "var.": "VARIETY",
+    "nothovar.": "VARIETY",
+    "subsp.": "SUBSPECIES",
+    "nothosubsp.": "SUBSPECIES",
+    "ssp.": "SUBSPECIES",
+    "f.": "FORM",
+    "forma": "FORM",
+}
+
+
+def name_rank(name: str, reported_rank: str) -> str:
+    """The rank a scientific name actually has, from its infraspecific marker.
+
+    Since Dec 2026 GBIF exports requested with a top-level checklistKey report
+    a SYNONYM row's taxonRank as its *accepted* taxon's rank, not its own:
+    "Trifolium pratense var. pratense" (synonym of the species) comes out as
+    SPECIES, and "Opuntia tortispina" (synonym of a subspecies) as SUBSPECIES.
+    clean_name then truncates the variety to a binomial that collides with
+    the real species, the name index turns ambiguous, and populate_tree drops
+    every occurrence of that species. Leaf ranks are always recoverable from
+    the botanical name itself, so trust the name over the reported rank.
+    """
+    if reported_rank != CONFIG.species_rank and reported_rank not in CONFIG.subspecies_equivalents:
+        return reported_rank
+    parts = (name or "").split()
+    # Hybrids carry an extra token: "Mentha × piperita var. piperita".
+    epithet_end = 3 if len(parts) >= 3 and parts[1] == HYBRID_MARKER else 2
+    # Case-sensitive on purpose: rank markers are always lowercase, while an
+    # author initial right after the binomial ("Puccinia liberta F. Kern") isn't.
+    marker = parts[epithet_end] if len(parts) > epithet_end + 1 else ""
+    if marker in _MARKER_RANKS:
+        return _MARKER_RANKS[marker]
+    if reported_rank in CONFIG.subspecies_equivalents and len(parts) >= 2:
+        # No marker: an infra rank is only plausible for a bare lowercase
+        # epithet after the binomial ("Genus species epithet"); a binomial
+        # followed by an author ("Opuntia tortispina Engelm.") is a species.
+        nxt = parts[epithet_end] if len(parts) > epithet_end else ""
+        if not (nxt[:1].islower() and nxt.replace("-", "").isalpha()):  # "d'Urv." is an author
+            return CONFIG.species_rank
+    return reported_rank
+
+
+def _with_name_rank(row: dict) -> dict:
+    """Species-list row with taxonRank replaced by name_rank (see there)."""
+    rank = row.get("taxonRank") or ""
+    fixed = name_rank(row.get("scientificName") or "", rank)
+    if fixed != rank:
+        row = {**row, "taxonRank": fixed, "reportedTaxonRank": rank}
+    return row
+
+
 def clean_name(name: str, rank: str) -> str:
     if not name:
         return ""
@@ -151,6 +203,7 @@ def _collect_genus_synonymy(csv_path: Path) -> dict[str, set[str]]:
     genus_synonym_map: dict[str, set[str]] = defaultdict(set)
     with open(csv_path, newline="", encoding="utf-8") as f:
         for row in csv.DictReader(f, delimiter=TSV_DELIMITER):
+            row = _with_name_rank(row)
             if not _csv_row_filters(row):
                 continue
             if row["taxonRank"] != CONFIG.species_rank:
@@ -207,6 +260,7 @@ def build_catalog(csv_path: Path) -> tuple[dict, dict]:
     with open(csv_path, newline="", encoding="utf-8") as f:
         reader = csv.DictReader(f, delimiter=TSV_DELIMITER)
         for row in reader:
+            row = _with_name_rank(row)
             if not _csv_row_filters(row):
                 continue
 
@@ -333,6 +387,35 @@ def build_catalog(csv_path: Path) -> tuple[dict, dict]:
 # ---------------------------------------------------------------------------
 # iNat DWC-A download (shared by Phases 2 and 3)
 # ---------------------------------------------------------------------------
+
+# Distinct leaf taxa sharing one scientific name make that name ambiguous in
+# the name index, and populate_tree drops every occurrence filed under it.
+# Healthy exports sit around 0.02-0.03% (Nov 2026: 63, Dec 2026 fixed: 43);
+# the Dec 2026 synonym-rank change pushed it to 1.29% (2,561 names, ~10M
+# occurrences lost) before name_rank existed.
+MAX_LEAF_NAME_COLLISION_FRACTION = 0.0025
+
+
+def check_leaf_name_collisions(catalog: dict) -> None:
+    """Abort before the catalog is written if too many leaf taxa share a name."""
+    leaf_ranks = CONFIG.leaf_rank_set
+    by_name: defaultdict[str, list[str]] = defaultdict(list)
+    for key, taxon in catalog.items():
+        if taxon.get("rank") in leaf_ranks:
+            by_name[normalize_name(taxon.get("scientific_name") or "")].append(key)
+    leaves = sum(len(v) for v in by_name.values())
+    dupes = {name: keys for name, keys in by_name.items() if name and len(keys) > 1}
+    fraction = len(dupes) / leaves if leaves else 0.0
+    print(f"[catalog] {len(dupes):,} leaf names shared by >1 taxon ({fraction:.3%} of {leaves:,} leaves)")
+    if fraction > MAX_LEAF_NAME_COLLISION_FRACTION:
+        sample = ", ".join(f"{n} {k}" for n, k in list(dupes.items())[:10])
+        raise RuntimeError(
+            f"{len(dupes):,} leaf scientific names map to more than one taxon "
+            f"({fraction:.2%} > {MAX_LEAF_NAME_COLLISION_FRACTION:.2%}); their occurrences would be "
+            f"dropped as ambiguous. Likely a GBIF export format change (check taxonRank vs "
+            f"scientificName in species_list.csv). Examples: {sample}"
+        )
+
 
 def _dwca_zip_is_valid(path: Path) -> bool:
     """True if `path` is a readable zip with an uncorrupted INAT_TAXA_FILENAME.
@@ -1280,7 +1363,7 @@ def _build_gbif_to_taxon(
             sci_name = (row.get("scientificName") or "").strip()
             if not sci_name:
                 continue
-            rank = (row.get("taxonRank") or "").strip()
+            rank = name_rank(sci_name, (row.get("taxonRank") or "").strip())
             name_key = normalize_name(clean_name(sci_name, rank))
             matches = name_index.get(name_key)
             # Skip unmatched and ambiguous (homonym) names rather than guess.
@@ -1460,6 +1543,7 @@ def main() -> None:
             f"Configured taxonomy roots {missing_roots} are missing from the built "
             f"catalog — species_list.csv is keyed by a different taxonomy."
         )
+    check_leaf_name_collisions(catalog)
     payload: dict = {"catalog": catalog, "combined_name_index": combined_index}
     with open(CATALOG_PATH, "wb") as f:
         pickle.dump(payload, f, protocol=pickle.HIGHEST_PROTOCOL)

@@ -390,12 +390,20 @@ def test_main_skips_invalid_coords(tmp_path):
     assert _read_rows(occurrences_file) == []
 
 
-def test_main_skips_unknown_taxon(tmp_path):
+@pytest.fixture
+def no_drop_limits():
+    """Single-row runs are 100% dropped; lift the abort to test the per-row skip."""
+    with patch.object(pt, "MAX_UNMATCHED_FRACTION", 1.0), \
+         patch.object(pt, "MAX_AMBIGUOUS_FRACTION", 1.0):
+        yield
+
+
+def test_main_skips_unknown_taxon(tmp_path, no_drop_limits):
     occurrences_file = _run_main(_make_tsv([{"scientificName": "Nonexistus fakeus"}]), tmp_path)
     assert _read_rows(occurrences_file) == []
 
 
-def test_main_skips_ambiguous_homonym(tmp_path):
+def test_main_skips_ambiguous_homonym(tmp_path, no_drop_limits):
     # "homonymia ambigua" maps to two taxon_keys in NAME_INDEX — should be
     # skipped rather than guessing which one is meant.
     occurrences_file = _run_main(_make_tsv([{"scientificName": "Homonymia ambigua"}]), tmp_path)

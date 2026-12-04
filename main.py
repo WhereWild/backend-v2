@@ -3327,7 +3327,7 @@ def _study_key_ok(key: object) -> bool:
     return any(hmac.compare_digest(key, valid) for valid in _STUDY_ACCESS_KEYS)
 
 
-_STUDY_VARIABLES = ("bio1", "bio12", "rsdsmean", "scdur", "cfvo")
+_STUDY_VARIABLES = ("bio1", "rsdsmean")
 _study_assign_lock = threading.Lock()
 
 

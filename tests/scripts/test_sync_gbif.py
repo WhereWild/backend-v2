@@ -109,6 +109,7 @@ def test_save_sync_state():
 def _species_list_request(values=("7HS", "CXQ")):
     return {
         "format": "SPECIES_LIST",
+        "checklistKey": sync_gbif.COL_XR_CHECKLIST_KEY,
         "predicate": {
             "type": "and",
             "predicates": [
@@ -160,6 +161,14 @@ def test_predicate_matches_false_wrong_checklist(monkeypatch):
     monkeypatch.setattr(sync_gbif.CONFIG, "taxonomy_roots", ("7HS", "CXQ"))
     req = _species_list_request()
     req["predicate"]["predicates"][1]["checklistKey"] = "some-other-checklist"
+    assert not sync_gbif._predicate_matches(req, "SPECIES_LIST", has_coordinate=False)
+
+
+def test_predicate_matches_false_missing_top_level_checklist(monkeypatch):
+    """GBIF keys the export by the Backbone when the top-level checklistKey is absent."""
+    monkeypatch.setattr(sync_gbif.CONFIG, "taxonomy_roots", ("7HS", "CXQ"))
+    req = _species_list_request()
+    del req["checklistKey"]
     assert not sync_gbif._predicate_matches(req, "SPECIES_LIST", has_coordinate=False)
 
 
@@ -338,6 +347,43 @@ def test_download_zip_custom_dest(tmp_path):
     assert dest.exists()  # mkdir should have been called
 
 
+# --- check_species_list_roots ---
+
+def _write_species_list(path, rows):
+    header = "taxonKey\tkingdomKey\tfamilyKey\tscientificName"
+    path.write_text("\n".join([header, *("\t".join(r) for r in rows)]) + "\n")
+
+
+def test_check_species_list_roots_passes_when_all_roots_present(tmp_path, monkeypatch):
+    monkeypatch.setattr(sync_gbif.CONFIG, "taxonomy_roots", ("P", "F"))
+    csv_path = tmp_path / "species_list.csv"
+    _write_species_list(csv_path, [("A1", "P", "X1", "Quercus alba"), ("B2", "F", "X2", "Amanita muscaria")])
+    sync_gbif.check_species_list_roots(csv_path)
+
+
+def test_check_species_list_roots_matches_non_kingdom_root(tmp_path, monkeypatch):
+    monkeypatch.setattr(sync_gbif.CONFIG, "taxonomy_roots", ("X1",))
+    csv_path = tmp_path / "species_list.csv"
+    _write_species_list(csv_path, [("A1", "P", "X1", "Quercus alba")])
+    sync_gbif.check_species_list_roots(csv_path)
+
+
+def test_check_species_list_roots_raises_on_backbone_keys(tmp_path, monkeypatch):
+    monkeypatch.setattr(sync_gbif.CONFIG, "taxonomy_roots", ("P", "F"))
+    csv_path = tmp_path / "species_list.csv"
+    _write_species_list(csv_path, [("2923970", "6", "123", "Quercus alba"), ("555", "5", "456", "Amanita muscaria")])
+    with pytest.raises(RuntimeError, match="checklistKey"):
+        sync_gbif.check_species_list_roots(csv_path)
+
+
+def test_check_species_list_roots_raises_when_one_root_missing(tmp_path, monkeypatch):
+    monkeypatch.setattr(sync_gbif.CONFIG, "taxonomy_roots", ("P", "F"))
+    csv_path = tmp_path / "species_list.csv"
+    _write_species_list(csv_path, [("A1", "P", "X1", "Quercus alba")])
+    with pytest.raises(RuntimeError, match=r"\['F'\]"):
+        sync_gbif.check_species_list_roots(csv_path)
+
+
 # --- extract ---
 
 def test_extract():
@@ -457,7 +503,8 @@ def test_main_new_crawl(httpx_mock: HTTPXMock):
     with patch("scripts.sync_gbif._find_existing_download", return_value=None), \
          patch("scripts.sync_gbif.poll_until_ready", return_value=GBIF_META), \
          patch("scripts.sync_gbif.download_zip"), \
-         patch("scripts.sync_gbif.extract"):
+         patch("scripts.sync_gbif.extract"), \
+         patch("scripts.sync_gbif.check_species_list_roots"):
         result = sync_gbif.main()
 
     assert result is True

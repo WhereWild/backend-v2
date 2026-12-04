@@ -232,6 +232,16 @@ def test_worklist_batches_scopes_by_taxon_key_subtree(tmp_path):
     assert batches[0].column("catalogNumber").to_pylist() == ["obs1"]  # Fungi row excluded
 
 
+def test_sample_batches_raises_on_unknown_root(tmp_path, monkeypatch):
+    """An unknown root would otherwise yield an empty worklist and enrich nothing."""
+    monkeypatch.setattr(et.CONFIG, "taxonomy_roots", ("6", "P"))
+    with patch.object(et, "load_catalog", return_value=FAKE_CATALOG), \
+         patch.object(et, "_iter_worklist_batches") as iter_batches, \
+         pytest.raises(RuntimeError, match=r"\['P'\]"):
+        et._sample_batches([{"id": "bio1"}], tmp_path)
+    iter_batches.assert_not_called()
+
+
 def test_scope_taxon_keys_unknown_root(tmp_path):
     with patch.object(et, "load_catalog", return_value=FAKE_CATALOG):
         assert et._scope_taxon_keys("999") is None
@@ -562,8 +572,13 @@ def test_finalize_enrichment_in_spawned_child_uses_explicit_paths(tmp_path):
 
 @pytest.fixture
 def in_process_phases():
-    """Run main()'s phases in-process — a spawned child wouldn't see the mocks."""
-    with patch.object(et, "run_isolated", side_effect=lambda target, *args: target(*args)) as m:
+    """Run main()'s phases in-process — a spawned child wouldn't see the mocks.
+
+    Also roots the run at FAKE_CATALOG's kingdom so _sample_batches' root check passes.
+    """
+    with patch.object(et, "run_isolated", side_effect=lambda target, *args: target(*args)) as m, \
+         patch.object(et.CONFIG, "taxonomy_roots", ("6",)), \
+         patch.object(et, "load_catalog", return_value=FAKE_CATALOG):
         yield m
 
 
@@ -587,7 +602,7 @@ def test_main_nothing_to_do(tmp_path, capsys, in_process_phases):
     with patch.object(et, "CATALOG_PATH", cat_path), \
          patch.object(et, "OCCURRENCES_FILE", tmp_path / "occurrences.parquet"), \
          patch.object(et, "STAGING_DIR", tmp_path / "staging"), \
-         patch.object(et, "load_catalog", return_value={}):
+         patch.object(et, "_iter_worklist_batches", return_value=iter([])):
         et.main()
     out = capsys.readouterr().out
     assert "Completed" in out

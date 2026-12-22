@@ -126,3 +126,11 @@ def test_run_rankings_isolates_pass_then_finalize(monkeypatch):
     pt.run_rankings()
     staging = pt._rankings_staging_dir()
     assert calls == [(pt._compute_rankings, (staging,)), (pt._finalize_rankings, (staging,))]
+
+
+def test_chunks_keep_file_order_and_cover_every_taxon():
+    taxa = [{"taxon_key": str(i)} for i in range(1003)]
+    chunks = pt._chunks(taxa, workers=4)
+    assert [t for chunk in chunks for t in chunk] == taxa
+    assert max(map(len, chunks)) <= pt._STATS_CHUNK_TAXA
+    assert len(pt._chunks(taxa[:3], workers=8)) == 3

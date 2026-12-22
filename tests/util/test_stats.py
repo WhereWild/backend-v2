@@ -96,6 +96,15 @@ def _patch_catalog(monkeypatch):
     monkeypatch.setattr(st, "load_catalog", lambda: _ALL_TAXA_CATALOG)
 
 
+@pytest.fixture(autouse=True)
+def _tree_root(tmp_path, monkeypatch):
+    monkeypatch.setattr(st, "TREE_ROOT", tmp_path / "tree")
+
+
+def _process_leaf(taxon: dict, target, layer_meta: dict) -> None:
+    st.compute_taxon_stats(taxon, list(layer_meta.values()), target, layer_meta=layer_meta)
+
+
 # ---------------------------------------------------------------------------
 # _layer_value_type
 # ---------------------------------------------------------------------------
@@ -130,26 +139,6 @@ def test_filter_df_missing_columns_ok():
     df = pd.DataFrame({"x": [1, 2, 3]})
     result = st._filter_df(df)
     assert len(result) == 3
-
-
-# ---------------------------------------------------------------------------
-# _reservoir_update
-# ---------------------------------------------------------------------------
-
-def test_reservoir_fills_up_to_max():
-    reservoir, n = [], 0
-    vals = np.arange(100.0)
-    n = st._reservoir_update(reservoir, n, vals)
-    assert n == 100
-    assert len(reservoir) == 100
-
-
-def test_reservoir_caps_at_max_samples(monkeypatch):
-    monkeypatch.setattr(st, "_KDE_MAX_SAMPLES", 5)
-    reservoir, n = [], 0
-    n = st._reservoir_update(reservoir, n, np.arange(10.0))
-    assert len(reservoir) == 5
-    assert n == 10
 
 
 # ---------------------------------------------------------------------------
@@ -490,12 +479,12 @@ def test_preload_stats_occurrence_cache_groups_by_taxon_key(tmp_path, monkeypatc
     _write_occ_rows(occurrences_file, FAKE_TAXON, extra_cols={"bio1": [25.0] * 5}, n=5, offset=100)
     try:
         assert st.preload_stats_occurrence_cache({"bio1": _CONTINUOUS_LAYER}) is True
-        own = st._read_own_rows(_LEAF_TAXON["taxon_key"], columns=["bio1"])
-        assert own.num_rows == 20
-        other = st._read_own_rows(FAKE_TAXON["taxon_key"], columns=["bio1"])
-        assert other.num_rows == 5
-        missing = st._read_own_rows("no-such-taxon", columns=["bio1"])
-        assert missing.num_rows == 0
+        own = st._own_quality_rows(_LEAF_TAXON["taxon_key"], {"bio1": _CONTINUOUS_LAYER})
+        assert len(own) == 20
+        other = st._own_quality_rows(FAKE_TAXON["taxon_key"], {"bio1": _CONTINUOUS_LAYER})
+        assert len(other) == 5
+        missing = st._own_quality_rows("no-such-taxon", {"bio1": _CONTINUOUS_LAYER})
+        assert len(missing) == 0
     finally:
         st.clear_stats_occurrence_cache()
 
@@ -537,8 +526,8 @@ def test_preload_stats_occurrence_cache_spans_multiple_row_groups(tmp_path, monk
     assert pf.metadata.num_row_groups > 1
     try:
         assert st.preload_stats_occurrence_cache({"bio1": _CONTINUOUS_LAYER}) is True
-        result = st._read_own_rows(_LEAF_TAXON["taxon_key"], columns=["bio1"])
-        assert result.num_rows == n
+        result = st._own_quality_rows(_LEAF_TAXON["taxon_key"], {"bio1": _CONTINUOUS_LAYER})
+        assert len(result) == n
     finally:
         st.clear_stats_occurrence_cache()
 
@@ -552,8 +541,8 @@ def test_clear_stats_occurrence_cache_restores_query_path(tmp_path, monkeypatch)
     st.clear_stats_occurrence_cache()
     assert st._stats_rg_bounds is None
     # Falls back to the real per-query path correctly, not just "doesn't crash".
-    table = st._read_own_rows(_LEAF_TAXON["taxon_key"], columns=["bio1"])
-    assert table.num_rows == 20
+    table = st._own_quality_rows(_LEAF_TAXON["taxon_key"], {"bio1": _CONTINUOUS_LAYER})
+    assert len(table) == 20
 
 
 def test_process_leaf_same_result_with_and_without_cache(tmp_path, monkeypatch):
@@ -565,13 +554,13 @@ def test_process_leaf_same_result_with_and_without_cache(tmp_path, monkeypatch):
     _write_occ_rows(occurrences_file, _LEAF_TAXON, extra_cols={"bio1": bio1_vals})
 
     uncached_dir = tmp_path / "uncached"
-    st._process_leaf(_LEAF_TAXON, st._DirStatsTarget(uncached_dir), {"bio1": _CONTINUOUS_LAYER})
+    _process_leaf(_LEAF_TAXON, st._DirStatsTarget(uncached_dir), {"bio1": _CONTINUOUS_LAYER})
     uncached = pd.read_parquet(uncached_dir / st.NUMERICAL_STATS_FILE)
 
     cached_dir = tmp_path / "cached"
     assert st.preload_stats_occurrence_cache({"bio1": _CONTINUOUS_LAYER}) is True
     try:
-        st._process_leaf(_LEAF_TAXON, st._DirStatsTarget(cached_dir), {"bio1": _CONTINUOUS_LAYER})
+        _process_leaf(_LEAF_TAXON, st._DirStatsTarget(cached_dir), {"bio1": _CONTINUOUS_LAYER})
     finally:
         st.clear_stats_occurrence_cache()
     cached = pd.read_parquet(cached_dir / st.NUMERICAL_STATS_FILE)
@@ -592,7 +581,7 @@ def test_process_leaf_continuous(tmp_path, monkeypatch):
     bio1_vals = list(np.linspace(10.0, 30.0, 20))
     _write_occ_rows(occurrences_file, _LEAF_TAXON, extra_cols={"bio1": bio1_vals})
     taxon_dir = tmp_path / "taxon_dir"
-    st._process_leaf(_LEAF_TAXON, st._DirStatsTarget(taxon_dir), {"bio1": _CONTINUOUS_LAYER})
+    _process_leaf(_LEAF_TAXON, st._DirStatsTarget(taxon_dir), {"bio1": _CONTINUOUS_LAYER})
     assert (taxon_dir / st.NUMERICAL_STATS_FILE).exists()
     assert (taxon_dir / st.DENSITY_FILE).exists()
     df = pd.read_parquet(taxon_dir / st.NUMERICAL_STATS_FILE)
@@ -607,7 +596,7 @@ def test_process_leaf_discrete(tmp_path, monkeypatch):
     vals = [42] * 10 + [43] * 5 + [44] * 5
     _write_occ_rows(occurrences_file, _LEAF_TAXON, extra_cols={"gsl": [float(v) for v in vals]})
     taxon_dir = tmp_path / "taxon_dir"
-    st._process_leaf(_LEAF_TAXON, st._DirStatsTarget(taxon_dir), {"gsl": _DISCRETE_LAYER})
+    _process_leaf(_LEAF_TAXON, st._DirStatsTarget(taxon_dir), {"gsl": _DISCRETE_LAYER})
     assert (taxon_dir / st.NUMERICAL_STATS_FILE).exists()
     assert (taxon_dir / st.DENSITY_FILE).exists()
     df = pd.read_parquet(taxon_dir / st.NUMERICAL_STATS_FILE)
@@ -626,7 +615,7 @@ def test_process_leaf_nominal(tmp_path, monkeypatch):
     monkeypatch.setattr(st, "OCCURRENCES_FILE", occurrences_file)
     _write_occ_rows(occurrences_file, _LEAF_TAXON, extra_cols={"kg2": [1.0] * 15 + [2.0] * 5})
     taxon_dir = tmp_path / "taxon_dir"
-    st._process_leaf(_LEAF_TAXON, st._DirStatsTarget(taxon_dir), {"kg2": _NOMINAL_LAYER})
+    _process_leaf(_LEAF_TAXON, st._DirStatsTarget(taxon_dir), {"kg2": _NOMINAL_LAYER})
     assert (taxon_dir / st.NOMINAL_STATS_FILE).exists()
     df = pd.read_parquet(taxon_dir / st.NOMINAL_STATS_FILE)
     metrics = dict(zip(df["metric"], df["value"]))
@@ -639,7 +628,7 @@ def test_process_leaf_nominal(tmp_path, monkeypatch):
 def test_process_leaf_no_occurrences_file(tmp_path, monkeypatch):
     monkeypatch.setattr(st, "OCCURRENCES_FILE", tmp_path / "nonexistent.parquet")
     taxon_dir = tmp_path / "taxon_dir"
-    st._process_leaf(_LEAF_TAXON, st._DirStatsTarget(taxon_dir), {"bio1": _CONTINUOUS_LAYER})
+    _process_leaf(_LEAF_TAXON, st._DirStatsTarget(taxon_dir), {"bio1": _CONTINUOUS_LAYER})
     assert not (taxon_dir / st.NUMERICAL_STATS_FILE).exists()
 
 
@@ -651,7 +640,7 @@ def test_process_leaf_empty_parquet(tmp_path, monkeypatch):
         "taxon_key": pa.array([], type=pa.string()),
     }), occurrences_file)
     taxon_dir = tmp_path / "taxon_dir"
-    st._process_leaf(_LEAF_TAXON, st._DirStatsTarget(taxon_dir), {"bio1": _CONTINUOUS_LAYER})
+    _process_leaf(_LEAF_TAXON, st._DirStatsTarget(taxon_dir), {"bio1": _CONTINUOUS_LAYER})
     assert not (taxon_dir / st.NUMERICAL_STATS_FILE).exists()
 
 
@@ -663,7 +652,7 @@ def test_process_leaf_all_filtered_out(tmp_path, monkeypatch):
     df["obscured"] = "Yes"
     pq.write_table(pa.Table.from_pandas(df, preserve_index=False), occurrences_file)
     taxon_dir = tmp_path / "taxon_dir"
-    st._process_leaf(_LEAF_TAXON, st._DirStatsTarget(taxon_dir), {"bio1": _CONTINUOUS_LAYER})
+    _process_leaf(_LEAF_TAXON, st._DirStatsTarget(taxon_dir), {"bio1": _CONTINUOUS_LAYER})
     assert not (taxon_dir / st.NUMERICAL_STATS_FILE).exists()
 
 
@@ -672,7 +661,7 @@ def test_process_leaf_circular_produces_stats(tmp_path, monkeypatch):
     monkeypatch.setattr(st, "OCCURRENCES_FILE", occurrences_file)
     _write_occ_rows(occurrences_file, _LEAF_TAXON, extra_cols={"circ": [45.0] * 20})
     taxon_dir = tmp_path / "taxon_dir"
-    st._process_leaf(_LEAF_TAXON, st._DirStatsTarget(taxon_dir), {"circ": {"id": "circ", "value_type": "circular"}})
+    _process_leaf(_LEAF_TAXON, st._DirStatsTarget(taxon_dir), {"circ": {"id": "circ", "value_type": "circular"}})
     assert (taxon_dir / st.CIRCULAR_STATS_FILE).exists()
     assert not (taxon_dir / st.NUMERICAL_STATS_FILE).exists()
 
@@ -682,7 +671,7 @@ def test_process_leaf_no_gis_cols(tmp_path, monkeypatch):
     monkeypatch.setattr(st, "OCCURRENCES_FILE", occurrences_file)
     _write_occ_rows(occurrences_file, _LEAF_TAXON)
     taxon_dir = tmp_path / "taxon_dir"
-    st._process_leaf(_LEAF_TAXON, st._DirStatsTarget(taxon_dir), {"bio1": _CONTINUOUS_LAYER})
+    _process_leaf(_LEAF_TAXON, st._DirStatsTarget(taxon_dir), {"bio1": _CONTINUOUS_LAYER})
     assert not (taxon_dir / st.NUMERICAL_STATS_FILE).exists()
 
 
@@ -691,100 +680,139 @@ def test_process_leaf_all_null_continuous(tmp_path, monkeypatch):
     monkeypatch.setattr(st, "OCCURRENCES_FILE", occurrences_file)
     _write_occ_rows(occurrences_file, _LEAF_TAXON, extra_cols={"bio1": [None] * 20})
     taxon_dir = tmp_path / "taxon_dir"
-    st._process_leaf(_LEAF_TAXON, st._DirStatsTarget(taxon_dir), {"bio1": _CONTINUOUS_LAYER})
+    _process_leaf(_LEAF_TAXON, st._DirStatsTarget(taxon_dir), {"bio1": _CONTINUOUS_LAYER})
     assert not (taxon_dir / st.NUMERICAL_STATS_FILE).exists()
 
 
 # ---------------------------------------------------------------------------
-# _process_nonleaf / compute_taxon_stats / _collect_species_df / _process_species
+# compute_taxon_stats: rolling up from subspecies to genus and beyond
 # ---------------------------------------------------------------------------
 
-def test_compute_taxon_stats_dispatches_species(tmp_path, monkeypatch):
-    monkeypatch.setattr(st, "TREE_ROOT", tmp_path)
-    occurrences_file = tmp_path / "occurrences.parquet"
-    monkeypatch.setattr(st, "OCCURRENCES_FILE", occurrences_file)
-    species = {**CHILD_TAXON, "rank": "SPECIES"}
-    species_dir = tmp_path / species["path"]
-    _write_occ_rows(occurrences_file, species, extra_cols={"bio1": list(np.linspace(1, 10, 20))})
-    st.compute_taxon_stats(species, [_CONTINUOUS_LAYER], st._DirStatsTarget(species_dir))
-    assert (species_dir / st.NUMERICAL_STATS_FILE).exists()
+_LAYERS = [_CONTINUOUS_LAYER, _NOMINAL_LAYER, {"id": "circ", "value_type": "circular"}]
 
 
-def test_collect_species_df_own_only(tmp_path, monkeypatch):
-    occurrences_file = tmp_path / "occurrences.parquet"
-    monkeypatch.setattr(st, "OCCURRENCES_FILE", occurrences_file)
-    _write_occ_rows(occurrences_file, SPECIES_TAXON, extra_cols={"bio1": [10.0] * 20})
-    df = st._collect_species_df(SPECIES_TAXON, tmp_path / "unused", {})
-    assert df is not None
-    assert len(df) == 20
+def _rollup(tmp_path, taxa):
+    """Run the stats pass over taxa (deepest first). Returns {taxon_key: {metric: value}} for bio1."""
+    sink = st.StatsSink(tmp_path / "staging", "level_0000")
+    for taxon in taxa:
+        st.compute_taxon_stats(taxon, _LAYERS, sink)
+    sink.close()
+    path = tmp_path / "staging" / "numerical_stats" / "level_0000.parquet"
+    if not path.exists():
+        return {}
+    return pd.read_parquet(path).set_index("taxon_key").to_dict("index")
 
 
-def test_collect_species_df_combines_subspecies(tmp_path, monkeypatch):
-    occurrences_file = tmp_path / "occurrences.parquet"
-    monkeypatch.setattr(st, "OCCURRENCES_FILE", occurrences_file)
-    _write_occ_rows(occurrences_file, SPECIES_TAXON, extra_cols={"bio1": [10.0] * 20})
-    _write_occ_rows(occurrences_file, SUBSPECIES_TAXON, extra_cols={"bio1": [20.0] * 20}, offset=100)
-    df = st._collect_species_df(SPECIES_TAXON, tmp_path / "unused", {})
-    assert df is not None
-    assert len(df) == 40
+@pytest.fixture
+def occurrences(tmp_path, monkeypatch):
+    path = tmp_path / "occurrences.parquet"
+    monkeypatch.setattr(st, "OCCURRENCES_FILE", path)
+    return path
 
 
-def test_collect_species_df_no_own_obs_has_subspecies(tmp_path, monkeypatch):
-    """Species with no direct rows but subspecies have data → still works."""
-    occurrences_file = tmp_path / "occurrences.parquet"
-    monkeypatch.setattr(st, "OCCURRENCES_FILE", occurrences_file)
-    _write_occ_rows(occurrences_file, SUBSPECIES_TAXON, extra_cols={"bio1": [5.0] * 20})
-    df = st._collect_species_df(SPECIES_TAXON, tmp_path / "unused", {})
-    assert df is not None
-    assert len(df) == 20
+def test_species_includes_its_subspecies(tmp_path, occurrences):
+    _write_occ_rows(occurrences, SPECIES_TAXON, extra_cols={"bio1": [10.0] * 20})
+    _write_occ_rows(occurrences, SUBSPECIES_TAXON, extra_cols={"bio1": [20.0] * 20}, offset=100)
+    stats = _rollup(tmp_path, [SUBSPECIES_TAXON, SPECIES_TAXON])
+    assert stats[SUBSPECIES_TAXON["taxon_key"]]["count"] == 20
+    assert stats[SPECIES_TAXON["taxon_key"]]["count"] == 40
+    assert stats[SPECIES_TAXON["taxon_key"]]["median"] == 15.0
 
 
-def test_collect_species_df_deduplicates_shared_obs(tmp_path, monkeypatch):
-    """Observations shared between species and subspecies are deduplicated."""
-    occurrences_file = tmp_path / "occurrences.parquet"
-    monkeypatch.setattr(st, "OCCURRENCES_FILE", occurrences_file)
-    # obs0-obs9 in species, obs5-obs14 in subspecies → 15 unique catalogNumbers
-    _write_occ_rows(occurrences_file, SPECIES_TAXON, extra_cols={"bio1": [1.0] * 10}, n=10, offset=0)
-    _write_occ_rows(occurrences_file, SUBSPECIES_TAXON, extra_cols={"bio1": [2.0] * 10}, n=10, offset=5)
-    df = st._collect_species_df(SPECIES_TAXON, tmp_path / "unused", {})
-    assert df is not None
-    assert len(df) == 15
-    assert df["catalogNumber"].nunique() == 15
+def test_species_with_only_subspecies_rows(tmp_path, occurrences):
+    _write_occ_rows(occurrences, SUBSPECIES_TAXON, extra_cols={"bio1": [5.0] * 20})
+    stats = _rollup(tmp_path, [SUBSPECIES_TAXON, SPECIES_TAXON])
+    assert stats[SPECIES_TAXON["taxon_key"]]["count"] == 20
 
 
-def test_collect_species_df_no_data(tmp_path, monkeypatch):
-    monkeypatch.setattr(st, "OCCURRENCES_FILE", tmp_path / "nonexistent.parquet")
-    assert st._collect_species_df(SPECIES_TAXON, tmp_path / "unused", {}) is None
+def test_no_occurrences_writes_nothing(tmp_path, occurrences):
+    assert _rollup(tmp_path, [SUBSPECIES_TAXON, SPECIES_TAXON]) == {}
 
 
-def test_collect_species_df_skips_empty_parquet(tmp_path, monkeypatch):
-    occurrences_file = tmp_path / "occurrences.parquet"
-    monkeypatch.setattr(st, "OCCURRENCES_FILE", occurrences_file)
-    pq.write_table(pa.table({
-        "catalogNumber": pa.array([], type=pa.string()),
-        "taxon_key": pa.array([], type=pa.string()),
-    }), occurrences_file)
-    assert st._collect_species_df(SPECIES_TAXON, tmp_path / "unused", {}) is None
+def test_small_higher_taxon_is_exact(tmp_path, occurrences):
+    child, own = np.arange(30.0) ** 2, np.arange(5.0)
+    _write_occ_rows(occurrences, CHILD_TAXON, extra_cols={"bio1": child}, n=30)
+    _write_occ_rows(occurrences, FAKE_TAXON, extra_cols={"bio1": own}, n=5, offset=100)
+    got = _rollup(tmp_path, [CHILD_TAXON, FAKE_TAXON])[FAKE_TAXON["taxon_key"]]
+    both = np.concatenate([child, own])
+    assert got["count"] == 35
+    assert got["10th_percentile"] == pytest.approx(np.percentile(both, 10))
+    assert got["std"] == pytest.approx(np.std(both, ddof=1))
 
 
-def test_process_species_builds_stats_from_subspecies(tmp_path, monkeypatch):
-    """Stats for a species reflect combined own + subspecies observations."""
-    occurrences_file = tmp_path / "occurrences.parquet"
-    monkeypatch.setattr(st, "OCCURRENCES_FILE", occurrences_file)
-    _write_occ_rows(occurrences_file, SPECIES_TAXON, extra_cols={"bio1": [10.0] * 20})
-    _write_occ_rows(occurrences_file, SUBSPECIES_TAXON, extra_cols={"bio1": [20.0] * 20}, offset=100)
-    species_dir = tmp_path / "species_dir"
-    st._process_species(SPECIES_TAXON, species_dir, st._DirStatsTarget(species_dir), {"bio1": _CONTINUOUS_LAYER})
-    df = pd.read_parquet(species_dir / st.NUMERICAL_STATS_FILE)
-    row = df[df["variable"] == "bio1"].iloc[0]
-    assert row["count"] == 40
+# ---------------------------------------------------------------------------
+# Accumulators
+# ---------------------------------------------------------------------------
+
+_ACC_META = {layer["id"]: layer for layer in _LAYERS}
 
 
-def test_process_species_no_data_writes_nothing(tmp_path, monkeypatch):
-    monkeypatch.setattr(st, "OCCURRENCES_FILE", tmp_path / "nonexistent.parquet")
-    species_dir = tmp_path / "species_dir"
-    st._process_species(SPECIES_TAXON, species_dir, st._DirStatsTarget(species_dir), {"bio1": _CONTINUOUS_LAYER})
-    assert not (species_dir / st.NUMERICAL_STATS_FILE).exists()
+def _acc_df(n, offset=0):
+    rng = np.random.default_rng(offset)
+    return pd.DataFrame({
+        "catalogNumber": [f"obs{offset + i}" for i in range(n)],
+        "bio1": rng.normal(10, 2, n), "circ": rng.uniform(0, 90, n), "kg2": rng.integers(1, 4, n).astype(float),
+    })
+
+
+def test_accumulator_above_the_cap_keeps_a_sample_and_full_totals(monkeypatch, tmp_path):
+    monkeypatch.setattr(st, "_KDE_MAX_SAMPLES", 50)
+    dfs = [_acc_df(40, offset) for offset in (0, 100, 200, 300)]
+    everything = pd.concat(dfs)
+    merged = st._merge_accs((st._df_to_acc(df, _ACC_META) for df in dfs), _ACC_META, max_rows=50)
+    st._save_acc(tmp_path, merged)
+    merged = st._load_acc(tmp_path)
+
+    assert merged["n"] == 160
+    assert merged["sample"].shape == (2, 50)
+    assert merged["digests"]["bio1"].n_values == 160
+    assert merged["digests"]["bio1"].mean() == pytest.approx(everything["bio1"].mean())
+    assert merged["circular_sums"]["circ"][2] == 160
+    assert merged["circular_sums"]["circ"][0] == pytest.approx(np.cos(np.deg2rad(everything["circ"])).sum())
+    assert sum(merged["nominal"]["kg2"]["counts"].values()) == 160
+
+
+def test_accumulator_sample_does_not_depend_on_merge_order():
+    accs = [st._df_to_acc(_acc_df(40, offset), _ACC_META) for offset in (0, 100, 200)]
+    ab_c = st._merge_accs([st._merge_accs(accs[:2], _ACC_META, 50), accs[2]], _ACC_META, 50)
+    cba = st._merge_accs(accs[::-1], _ACC_META, 50)
+    assert set(ab_c["priority"]) == set(cba["priority"])
+
+
+def test_accumulators_with_different_layers_do_not_mix():
+    a = st._df_to_acc(_acc_df(5), _ACC_META)
+    b = st._df_to_acc(_acc_df(5).drop(columns="circ"), _ACC_META)
+    with pytest.raises(ValueError, match="different layer columns"):
+        st._merge_accs([a, b], _ACC_META)
+
+
+# ---------------------------------------------------------------------------
+# _gaussian_kde_curves / _batched_continuous_stats
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("bounded", [False, True])
+def test_kde_curves_match_the_direct_sum(bounded):
+    rng = np.random.default_rng(3)
+    samples = [np.abs(rng.normal(5, 3, 200)), np.array([1.0]), rng.gamma(2, 2, 37)]
+    curves = st._gaussian_kde_curves(samples, [bounded] * 3)
+    assert curves[1] is None
+    for sample, curve in zip(samples[::2], curves[::2]):
+        data = np.concatenate([sample, -sample]) if bounded else sample
+        z = (curve["points"][:, None] - data) / curve["bandwidth"]
+        direct = np.exp(-0.5 * z ** 2).sum(axis=1) / (len(sample) * curve["bandwidth"] * np.sqrt(2 * np.pi))
+        assert curve["density"] == pytest.approx(direct, abs=0.01 * direct.max())
+
+
+def test_batched_stats_match_one_at_a_time_with_gaps():
+    block = np.random.default_rng(1).normal(size=(3, 20))
+    block[1, :7] = np.nan
+    block[2, 1:] = np.nan
+    batched = st._batched_continuous_stats(block, ["a", "b", "c"])
+    for name, row in zip("abc", block):
+        values = row[np.isfinite(row)]
+        single = st._continuous_stats_exact(values, len(values), None)
+        for field, value in batched[name].items():
+            assert value == pytest.approx(single[field]), field
 
 
 # ---------------------------------------------------------------------------
@@ -798,7 +826,7 @@ def test_process_leaf_unknown_value_type_skipped(tmp_path, monkeypatch):
     _write_occ_rows(occurrences_file, _LEAF_TAXON, extra_cols={"bio1": [1.0] * 20})
     taxon_dir = tmp_path / "taxon_dir"
     # value_type "bogus" → _layer_value_type returns None → continue
-    st._process_leaf(_LEAF_TAXON, st._DirStatsTarget(taxon_dir), {"bio1": {"id": "bio1", "value_type": "bogus"}})
+    _process_leaf(_LEAF_TAXON, st._DirStatsTarget(taxon_dir), {"bio1": {"id": "bio1", "value_type": "bogus"}})
     assert not (taxon_dir / st.NUMERICAL_STATS_FILE).exists()
 
 
@@ -808,7 +836,7 @@ def test_process_leaf_all_nan_after_isfinite(tmp_path, monkeypatch):
     monkeypatch.setattr(st, "OCCURRENCES_FILE", occurrences_file)
     _write_occ_rows(occurrences_file, _LEAF_TAXON, extra_cols={"bio1": [float("inf")] * 20})
     taxon_dir = tmp_path / "taxon_dir"
-    st._process_leaf(_LEAF_TAXON, st._DirStatsTarget(taxon_dir), {"bio1": _CONTINUOUS_LAYER})
+    _process_leaf(_LEAF_TAXON, st._DirStatsTarget(taxon_dir), {"bio1": _CONTINUOUS_LAYER})
     assert not (taxon_dir / st.NUMERICAL_STATS_FILE).exists()
 
 
@@ -818,7 +846,7 @@ def test_process_leaf_nominal_series_empty_after_dropna(tmp_path, monkeypatch):
     monkeypatch.setattr(st, "OCCURRENCES_FILE", occurrences_file)
     _write_occ_rows(occurrences_file, _LEAF_TAXON, extra_cols={"kg2": [None] * 20})
     taxon_dir = tmp_path / "taxon_dir"
-    st._process_leaf(_LEAF_TAXON, st._DirStatsTarget(taxon_dir), {"kg2": _NOMINAL_LAYER})
+    _process_leaf(_LEAF_TAXON, st._DirStatsTarget(taxon_dir), {"kg2": _NOMINAL_LAYER})
     assert not (taxon_dir / st.NOMINAL_STATS_FILE).exists()
 
 

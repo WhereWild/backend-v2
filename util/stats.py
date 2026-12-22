@@ -23,10 +23,10 @@ import json
 import math
 import os
 import pickle
-import random
 import re
 import threading
 from collections import Counter, OrderedDict
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 
 import duckdb
@@ -37,7 +37,6 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import shapely
 from fastdigest import TDigest
-from KDEpy import FFTKDE
 from scipy.optimize import brentq as _brentq
 from scipy.special import ive as _bessel_ive
 from scipy.stats import circmean, circstd, circvar
@@ -48,7 +47,7 @@ from shapely.ops import unary_union
 
 from config.config import ValueType, load_config
 from util.storage import ParquetStorage, atomic_write_parquet
-from util.taxa import TaxonRecord, get_children, load_catalog
+from util.taxa import TaxonRecord, load_catalog
 from util.ternary import build_ternary_density_grid, composition_group_members
 
 CONFIG = load_config("global")
@@ -129,11 +128,11 @@ _stats_rg_pf: pq.ParquetFile | None = None
 _stats_rg_bounds: list[tuple[str, str]] | None = None  # (min, max) taxon_key per row group
 _stats_rg_mins: list[str] | None = None  # same order, just the min values, for bisect
 _stats_rg_columns: list[str] | None = None
-_stats_rg_cache: OrderedDict[int, pa.Table] = OrderedDict()
-# Measured directly (300-taxon A/B, natural processing order): 24 vs 200
-# made no measurable difference (9.0/s vs 9.1/s) — keeping this small since
-# there's no verified benefit to the larger footprint.
-_STATS_RG_CACHE_SIZE = 24
+# Row group -> (its quality-filtered rows, {taxon_key: slice of them}).
+_stats_rg_cache: OrderedDict[int, tuple[pd.DataFrame, dict[str, slice]]] = OrderedDict()
+# Taxa are processed in file order (see scripts/process_tree.py), so only the
+# last few groups are ever needed again. A decoded group is ~100 MB.
+_STATS_RG_CACHE_SIZE = 3
 
 
 def _occurrences_schema_names() -> set[str]:
@@ -223,81 +222,45 @@ def _row_groups_for_key(key: str) -> list[int]:
     return result
 
 
-def _get_row_group_table(rg_idx: int) -> pa.Table:
-    """Decompressed row group, from the LRU cache when possible.
+def _row_group_rows(rg_idx: int) -> tuple[pd.DataFrame, dict[str, slice]]:
+    """One decoded row group, from the LRU cache when possible.
 
-    Cached as a pyarrow Table, not a pandas DataFrame: every taxon's rows
-    are only ever a slice of this (see _rows_in_group_for_keys), and Arrow
-    slicing is zero-copy. Converting the *whole* ~50k-row group to pandas
-    up front — as this used to do — meant paying pandas' ArrowDtype boxing
-    overhead (confirmed in profiling: pandas/core/arrays/arrow/array.py
-    __getitem__ was a measurable cost) across every column for every row,
-    just to throw away all but a handful of rows per lookup.
+    Converted and filtered as a whole: doing either per taxon costs a few ms
+    each time, however few rows the taxon has.
     """
     cached = _stats_rg_cache.get(rg_idx)
     if cached is not None:
         _stats_rg_cache.move_to_end(rg_idx)
         return cached
     assert _stats_rg_pf is not None
-    table = _stats_rg_pf.read_row_group(rg_idx, columns=_stats_rg_columns)
-    _stats_rg_cache[rg_idx] = table
+    df = _filter_df(_stats_rg_pf.read_row_group(rg_idx, columns=_stats_rg_columns).to_pandas())
+    keys = df["taxon_key"].to_numpy(dtype=object)
+    starts = np.flatnonzero(np.r_[True, keys[1:] != keys[:-1]]) if len(keys) else np.array([], dtype=int)
+    spans = {keys[lo]: slice(lo, hi) for lo, hi in zip(starts, np.r_[starts[1:], len(keys)])}
+    _stats_rg_cache[rg_idx] = (df, spans)
     if len(_stats_rg_cache) > _STATS_RG_CACHE_SIZE:
         _stats_rg_cache.popitem(last=False)
-    return table
+    return df, spans
 
 
-def _rows_in_group_for_keys(table: pa.Table, key_set: set[str]) -> pa.Table:
-    """Rows in a single cached row-group Table matching key_set.
-
-    Row groups are physically sorted by taxon_key (occurrences.parquet is
-    written ORDER BY taxon_key — see _row_groups_for_key), so every key's
-    rows form one contiguous slice. A pair of searchsorted calls per key
-    against the (cheap, single-column) taxon_key array plus a zero-copy
-    Table.slice() replaces a full-column .isin() boolean scan/materialize
-    across every row and every column in the group — this is the
-    row-group-cache-hit path taken once per taxon for the whole tree walk.
-    """
-    keys_col = table.column("taxon_key").to_numpy(zero_copy_only=False)
-    parts = []
-    for key in sorted(key_set):
-        lo = np.searchsorted(keys_col, key, side="left")
-        hi = np.searchsorted(keys_col, key, side="right")
-        if hi > lo:
-            parts.append(table.slice(int(lo), int(hi - lo)))
-    if not parts:
-        return table.slice(0, 0)
-    return pa.concat_tables(parts) if len(parts) > 1 else parts[0]
-
-
-def _cached_rows_for_key_set(key_set: set[str]) -> pa.Table | None:
-    """Shared lookup behind _read_own_rows/_read_rows_for_keys. Returns None
-    (caller falls back to the DuckDB path) when the index isn't populated —
-    i.e. everywhere except run_stats()'s own tree walk."""
+def _own_quality_rows(taxon_key: str, layer_meta: dict[str, dict]) -> pd.DataFrame:
+    """Quality-filtered rows of exactly this taxon (no descendants), with the
+    base and layer columns. Uses the row-group index if it's loaded."""
     if _stats_rg_bounds is None:
-        return None
-    rg_set: set[int] = set()
-    for key in key_set:
-        rg_set.update(_row_groups_for_key(key))
-    if not rg_set:
-        return pa.table({c: pa.array([], type=pa.string()) for c in (_stats_rg_columns or [])})
-    matches = [_rows_in_group_for_keys(_get_row_group_table(i), key_set) for i in sorted(rg_set)]
-    return pa.concat_tables(matches) if len(matches) > 1 else matches[0]
+        table = _read_own_rows(taxon_key, columns=[*_OCC_BASE_COLS, *layer_meta])
+        return _filter_df(table.to_pandas())
+    parts = []
+    for rg_idx in _row_groups_for_key(taxon_key):
+        df, spans = _row_group_rows(rg_idx)
+        if taxon_key in spans:
+            parts.append(df.iloc[spans[taxon_key]])
+    if not parts:
+        return pd.DataFrame()
+    return pd.concat(parts) if len(parts) > 1 else parts[0]
 
 
 def _read_own_rows(taxon_key: str, columns: list[str] | None = None) -> pa.Table:
-    """Rows for exactly this taxon (no descendants). Local storage only.
-
-    Checks the row-group index/LRU cache first — populated only within
-    run_stats()'s own process for the duration of its tree walk (see
-    preload_stats_occurrence_cache), never touched by the live API's
-    process, so this is a no-op everywhere else. The index is built with
-    exactly the column set run_stats()'s three tree-walk functions request,
-    so a hit here is only correct for calls using that same columns set —
-    true for all of them (see compute_taxon_stats).
-    """
-    cached = _cached_rows_for_key_set({str(taxon_key)})
-    if cached is not None:
-        return cached
+    """Rows for exactly this taxon (no descendants). Local storage only."""
     if not OCCURRENCES_FILE.exists():
         return pa.table({})
     col_list = _select_cols(columns)
@@ -309,10 +272,6 @@ def _read_own_rows(taxon_key: str, columns: list[str] | None = None) -> pa.Table
 
 
 def _read_rows_for_keys(keys: list[str], columns: list[str] | None = None) -> pa.Table:
-    """See _read_own_rows for the cache-hit contract this also relies on."""
-    cached = _cached_rows_for_key_set({str(k) for k in keys})
-    if cached is not None:
-        return cached
     col_list = _select_cols(columns)
     con = _get_connection()
     con.register("scope_keys", pa.table({"taxon_key": pa.array(keys, type=pa.string())}))
@@ -325,22 +284,14 @@ def _read_rows_for_keys(keys: list[str], columns: list[str] | None = None) -> pa
 def preload_stats_occurrence_cache(layer_meta: dict[str, dict]) -> bool:
     """Index occurrences.parquet's row groups by taxon_key range (pure
     parquet metadata — no data read) so run_stats()'s batch tree walk can
-    serve per-taxon lookups from a small LRU cache of decompressed row
-    groups instead of a fresh DuckDB query per taxon.
-
-    Column set matches exactly what _process_leaf/_collect_species_df/
-    _process_nonleaf each independently compute as `needed` (base cols +
-    every layer id) — plus "taxon_key" itself, needed here to filter a
-    fetched row group down to the requested taxon even though those three
-    don't request it in their own `columns` list (they already know each
-    row's taxon from the taxon record they're processing).
+    serve per-taxon lookups from a small LRU cache of decoded row groups
+    instead of a fresh DuckDB query per taxon (see _own_quality_rows).
 
     Safe at any file size — unlike loading the whole file, memory is
     bounded by _STATS_RG_CACHE_SIZE regardless of total row count. Returns
     False only if the file doesn't exist or lacks per-row-group taxon_key
     statistics (e.g. an unsorted or exotically-written file) — callers
-    should keep using the existing per-taxon query path in that case,
-    unchanged. Call clear_stats_occurrence_cache when done (e.g. at the end
+    then get the per-taxon query path. Call clear_stats_occurrence_cache when done (e.g. at the end
     of run_stats()).
     """
     global _stats_rg_pf, _stats_rg_bounds, _stats_rg_mins, _stats_rg_columns
@@ -358,7 +309,7 @@ def preload_stats_occurrence_cache(layer_meta: dict[str, dict]) -> bool:
             print("[stats cache] row group missing taxon_key statistics — skipping cache, using per-taxon queries")
             return False
         bounds.append((stats.min, stats.max))
-    columns = list({"taxon_key"} | _OCC_BASE_COLS | layer_meta.keys())
+    columns = ["taxon_key", *sorted(_OCC_BASE_COLS), *layer_meta]
     _stats_rg_pf = pf
     _stats_rg_bounds = bounds
     _stats_rg_mins = [lo for lo, _ in bounds]
@@ -731,437 +682,262 @@ def _filter_df(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def _reservoir_update(reservoir: list, n_seen: int, values: np.ndarray) -> int:
-    """Vitter Algorithm R reservoir sample — updates in place."""
-    for val in values.tolist():
-        n_seen += 1
-        if len(reservoir) < _KDE_MAX_SAMPLES:
-            reservoir.append(val)
-        else:
-            j = random.randrange(n_seen)
-            if j < _KDE_MAX_SAMPLES:
-                reservoir[j] = val
-    return n_seen
-
+# ---------------------------------------------------------------------------
+# Accumulators
+#
+# What a taxon hands to its parent. It holds the taxon's rows themselves
+# ("sample", one array row per layer, one array column per observation) as long
+# as there are at most _KDE_MAX_SAMPLES of them, so stats stay exact. Beyond
+# that it keeps a uniform sample of that size for the density curves, plus
+# T-Digests and sums over all rows for everything else.
+#
+# The sample is the rows with the lowest hash of their catalogNumber. That
+# makes merging exact (the lowest of the lowest are the lowest) and a rebuild
+# of unchanged data gives unchanged curves.
+# ---------------------------------------------------------------------------
 
 _ACC_FILE = ".acc"
 
 
-def _df_to_acc(df: pd.DataFrame, layer_meta: dict[str, dict]) -> dict:
-    """Build an in-memory accumulator dict from a filtered DataFrame."""
-    acc: dict = {"continuous": {}, "circular": {}, "nominal": {}, "ordinal": {}, "pheno": {}, "joint": {}}
-    _total_unique: int | None = None
+def _class_counts(values: np.ndarray, layer_id: str) -> Counter:
+    ids, counts = np.unique(values[np.isfinite(values)].astype(np.int64), return_counts=True)
+    return _filter_to_known_classes(Counter(dict(zip(ids.tolist(), counts.tolist()))), layer_id)
 
-    def _col_unique(col: str) -> int:
-        nonlocal _total_unique
-        null_mask = df[col].isna()
-        if not null_mask.any():
-            if _total_unique is None:
-                _total_unique = int(df["catalogNumber"].nunique())
-            return _total_unique
-        return int(df.loc[~null_mask, "catalogNumber"].nunique())
 
-    for col in df.columns:
-        if col not in layer_meta:
-            continue
-        vtype = _layer_value_type(layer_meta[col])
-        if vtype is None:
-            continue
-        match vtype:
-            case ValueType.RATIO | ValueType.INTERVAL:
-                raw = df[col]
-                series = (raw.dropna() if raw.dtype == np.float64
-                          else pd.to_numeric(raw, errors="coerce").dropna())
-                if series.empty:
-                    continue
-                values = series.to_numpy(dtype=float)
-                values = values[np.isfinite(values)]
-                if values.size == 0:
-                    continue
-                digest = TDigest()
-                digest.batch_update(values.tolist())
-                reservoir: list = []
-                n_seen = _reservoir_update(reservoir, 0, values)
-                acc["continuous"][col] = {
-                    "digest": digest, "reservoir": reservoir,
-                    "n_seen": n_seen, "unique": _col_unique(col),
-                }
-            case ValueType.NOMINAL:
-                series = df[col].dropna()
-                if series.empty:
-                    continue
-                counts_n = _filter_to_known_classes(Counter(int(float(v)) for v in series), col)
-                if not counts_n:
-                    continue
-                acc["nominal"][col] = {"counts": counts_n, "unique": _col_unique(col)}
-            case ValueType.ORDINAL:
-                series = df[col].dropna()
-                if series.empty:
-                    continue
-                counts_o = _filter_to_known_classes(Counter(int(float(v)) for v in series), col)
-                if not counts_o:
-                    continue
-                acc["ordinal"][col] = {"counts": counts_o, "unique": _col_unique(col)}
-            case ValueType.CIRCULAR:
-                raw = df[col]
-                series = (raw.dropna() if raw.dtype == np.float64
-                          else pd.to_numeric(raw, errors="coerce").dropna())
-                if series.empty:
-                    continue
-                values = series.to_numpy(dtype=float)
-                values = values[np.isfinite(values)]
-                if values.size == 0:
-                    continue
-                rad = np.deg2rad(values)
-                reservoir = []
-                n_seen = _reservoir_update(reservoir, 0, values)
-                acc["circular"][col] = {
-                    "cos_sum": float(np.sum(np.cos(rad))),
-                    "sin_sum": float(np.sum(np.sin(rad))),
-                    "n": len(values), "reservoir": reservoir,
-                    "n_seen": n_seen, "unique": _col_unique(col),
-                }
+def _df_to_acc(df: pd.DataFrame, layer_meta: dict[str, dict]) -> dict | None:
+    """Accumulator holding all of df's rows, or None if df has no layer columns."""
+    # Catalog order: accumulators from different processes must line up.
+    vtypes = {c: _layer_value_type(layer) for c, layer in layer_meta.items() if c in df.columns}
+    if not vtypes:
+        return None
+    numeric = [c for c, v in vtypes.items() if v in _NUMERIC_LIKE_TYPES]
+    classed = [c for c, v in vtypes.items() if v in (ValueType.NOMINAL, ValueType.ORDINAL)]
+    catalog_numbers = df["catalogNumber"].to_numpy(dtype=object)
+    all_unique = len(set(catalog_numbers)) == len(catalog_numbers)
 
-    for group, cols in composition_group_members(layer_meta).items():
-        if not set(cols) <= set(df.columns):
-            continue
-        triples = df[cols].dropna().to_numpy(dtype=np.float64)
-        if triples.size:
-            # Reservoir-sample whole composition rows, not columns —
-            # _reservoir_update is agnostic to scalar vs. row values, so the
-            # same Algorithm R logic used for every other reservoir here keeps
-            # the 3 components paired per occurrence instead of destroying the
-            # row alignment a joint density needs.
-            joint_reservoir: list = []
-            joint_n_seen = _reservoir_update(joint_reservoir, 0, triples)
-            acc["joint"][group] = {"reservoir": joint_reservoir, "n_seen": joint_n_seen}
+    def unique(missing: np.ndarray) -> int:
+        # The tree's rows are always unique; an upload's may not be.
+        return int((~missing).sum()) if all_unique else len(set(catalog_numbers[~missing]))
 
-    acc["pheno"] = dict(compute_phenology_counts(df))
+    block = _bulk_numeric_block(df, [*numeric, *classed]).T if vtypes else np.empty((0, len(df)))
+    acc: dict = {
+        "columns": numeric,
+        "n": len(df),
+        "sample": np.ascontiguousarray(block[:len(numeric)]),
+        "priority": pd.util.hash_array(catalog_numbers),
+        "unique": {c: unique(np.isnan(block[i])) for i, c in enumerate(numeric)},
+        "digests": None,
+        "circular_sums": None,
+        "nominal": {}, "ordinal": {},
+        "pheno": dict(compute_phenology_counts(df)),
+    }
+    for col, values in zip(classed, block[len(numeric):]):
+        counts = _class_counts(values, col)
+        if counts:
+            acc[str(vtypes[col])][col] = {"counts": counts, "unique": unique(np.isnan(values))}
     return acc
 
 
-def _reservoir_batch_merge(parts: list[tuple[list, int]]) -> tuple[list, int]:
-    """Merge N reservoir samples in one proportional draw — O(sum of sizes), not O(N × max)."""
-    total_n = sum(n for _, n in parts)
-    if total_n == 0:
-        return [], 0
-    combined_size = sum(len(r) for r, _ in parts)
-    if combined_size <= _KDE_MAX_SAMPLES:
-        merged = []
-        for r, _ in parts:
-            merged.extend(r)
-        return merged, total_n
-    result = []
-    for r, n in parts:
-        take = max(0, min(round(_KDE_MAX_SAMPLES * n / total_n), len(r)))
-        if take == 0:
-            continue
-        if take >= len(r):
-            result.extend(r)
-        else:
-            arr = np.asarray(r, dtype=np.float64)
-            result.extend(arr[np.random.permutation(len(arr))[:take]].tolist())
-    return result, total_n
+def _merge_accs(accs: Iterable[dict], layer_meta: dict[str, dict], max_rows: float = _KDE_MAX_SAMPLES) -> dict | None:
+    """Combine accumulators, keeping every row if there are at most max_rows.
 
+    Takes them one at a time and thins as it goes, so accs can be a generator
+    that loads each from disk only when its turn comes.
+    """
+    merged: dict | None = None
+    rows: list[tuple[np.ndarray, np.ndarray]] = []
+    held = 0
+    undigested: list[np.ndarray] = []
+    digests: dict[str, TDigest] = {}
+    sums: dict[str, tuple[float, float, int]] = {}
 
-def _merge_accs_batch(accs: list[dict]) -> dict:
-    """Merge a list of accumulators efficiently — single proportional reservoir draw per column."""
-    merged: dict = {"continuous": {}, "circular": {}, "nominal": {}, "ordinal": {}, "pheno": {}, "joint": {}}
+    def digest_rows() -> None:
+        if not undigested:
+            return
+        block = np.concatenate(undigested, axis=1)
+        undigested.clear()
+        part: dict[str, TDigest] = {}
+        part_sums: dict[str, tuple[float, float, int]] = {}
+        for col, values in zip(merged["columns"], block):
+            values = values[np.isfinite(values)]
+            if not values.size:
+                continue
+            if _layer_value_type(layer_meta[col]) == ValueType.CIRCULAR:
+                part_sums[col] = _circular_sums(values)
+            else:
+                part[col] = TDigest()
+                part[col].batch_update(values.tolist())
+        add_digests(part, part_sums)
 
-    # Gather all per-column contributions, then merge in one shot.
-    cont_parts: dict[str, list] = {}
-    circ_parts: dict[str, list] = {}
-    joint_parts: dict[str, list] = {}
+    def add_digests(part: dict[str, TDigest], part_sums: dict[str, tuple[float, float, int]]) -> None:
+        for col, digest in part.items():
+            if col in digests:
+                digests[col].merge_inplace(digest)
+            else:
+                digests[col] = digest
+        for col, new in part_sums.items():
+            sums[col] = tuple(a + b for a, b in zip(sums.get(col, (0.0, 0.0, 0)), new))
+
+    def thin_rows(limit: float) -> None:
+        sample = np.concatenate([r for r, _ in rows], axis=1)
+        priority = np.concatenate([p for _, p in rows])
+        if len(priority) > limit:
+            keep = np.sort(np.argpartition(priority, int(limit))[:int(limit)])
+            sample, priority = sample[:, keep], priority[keep]
+        rows[:] = [(sample, priority)]
 
     for acc in accs:
-        for col, s in acc.get("continuous", {}).items():
-            if col not in cont_parts:
-                cont_parts[col] = []
-            cont_parts[col].append(s)
+        if merged is None:
+            merged = {"columns": acc["columns"], "n": 0, "unique": Counter(),
+                      "nominal": {}, "ordinal": {}, "pheno": Counter()}
+        elif acc["columns"] != merged["columns"]:
+            raise ValueError("accumulators were built from different layer columns")
+        merged["n"] += acc["n"]
+        merged["unique"].update(acc["unique"])
+        merged["pheno"].update(acc["pheno"])
+        for kind in ("nominal", "ordinal"):
+            for col, part in acc[kind].items():
+                into = merged[kind].setdefault(col, {"counts": Counter(), "unique": 0})
+                into["counts"].update(part["counts"])
+                into["unique"] += part["unique"]
+        if acc["digests"] is None:
+            undigested.append(acc["sample"])
+        else:
+            add_digests(acc["digests"], acc["circular_sums"])
+        rows.append((acc["sample"], acc["priority"]))
+        held += len(acc["priority"])
+        if held > 2 * max_rows:
+            digest_rows()
+            thin_rows(max_rows)
+            held = len(rows[0][1])
+    if merged is None:
+        return None
 
-        for col, s in acc.get("circular", {}).items():
-            if col not in circ_parts:
-                circ_parts[col] = []
-            circ_parts[col].append(s)
-
-        for key, s in acc.get("joint", {}).items():
-            if key not in joint_parts:
-                joint_parts[key] = []
-            joint_parts[key].append(s)
-
-        for col, s in acc.get("nominal", {}).items():
-            if col not in merged["nominal"]:
-                merged["nominal"][col] = {"counts": Counter(s["counts"]), "unique": s["unique"]}
-            else:
-                t = merged["nominal"][col]
-                t["counts"].update(s["counts"])
-                t["unique"] += s["unique"]
-
-        for col, s in acc.get("ordinal", {}).items():
-            if col not in merged["ordinal"]:
-                merged["ordinal"][col] = {"counts": Counter(s["counts"]), "unique": s["unique"]}
-            else:
-                t = merged["ordinal"][col]
-                t["counts"].update(s["counts"])
-                t["unique"] += s["unique"]
-
-        for k, v in acc.get("pheno", {}).items():
-            merged["pheno"][k] = merged["pheno"].get(k, 0) + v
-
-    for col, parts in cont_parts.items():
-        digest = parts[0]["digest"]
-        for p in parts[1:]:
-            digest.merge_inplace(p["digest"])
-        reservoir, n_seen = _reservoir_batch_merge([(p["reservoir"], p["n_seen"]) for p in parts])
-        merged["continuous"][col] = {
-            "digest": digest,
-            "reservoir": reservoir,
-            "n_seen": n_seen,
-            "unique": sum(p["unique"] for p in parts),
-        }
-
-    for col, parts in circ_parts.items():
-        reservoir, n_seen = _reservoir_batch_merge([(p["reservoir"], p["n_seen"]) for p in parts])
-        merged["circular"][col] = {
-            "cos_sum": sum(p["cos_sum"] for p in parts),
-            "sin_sum": sum(p["sin_sum"] for p in parts),
-            "n": sum(p["n"] for p in parts),
-            "reservoir": reservoir,
-            "n_seen": n_seen,
-            "unique": sum(p["unique"] for p in parts),
-        }
-
-    for key, parts in joint_parts.items():
-        reservoir, n_seen = _reservoir_batch_merge([(p["reservoir"], p["n_seen"]) for p in parts])
-        merged["joint"][key] = {"reservoir": reservoir, "n_seen": n_seen}
-
+    complete = merged["n"] <= max_rows and not digests and not sums
+    if not complete:
+        digest_rows()
+    thin_rows(max_rows)
+    merged["sample"], merged["priority"] = rows[0]
+    merged["digests"] = None if complete else digests
+    merged["circular_sums"] = None if complete else sums
     return merged
 
 
-def _merge_acc_inplace(target: dict, source: dict) -> None:
-    """Merge source accumulator into target in-place (used for own-parquet + children merge)."""
-    for col, s in source.get("continuous", {}).items():
-        if col not in target["continuous"]:
-            target["continuous"][col] = {
-                "digest": s["digest"], "reservoir": list(s["reservoir"]),
-                "n_seen": s["n_seen"], "unique": s["unique"],
-            }
-        else:
-            t = target["continuous"][col]
-            t["digest"].merge_inplace(s["digest"])
-            reservoir, n_seen = _reservoir_batch_merge(
-                [(t["reservoir"], t["n_seen"]), (s["reservoir"], s["n_seen"])]
-            )
-            t["reservoir"], t["n_seen"] = reservoir, n_seen
-            t["unique"] += s["unique"]
-
-    for col, s in source.get("circular", {}).items():
-        if col not in target["circular"]:
-            target["circular"][col] = {
-                "cos_sum": s["cos_sum"], "sin_sum": s["sin_sum"], "n": s["n"],
-                "reservoir": list(s["reservoir"]), "n_seen": s["n_seen"], "unique": s["unique"],
-            }
-        else:
-            t = target["circular"][col]
-            t["cos_sum"] += s["cos_sum"]
-            t["sin_sum"] += s["sin_sum"]
-            t["n"] += s["n"]
-            reservoir, n_seen = _reservoir_batch_merge(
-                [(t["reservoir"], t["n_seen"]), (s["reservoir"], s["n_seen"])]
-            )
-            t["reservoir"], t["n_seen"] = reservoir, n_seen
-            t["unique"] += s["unique"]
-
-    for col, s in source.get("nominal", {}).items():
-        if col not in target["nominal"]:
-            target["nominal"][col] = {"counts": Counter(s["counts"]), "unique": s["unique"]}
-        else:
-            t = target["nominal"][col]
-            t["counts"].update(s["counts"])
-            t["unique"] += s["unique"]
-
-    for col, s in source.get("ordinal", {}).items():
-        if col not in target["ordinal"]:
-            target["ordinal"][col] = {"counts": Counter(s["counts"]), "unique": s["unique"]}
-        else:
-            t = target["ordinal"][col]
-            t["counts"].update(s["counts"])
-            t["unique"] += s["unique"]
-
-    for k, v in source.get("pheno", {}).items():
-        target["pheno"][k] = target["pheno"].get(k, 0) + v
-
-
 def _save_acc(taxon_dir: Path, acc: dict) -> None:
-    data = {
-        "continuous": {
-            col: {
-                "digest_bytes": a["digest"].to_bytes(),
-                "reservoir": a["reservoir"], "n_seen": a["n_seen"], "unique": a["unique"],
-            }
-            for col, a in acc["continuous"].items()
-        },
-        "circular": {col: dict(a) for col, a in acc["circular"].items()},
-        "nominal": {col: {"counts": dict(a["counts"]), "unique": a["unique"]}
-                    for col, a in acc["nominal"].items()},
-        "ordinal": {col: {"counts": dict(a["counts"]), "unique": a["unique"]}
-                    for col, a in acc["ordinal"].items()},
-        "pheno": acc["pheno"],
-        "joint": {key: dict(a) for key, a in acc.get("joint", {}).items()},
-    }
+    taxon_dir.mkdir(parents=True, exist_ok=True)
+    digests = acc["digests"]
     with open(taxon_dir / _ACC_FILE, "wb") as f:
-        pickle.dump(data, f, protocol=4)
+        pickle.dump(
+            {**acc, "digests": None if digests is None else {c: d.to_bytes() for c, d in digests.items()}},
+            f, protocol=5,
+        )
 
 
 def _load_acc(taxon_dir: Path) -> dict | None:
-    acc_path = taxon_dir / _ACC_FILE
-    if not acc_path.exists():
+    path = taxon_dir / _ACC_FILE
+    if not path.exists():
         return None
-    try:
-        with open(acc_path, "rb") as f:
-            data = pickle.load(f)
-    except Exception:
-        return None
-    return {
-        "continuous": {
-            col: {
-                "digest": TDigest.from_bytes(a["digest_bytes"]),
-                "reservoir": a["reservoir"], "n_seen": a["n_seen"], "unique": a["unique"],
-            }
-            for col, a in data["continuous"].items()
-        },
-        "circular": {col: dict(a) for col, a in data["circular"].items()},
-        "nominal": {
-            col: {"counts": Counter(a["counts"]), "unique": a["unique"]}
-            for col, a in data["nominal"].items()
-        },
-        "ordinal": {
-            col: {"counts": Counter(a["counts"]), "unique": a["unique"]}
-            for col, a in data.get("ordinal", {}).items()
-        },
-        "pheno": dict(data["pheno"]),
-        "joint": {key: dict(a) for key, a in data.get("joint", {}).items()},
+    with open(path, "rb") as f:
+        acc = pickle.load(f)
+    if acc["digests"] is not None:
+        acc["digests"] = {c: TDigest.from_bytes(b) for c, b in acc["digests"].items()}
+    return acc
+
+
+def delete_acc(taxon: TaxonRecord) -> None:
+    """Drop a taxon's accumulator once its parent has used it."""
+    (TREE_ROOT / taxon["path"] / _ACC_FILE).unlink(missing_ok=True)
+
+
+def _circular_sums(values: np.ndarray) -> tuple[float, float, int]:
+    rad = np.deg2rad(values)
+    return float(np.sum(np.cos(rad))), float(np.sum(np.sin(rad))), len(values)
+
+
+def _discrete_stats(values: np.ndarray, stats: dict) -> tuple[dict, dict]:
+    """(stats with mode and entropy filled in, histogram density row) for a whole-number layer."""
+    ids, counts = np.unique(values.astype(np.int64), return_counts=True)
+    share = counts / counts.sum()
+    bins = np.arange(ids[0], ids[-1] + 1)
+    density = np.zeros(len(bins))
+    density[ids - ids[0]] = share
+    stats = {**stats, "mode": int(ids[np.argmax(counts)]), "entropy": float(-(share * np.log(share)).sum())}
+    return stats, {
+        "points": bins.astype(np.float64), "density": density,
+        "min": float(ids[0]), "max": float(ids[-1]), "bandwidth": 0.0,
     }
 
 
 def _write_stats_from_acc(target, taxon_key: str, acc: dict, layer_meta: dict[str, dict]) -> None:
-    """Compute and write stats files from a merged accumulator."""
+    """Compute and write all of a taxon's stats from its accumulator."""
     numerical_stats: dict[str, dict] = {}
     circular_stats: dict[str, dict] = {}
-    nominal_entries: list[dict] = []
     density_rows: list[dict] = []
+    exact = acc["digests"] is None
+    index = {c: i for i, c in enumerate(acc["columns"])}
+    values_by_col = {}
+    for col, i in index.items():
+        values = acc["sample"][i]
+        values = values[np.isfinite(values)]
+        if values.size:
+            values_by_col[col] = values
 
-    for col, a in acc["continuous"].items():
-        if col not in layer_meta:
-            continue
-        layer = layer_meta[col]
-        vtype = _layer_value_type(layer)
-        digest = a["digest"]
-        reservoir = np.array(a["reservoir"], dtype=float)
-        reservoir = reservoir[np.isfinite(reservoir)]
-        if _is_discrete(layer):
-            counts = Counter(int(v) for v in reservoir)
-            mode_val = counts.most_common(1)[0][0] if counts else None
-            stats = _continuous_stats_streaming(digest, a["unique"], None)
-            stats["mode"] = mode_val
-            if counts:
-                total_c = sum(counts.values())
-                probs_c = np.array([c / total_c for c in counts.values()], dtype=float)
-                stats["entropy"] = float(_scipy_entropy(probs_c))
-            if counts:
-                total = sum(counts.values())
-                min_val, max_val = min(counts), max(counts)
-                all_bins = [(k, counts.get(k, 0)) for k in range(min_val, max_val + 1)]
-                density_rows.append({
-                    "variable": col,
-                    "count": int(digest.n_values),
-                    "sampleCount": len(reservoir),
-                    "pointCount": len(all_bins),
-                    "points": [float(k) for k, _ in all_bins],
-                    "density": [float(v / total) for _, v in all_bins],
-                    "min": float(min_val),
-                    "max": float(max_val),
-                    "bandwidth": 0.0,
-                })
+    def add_density(col: str, count: int, curve: dict) -> None:
+        density_rows.append({
+            "variable": col, "count": count, "sampleCount": len(values_by_col[col]),
+            "pointCount": len(curve["points"]),
+            **{k: curve[k] for k in ("points", "density", "min", "max", "bandwidth")},
+        })
+
+    linear = [c for c in values_by_col if _layer_value_type(layer_meta[c]) != ValueType.CIRCULAR]
+    if exact:
+        base = _batched_continuous_stats(acc["sample"][[index[c] for c in linear]], linear)
+    else:
+        base = {c: _continuous_stats_streaming(acc["digests"][c], 0, None) for c in linear}
+    smooth = [c for c in linear if not _is_discrete(layer_meta[c])]
+    curves = dict(zip(smooth, _gaussian_kde_curves(
+        [values_by_col[c] for c in smooth],
+        [_layer_value_type(layer_meta[c]) == ValueType.RATIO for c in smooth],
+    )))
+    for col in linear:
+        stats = {**base[col], "unique_samples": acc["unique"][col], "mode": None, "entropy": None}
+        if _is_discrete(layer_meta[col]):
+            stats, curve = _discrete_stats(values_by_col[col], stats)
         else:
-            kde = build_density_curve(reservoir, vtype) if vtype is not None and reservoir.size >= 2 else None
-            stats = _continuous_stats_streaming(digest, a["unique"], kde)
-            if kde is not None:
-                xs = np.array(kde["points"])
-                dens = np.array(kde["density"])
-                mask = dens > 0
-                v = float(-np.trapezoid(dens[mask] * np.log(dens[mask]), xs[mask]))
-                if math.isfinite(v):
-                    stats["entropy"] = v
-            if kde:
-                density_rows.append({
-                    "variable": col,
-                    "count": stats["count"],
-                    "sampleCount": len(reservoir),
-                    "pointCount": len(kde["points"]),
-                    "points": kde["points"],
-                    "density": kde["density"],
-                    "min": kde["min"],
-                    "max": kde["max"],
-                    "bandwidth": kde["bandwidth"],
-                })
+            curve = curves[col]
+            if curve is not None:
+                stats["mode"], stats["entropy"] = curve["mode"], curve["entropy"]
+        if curve is not None:
+            add_density(col, stats["count"], curve)
         numerical_stats[col] = stats
 
-    for col, a in acc["circular"].items():
-        if col not in layer_meta or a["n"] == 0:
+    for col, values in values_by_col.items():
+        if _layer_value_type(layer_meta[col]) != ValueType.CIRCULAR:
             continue
-        reservoir = np.array(a["reservoir"], dtype=float)
-        reservoir = reservoir[np.isfinite(reservoir)]
-        kde = build_density_curve(reservoir, ValueType.CIRCULAR) if reservoir.size >= 2 else None
-        stats = _circ_stats_streaming(a["cos_sum"], a["sin_sum"], a["n"], a["unique"], kde)
+        kde = build_density_curve(values, ValueType.CIRCULAR)
+        cos_sum, sin_sum, n = _circular_sums(values) if exact else acc["circular_sums"][col]
+        circular_stats[col] = _circ_stats_streaming(cos_sum, sin_sum, n, acc["unique"][col], kde)
         if kde:
-            density_rows.append({
-                "variable": col,
-                "count": stats["count"],
-                "sampleCount": len(reservoir),
-                "pointCount": len(kde["points"]),
-                "points": kde["points"],
-                "density": kde["density"],
-                "min": kde["min"],
-                "max": kde["max"],
-                "bandwidth": kde["bandwidth"],
-            })
-        circular_stats[col] = stats
+            add_density(col, n, kde)
 
+    nominal_entries: list[dict] = []
     for col, a in acc["nominal"].items():
-        if col not in layer_meta:
-            continue
-        layer = layer_meta[col]
-        counts = a["counts"]
-        summary, _ = _nominal_stats(counts, a["unique"])
-        if summary:
-            nominal_entries.extend(_nominal_cat_entries(col, layer, counts, summary))
-
+        summary, _ = _nominal_stats(a["counts"], a["unique"])
+        nominal_entries.extend(_nominal_cat_entries(col, layer_meta[col], a["counts"], summary))
     ordinal_entries: list[dict] = []
     for col, a in acc["ordinal"].items():
-        if col not in layer_meta:
-            continue
-        layer = layer_meta[col]
-        counts = a["counts"]
-        stats = _ordinal_stats(counts, a["unique"])
-        if not stats:
-            continue
-        ordinal_entries.extend(_ordinal_stat_entries(col, layer, counts, stats))
+        stats = _ordinal_stats(a["counts"], a["unique"])
+        ordinal_entries.extend(_ordinal_stat_entries(col, layer_meta[col], a["counts"], stats))
 
     density_grid_rows: list[dict] = []
-    for group in composition_group_members(layer_meta):
-        joint_reservoir = acc.get("joint", {}).get(group, {}).get("reservoir")
-        if not joint_reservoir:
+    for group, cols in composition_group_members(layer_meta).items():
+        if not all(c in values_by_col for c in cols):
             continue
-        grid = build_ternary_density_grid(np.asarray(joint_reservoir, dtype=np.float64))
+        grid = build_ternary_density_grid(acc["sample"][[index[c] for c in cols]].T)
         if grid is not None:
             density_grid_rows.append({"variable": group, **grid})
 
-    if (not numerical_stats and not nominal_entries and not circular_stats
-            and not ordinal_entries and not density_grid_rows):
-        return
-    pheno_acc = Counter(acc.get("pheno", {}))
-    pheno_meta = {"phenology_counts": json.dumps(dict(pheno_acc))} if pheno_acc else None
+    pheno_meta = {"phenology_counts": json.dumps(dict(acc["pheno"]))} if acc["pheno"] else None
     target.write_numerical(taxon_key, numerical_stats, pheno_meta)
     target.write_circular(taxon_key, circular_stats)
     target.write_nominal(taxon_key, nominal_entries)
@@ -1182,107 +958,118 @@ def _atomic_write(path: Path, table: pa.Table, custom_metadata: dict[str, str] |
 # KDE / density curve
 # ---------------------------------------------------------------------------
 
-_FFT_GRID = 512  # grid size for FFTKDE — power of 2 for efficiency
+_FFT_GRID = 512  # fine grid the kernel is convolved on; a power of 2 for the FFT
 
-# FFTKDE(bw=h).evaluate(int) auto-picks its working domain by calling
-# KDEpy's Kernel.practical_support(h), which — for the Gaussian kernel,
-# which has no closed-form finite support — solves a brentq root-find that
-# itself calls the kernel's python evaluate() function another ~10-13
-# times per solve. h differs per taxon per variable, so this brentq solve
-# ran fresh on every single one of the ~127 KDE curves/taxon this pipeline
-# builds (py-spy/cProfile: practical_support's brentq chain was ~17% of
-# total leaf-stats time). The Gaussian kernel's evaluate(x, bw) has a known
-# closed form — C/bw * exp(-(x/bw)^2/2) for a fixed normalization constant
-# C — so solving evaluate(x, bw) == atol for x has a closed form too:
-# x = bw*sqrt(-2*ln(atol*bw/C)). Passing that domain as an explicit grid
-# array (instead of an int) makes FFTKDE use it directly and skip its own
-# practical_support call entirely. Verified against KDEpy's brentq result
-# across a 200-trial random A/B (varying n, scale, location): max density
-# deviation ~6e-7, i.e. floating-point noise, not a behavior change.
-_KDE_SUPPORT_C = float(FFTKDE().kernel.evaluate(0.0, bw=1.0)[0])
+_GAUSS_PEAK = 1.0 / math.sqrt(2.0 * math.pi)
+# Values handled per step of _gaussian_kde_curves (~80 bytes of working memory each).
+_KDE_BLOCK_VALUES = 4_000_000
 
 
-def _kde_practical_support(bw: float, atol: float = 10e-5, xtol: float = 1e-3) -> float:
-    """Closed-form replacement for KDEpy's Kernel.practical_support(bw) for
-    the (infinite-support) Gaussian kernel — see _KDE_SUPPORT_C above."""
-    ratio = atol * bw / _KDE_SUPPORT_C
-    if not (0.0 < ratio < 1.0):
-        return bw * 8.0  # matches practical_support's own brentq bracket [0, 8*bw]
-    return bw * math.sqrt(-2.0 * math.log(ratio)) + xtol
+def _kde_reach(bw: np.ndarray, atol: float = 1e-4) -> np.ndarray:
+    """Distance at which a Gaussian kernel of bandwidth bw drops below atol."""
+    ratio = atol * bw / _GAUSS_PEAK
+    with np.errstate(divide="ignore", invalid="ignore"):
+        reach = bw * np.sqrt(-2.0 * np.log(ratio)) + 1e-3
+    return np.where(ratio < 1.0, reach, bw * 8.0)
 
 
-def _kde_grid(values: np.ndarray, bw: float, num_points: int = _FFT_GRID) -> tuple[np.ndarray, float]:
-    """Same domain KDEpy's autogrid(values, practical_support(bw), num_points)
-    would pick, built without the brentq call — see _kde_practical_support.
-    Also returns the bare practical_support(bw) value itself (no 0.05*range
-    padding), needed to preempt FFTKDE.evaluate's own fallback brentq call
-    below (it calls kernel.practical_support(bw) a second time internally
-    whenever a custom grid array means its usual auto-grid codepath, which
-    caches that value on the instance, never ran)."""
-    lo, hi = float(values.min()), float(values.max())
-    support = _kde_practical_support(bw)
-    outside = max(0.05 * (hi - lo), support)
-    return np.linspace(lo - outside, hi + outside, num_points), support
+def _gaussian_kde_curves(samples: list[np.ndarray], bounded_at_zero: list[bool]) -> list[dict | None]:
+    """A density curve for each sample (finite values only); None for one with
+    fewer than 2 values.
+
+    Same method as KDEpy's FFTKDE (spread the values over a grid, convolve with
+    the kernel by FFT), which this used to call once per layer, but for all
+    layers of a taxon together: ~150 per taxon, so per-call overhead dominated.
+    """
+    out: list[dict | None] = [None] * len(samples)
+    batch: list[int] = []
+    size = 0
+    for i, sample in enumerate(samples):
+        if len(sample) < 2:
+            continue
+        if batch and size + len(sample) > _KDE_BLOCK_VALUES:
+            _kde_batch(samples, bounded_at_zero, batch, out)
+            batch, size = [], 0
+        batch.append(i)
+        size += len(sample)
+    if batch:
+        _kde_batch(samples, bounded_at_zero, batch, out)
+    return out
 
 
-def _kde_evaluate(values: np.ndarray, bw: float) -> tuple[np.ndarray, np.ndarray]:
-    """FFTKDE(bw).fit(values).evaluate(grid) on our own closed-form grid,
-    with _kernel_practical_support pre-set so FFTKDE.evaluate's internal
-    "was a grid auto-picked?" fallback doesn't redo the brentq solve."""
-    grid, support = _kde_grid(values, bw)
-    kde = FFTKDE(bw=bw).fit(values)
-    kde._kernel_practical_support = support
-    density = kde.evaluate(grid)
-    return grid, density
+def _kde_batch(samples: list[np.ndarray], bounded: list[bool], batch: list[int], out: list[dict | None]) -> None:
+    n = np.array([len(samples[i]) for i in batch])
+    starts = np.cumsum(n) - n
+    flat = np.concatenate([samples[i] for i in batch])
+    curve = np.repeat(np.arange(len(batch)), n)
+    lo, hi = np.minimum.reduceat(flat, starts), np.maximum.reduceat(flat, starts)
+    mean = np.add.reduceat(flat, starts) / n
+    std = np.sqrt(np.add.reduceat((flat - mean[curve]) ** 2, starts) / (n - 1))
+
+    # (Nearly) identical values: a narrow bump with some room around it.
+    fallback = np.abs(flat[starts]) * 0.01
+    bw = np.where(std < 1e-10, np.where(fallback > 0, fallback, 0.1), 1.06 * std * n ** -0.2)
+    same = np.abs(hi - lo) <= 1e-9 * np.maximum(np.abs(lo), np.abs(hi))
+    room = np.where(same, np.where(lo != 0, np.abs(lo) * 0.1, 1.0), 0.0)
+    first, last = lo - room, hi + room
+
+    # Reflection at 0: mirror the values below it so the curve isn't pulled
+    # down at the boundary, then fold the two halves together.
+    mirror = np.array([bounded[i] for i in batch]) & (first >= 0.0)
+    grid_lo = np.where(mirror, -hi, lo)
+    pad = np.maximum(0.05 * (hi - grid_lo), _kde_reach(bw))
+    grid_lo = grid_lo - pad
+    dx = (hi + pad - grid_lo) / (_FFT_GRID - 1)
+
+    # Share each value between its two nearest grid points.
+    pos = (flat - grid_lo[curve]) / dx[curve]
+    cell = np.clip(pos.astype(np.int64), 0, _FFT_GRID - 2)
+    frac = pos - cell
+    cell += curve * _FFT_GRID
+    size = len(batch) * _FFT_GRID
+    mass = np.bincount(cell, 1.0 - frac, size) + np.bincount(cell + 1, frac, size)
+    mass = mass.reshape(len(batch), _FFT_GRID)
+    mass = np.where(mirror[:, None], (mass + mass[:, ::-1]) / 2, mass) / n[:, None]
+
+    # Convolve; twice the grid length so nothing wraps around.
+    lag = np.arange(2 * _FFT_GRID)
+    lag = np.minimum(lag, 2 * _FFT_GRID - lag) * dx[:, None]
+    kernel = np.where(lag <= _kde_reach(bw)[:, None], np.exp(-0.5 * (lag / bw[:, None]) ** 2), 0.0)
+    kernel *= (_GAUSS_PEAK / bw)[:, None]
+    fine = np.fft.irfft(np.fft.rfft(mass, 2 * _FFT_GRID) * np.fft.rfft(kernel), 2 * _FFT_GRID)[:, :_FFT_GRID]
+    upper = fine[:, _FFT_GRID // 2:]
+    area = (upper.sum(axis=1) - (upper[:, 0] + upper[:, -1]) / 2) * dx
+    fine = np.where(mirror[:, None], fine / np.where(area > 0, area, 1.0)[:, None], fine)
+
+    # Sample the output from the data's own minimum, not from 0: a species that
+    # only grows where it's wet shouldn't get a curve reaching down to 0 mm.
+    points = np.linspace(first, last, _KDE_N_POINTS, axis=1)
+    at = (points - grid_lo[:, None]) / dx[:, None]
+    at = np.clip(at, np.where(mirror, _FFT_GRID // 2, 0)[:, None], _FFT_GRID - 1)
+    left = np.minimum(at.astype(np.int64), _FFT_GRID - 2)
+    weight = at - left
+    density = (np.take_along_axis(fine, left, 1) * (1 - weight)
+               + np.take_along_axis(fine, left + 1, 1) * weight)
+    density = np.maximum(density, 0.0)
+    mode = np.take_along_axis(points, density.argmax(axis=1)[:, None], 1)[:, 0]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        surprisal = np.where(density > 0, -density * np.log(density), 0.0)
+    entropy = np.trapezoid(surprisal, points, axis=1)
+    for j, i in enumerate(batch):
+        out[i] = {
+            "points": points[j], "density": density[j], "min": float(first[j]), "max": float(last[j]),
+            "bandwidth": float(bw[j]), "mode": float(mode[j]),
+            "entropy": float(entropy[j]) if math.isfinite(entropy[j]) else None,
+        }
 
 
 def _gaussian_kde_curve(values: np.ndarray, bounded_at_zero: bool = False) -> dict | None:
-    if values.size < 2:
+    """_gaussian_kde_curves for one sample, as plain lists."""
+    curve = _gaussian_kde_curves([values], [bounded_at_zero])[0]
+    if curve is None:
         return None
-    min_val, max_val = float(values.min()), float(values.max())
-    if math.isclose(min_val, max_val):
-        span = abs(min_val) * 0.1 or 1.0
-        min_val -= span
-        max_val += span
-    try:
-        n = len(values)
-        std = float(np.std(values, ddof=1))
-        if std < 1e-10:
-            # All values effectively identical (std may be float noise) — use a small bandwidth
-            h = abs(float(values[0])) * 0.01 or 0.1
-        else:
-            h = 1.06 * std * n ** (-0.2)
-
-        if bounded_at_zero and min_val >= 0.0:
-            # Reflection at 0: mirror data into the negative half so the KDE
-            # boundary at 0 gets a zero-derivative correction, then fold back.
-            work_vals = np.concatenate([-values, values])
-            x_fine, density_fine = _kde_evaluate(work_vals, h)
-            mask = x_fine >= 0.0
-            x_fine, density_fine = x_fine[mask], density_fine[mask] * 2.0
-            area = np.trapezoid(density_fine, x_fine)
-            if area > 0:
-                density_fine /= area
-            # Sample output from actual data minimum, not from 0. The boundary
-            # reflection is a statistical technique on the fine internal grid;
-            # outputting from 0 extends the chart far into unobserved territory
-            # for species with min > 0 (e.g. desert plants with precip >> 0mm).
-            xs = np.linspace(min_val, max_val, _KDE_N_POINTS)
-        else:
-            x_fine, density_fine = _kde_evaluate(values, h)
-            xs = np.linspace(min_val, max_val, _KDE_N_POINTS)
-
-        density = np.maximum(np.interp(xs, x_fine, density_fine), 0.0)
-        return {
-            "points": xs.tolist(),
-            "density": density.tolist(),
-            "min": min_val,
-            "max": max_val,
-            "bandwidth": h,
-            "mode": float(xs[int(np.argmax(density))]),
-        }
-    except Exception:
-        return None
+    del curve["entropy"]
+    return {**curve, "points": curve["points"].tolist(), "density": curve["density"].tolist()}
 
 
 def _von_mises_kde_curve(values_deg: np.ndarray) -> dict | None:
@@ -1419,30 +1206,16 @@ def _circ_stats_streaming(
 
 def _continuous_stats_exact(
     values: np.ndarray, unique_samples: int, kde: dict | None, *, discrete: bool = False,
-    precomputed: tuple[float, float, float, float, float, float, float] | None = None,
 ) -> dict:
-    """Exact continuous stats via numpy (faster than pd.describe for small arrays).
-
-    `precomputed`, when given, is (q10, q25, q50, q75, q90, mean, std) already
-    computed elsewhere — see _process_leaf_df, which batches these across all
-    of a taxon's continuous columns in one vectorized numpy call instead of
-    calling percentile/mean/std once per column (169 separate small numpy
-    calls per taxon otherwise, each paying its own fixed overhead). Discrete
-    columns and every other caller keep computing them here as before.
-    """
-    if precomputed is not None:
-        q10, q25, q50, q75, q90, mean, std = precomputed
-    else:
-        q10, q25, q50, q75, q90 = np.percentile(values, [10, 25, 50, 75, 90])
-        mean = float(np.mean(values))
-        std = float(np.std(values, ddof=1)) if len(values) > 1 else 0.0
-        if not math.isfinite(std):
-            std = 0.0
+    """Exact continuous stats via numpy (faster than pd.describe for small arrays)."""
+    q10, q25, q50, q75, q90 = np.percentile(values, [10, 25, 50, 75, 90])
+    mean = float(np.mean(values))
+    std = float(np.std(values, ddof=1)) if len(values) > 1 else 0.0
+    if not math.isfinite(std):
+        std = 0.0
     if discrete:
-        counts = Counter(int(v) for v in values)
-        total = sum(counts.values())
-        probs = np.array([c / total for c in counts.values()], dtype=float)
-        entropy_val: float | None = float(_scipy_entropy(probs)) if total > 0 else None
+        counts = np.unique(np.asarray(values).astype(np.int64), return_counts=True)[1]
+        entropy_val: float | None = float(_scipy_entropy(counts)) if len(counts) else None
     elif kde is not None:
         xs = np.array(kde["points"])
         dens = np.array(kde["density"])
@@ -1559,16 +1332,9 @@ def _ordinal_stat_entries(layer_id: str, layer: dict, counts: Counter, stats: di
         entries.append({"variable": layer_id, "metric": metric, "value": float(stats[metric])})
     for cls_id, count in counts.items():
         entries.append({"variable": layer_id, "metric": f"class_{cls_id}", "value": count / total if total else 0.0})
-    base_id = re.sub(r'_(avg|sum|mode|mean|min|max)_\d+h$', '', layer_id)
-    legend_path = Path("config/gis/legends") / f"{base_id}_legend.json"
-    if legend_path.exists():
-        try:
-            known_ids = {int(c["id"]) for c in json.loads(legend_path.read_text()).get("classes", [])}
-            for cls_id in known_ids:
-                if cls_id not in counts:
-                    entries.append({"variable": layer_id, "metric": f"class_{cls_id}", "value": 0.0})
-        except Exception:
-            pass
+    for cls_id in _valid_class_ids(layer_id) or ():
+        if cls_id not in counts:
+            entries.append({"variable": layer_id, "metric": f"class_{cls_id}", "value": 0.0})
     return entries
 
 
@@ -1715,6 +1481,31 @@ class _DirStatsTarget:
         _write_density_grid(self.directory, rows)
 
 
+def _list_array(arrays: list) -> pa.ListArray:
+    offsets = np.cumsum([0, *(len(a) for a in arrays)], dtype=np.int32)
+    return pa.ListArray.from_arrays(pa.array(offsets), pa.array(np.concatenate(arrays), type=pa.float64()))
+
+
+def _row_columns(taxon_key: str, rows: list[dict]) -> dict:
+    """Table columns for one taxon's rows (all with the same fields). Going
+    through pandas or from_pylist costs ms per taxon."""
+    columns: dict = {"taxon_key": [taxon_key] * len(rows)}
+    for field in rows[0]:
+        values = [r[field] for r in rows]
+        columns[field] = _list_array(values) if field in ("points", "density") else values
+    return columns
+
+
+def _stats_columns(taxon_key: str, stats: dict[str, dict]) -> dict:
+    """Table columns for one taxon's {variable: {metric: value}}."""
+    fields = dict.fromkeys(f for s in stats.values() for f in s)
+    return {
+        "taxon_key": [taxon_key] * len(stats),
+        "variable": list(stats),
+        **{f: [s.get(f) for s in stats.values()] for f in fields},
+    }
+
+
 class StatsSink:
     """Buffers one tree-depth level's computed stats into shared per-type
     staged parquet chunks (one streaming ParquetWriter per type, opened on
@@ -1775,17 +1566,14 @@ class StatsSink:
 
     def write_numerical(self, taxon_key: str, stats: dict[str, dict], pheno_meta: dict | None = None) -> None:
         if stats:
-            frame = pd.DataFrame.from_dict(stats, orient="index")
-            frame.index.name = "variable"
-            frame = frame.reset_index()
-            frame.insert(0, "taxon_key", taxon_key)
+            columns = _stats_columns(taxon_key, stats)
             # Same "mode" all-None -> object/null dtype risk as write_circular
             # (mode_val = counts.most_common(1)[0][0] if counts else None) —
             # forces float64 so a taxon with no discrete-mode data doesn't
             # break this level's ParquetWriter schema for every taxon after it.
-            if "mode" in frame.columns:
-                frame["mode"] = frame["mode"].astype("float64")
-            self._write("numerical_stats", pa.Table.from_pandas(frame, preserve_index=False))
+            if "mode" in columns:
+                columns["mode"] = pa.array(columns["mode"], type=pa.float64())
+            self._write("numerical_stats", pa.table(columns))
         if pheno_meta:
             counts = json.loads(pheno_meta["phenology_counts"])
             if counts:
@@ -1795,43 +1583,34 @@ class StatsSink:
     def write_circular(self, taxon_key: str, stats: dict[str, dict]) -> None:
         if not stats:
             return
-        frame = pd.DataFrame.from_dict(stats, orient="index")
-        frame.index.name = "variable"
-        frame = frame.reset_index()
-        frame.insert(0, "taxon_key", taxon_key)
+        columns = _stats_columns(taxon_key, stats)
         # "mode" is None whenever a variable's KDE couldn't be computed (see
         # _circ_stats_exact/_circ_stats_streaming) — if that happens to be
-        # true for every row in this taxon's frame, pandas infers an object
-        # dtype full of None, which pa.Table.from_pandas then converts to
-        # Arrow type `null` instead of `double`. The very first taxon this
+        # true for every row in this taxon's table, Arrow infers type `null`
+        # instead of `double`. The very first taxon this
         # ParquetWriter (one per tree level, see _write) ever sees fixes its
         # schema; every later taxon must match exactly, so a `null`-typed
         # "mode" column here breaks the write the moment it's a different
         # type than whatever the level's first taxon happened to have.
         # Confirmed in practice: repeated "Table schema does not match
         # schema used to create file" failures, all on this exact column.
-        frame["mode"] = frame["mode"].astype("float64")
-        self._write("circular_stats", pa.Table.from_pandas(frame, preserve_index=False))
+        columns["mode"] = pa.array(columns["mode"], type=pa.float64())
+        self._write("circular_stats", pa.table(columns))
 
     def write_nominal(self, taxon_key: str, entries: list[dict]) -> None:
         if not entries:
             return
-        frame = pd.DataFrame(entries)
-        frame.insert(0, "taxon_key", taxon_key)
-        self._write("nominal_stats", pa.Table.from_pandas(frame, preserve_index=False))
+        self._write("nominal_stats", pa.table(_row_columns(taxon_key, entries)))
 
     def write_ordinal(self, taxon_key: str, entries: list[dict]) -> None:
         if not entries:
             return
-        frame = pd.DataFrame(entries)
-        frame.insert(0, "taxon_key", taxon_key)
-        self._write("ordinal_stats", pa.Table.from_pandas(frame, preserve_index=False))
+        self._write("ordinal_stats", pa.table(_row_columns(taxon_key, entries)))
 
     def write_density(self, taxon_key: str, rows: list[dict]) -> None:
         if not rows:
             return
-        stamped = [{**r, "taxon_key": taxon_key} for r in rows]
-        self._write("density", pa.Table.from_pylist(stamped))
+        self._write("density", pa.table(_row_columns(taxon_key, rows)))
 
     def write_density_grid(self, taxon_key: str, rows: list[dict]) -> None:
         if not rows:
@@ -1886,238 +1665,49 @@ def _bulk_numeric_block(df: pd.DataFrame, cols: list[str]) -> np.ndarray:
     ])
 
 
-def _batched_continuous_stats(
-    block: np.ndarray, col_block_idx: dict[str, int], cont_cols: list[str]
-) -> dict[str, tuple[float, float, float, float, float, float, float]]:
-    """(q10, q25, q50, q75, q90, mean, std) for every continuous column at
-    once, fed into _continuous_stats_exact's `precomputed` param.
+def _batched_continuous_stats(block: np.ndarray, cols: list[str]) -> dict[str, dict]:
+    """_continuous_stats_exact's fields, except those that need a density
+    curve, for every column at once. block has a row per column of cols, each
+    with at least one finite value; others are ignored.
 
-    Matches the per-column `values = col[isfinite(col)]; np.percentile(...)`
-    contract exactly: non-finite entries (NaN or +-inf) are excluded from
-    every column the same way. Columns with fewer than 2 finite values are
-    left out of the result entirely (the per-column path already
-    special-cases those — std=0 for exactly one value, and a wholly-empty
-    column never reaches _continuous_stats_exact at all) — the caller falls
-    back to computing those individually via `precomputed=None`.
-
-    Percentiles are NOT computed via np.nanpercentile(..., axis=0): numpy
-    only vectorizes that across columns when every column has the same
-    number of non-NaN values. Columns here have different occurrence
-    counts of missing GIS data, so with ragged NaN counts nanpercentile
-    silently falls back to calling apply_along_axis once per column
-    internally — confirmed via cProfile: identical per-column call counts
-    to before this function existed, i.e. zero actual vectorization despite
-    the vectorized-looking call. Sorting the whole block once (a single
-    real vectorized op — NaNs sort to the end) and gathering each column's
-    interpolated percentile by its own valid-count via fancy indexing
-    reproduces np.percentile's exact linear-interpolation formula
-    (virtual index h = (n-1)*p, lerp between floor/ceil) without that
-    fallback. nanmean/nanstd, by contrast, are simple reductions (sum/count
-    per column) that numpy already vectorizes for real across ragged
-    columns — those stay as-is.
+    np.nanpercentile isn't vectorized when columns miss different numbers of
+    values, so this sorts once and interpolates, by np.percentile's formula.
     """
-    idx = [col_block_idx[c] for c in cont_cols]
-    sub = block[:, idx]
-    finite = np.isfinite(sub)
-    n_valid = finite.sum(axis=0)
-    keep = n_valid >= 2
-    if not keep.any():
+    if not cols:
         return {}
-    masked = np.where(finite, sub, np.nan)[:, keep]
-    n_valid = n_valid[keep]
-    with np.errstate(all="ignore"):
-        means = np.nanmean(masked, axis=0)
-        stds = np.nanstd(masked, axis=0, ddof=1)
-    stds = np.where(np.isfinite(stds), stds, 0.0)
+    values = np.where(np.isfinite(block), block, np.nan)
+    values.sort(axis=1)  # NaN last
+    row = np.arange(len(cols))
+    n = (~np.isnan(values)).sum(axis=1)
+    mean = np.nansum(values, axis=1) / n
+    std = np.sqrt(np.nansum((values - mean[:, None]) ** 2, axis=1) / np.maximum(n - 1, 1))
 
-    sorted_block = np.sort(masked, axis=0)  # NaNs sort last; valid values occupy [0, n_valid) per column
-    n_cols = masked.shape[1]
-    col_idx = np.arange(n_cols)
-    q_levels = np.array([10.0, 25.0, 50.0, 75.0, 90.0]) / 100.0
-    h = np.outer(q_levels, (n_valid - 1).astype(np.float64))  # (5, n_cols) virtual index per level/col
-    lo = np.floor(h).astype(np.intp)
-    hi = np.ceil(h).astype(np.intp)
-    frac = h - lo
-    lo_vals = sorted_block[lo, col_idx]
-    hi_vals = sorted_block[hi, col_idx]
-    pcts = lo_vals + frac * (hi_vals - lo_vals)
-    kept_cols = [c for c, k in zip(cont_cols, keep) if k]
+    def quantile(q: float) -> np.ndarray:
+        at = (n - 1) * q
+        lo = np.floor(at).astype(np.intp)
+        below, above = values[row, lo], values[row, np.ceil(at).astype(np.intp)]
+        return below + (at - lo) * (above - below)
+
+    q10, q25, q50, q75, q90 = (quantile(q) for q in (0.10, 0.25, 0.50, 0.75, 0.90))
+    low, high = values[:, 0], values[row, n - 1]
+    fields = {
+        "count": n, "unique_samples": n, "min": low,
+        "10th_percentile": q10, "25th_percentile": q25, "median": q50,
+        "75th_percentile": q75, "90th_percentile": q90, "max": high,
+        "mean": mean, "std": std, "variance": std ** 2,
+        "iqr": q75 - q25, "10_90_range": q90 - q10, "range": high - low,
+    }
     return {
-        col: (float(pcts[0, j]), float(pcts[1, j]), float(pcts[2, j]),
-              float(pcts[3, j]), float(pcts[4, j]), float(means[j]), float(stds[j]))
-        for j, col in enumerate(kept_cols)
+        col: dict(zip(fields, row_values))
+        for col, row_values in zip(cols, zip(*(v.tolist() for v in fields.values())))
     }
 
 
 def _process_leaf_df(target, taxon_key: str, df: pd.DataFrame, layer_meta: dict[str, dict]) -> None:
     """Compute exact stats from a pre-loaded, pre-filtered DataFrame and write all outputs."""
-    gis_cols = [col for col in df.columns if col in layer_meta]
-    if not gis_cols:
-        return
-
-    numerical_stats: dict[str, dict] = {}
-    circular_stats: dict[str, dict] = {}
-    nominal_entries: list[dict] = []
-    ordinal_entries: list[dict] = []
-    density_rows: list[dict] = []
-
-    col_vtype = {col: _layer_value_type(layer_meta[col]) for col in gis_cols}
-    numeric_like_cols = [c for c in gis_cols if col_vtype.get(c) in _NUMERIC_LIKE_TYPES]
-    block = _bulk_numeric_block(df, numeric_like_cols) if numeric_like_cols else None
-    col_block_idx = {c: i for i, c in enumerate(numeric_like_cols)}
-    cont_cols = [
-        c for c in numeric_like_cols
-        if col_vtype[c] in (ValueType.RATIO, ValueType.INTERVAL) and not _is_discrete(layer_meta[c])
-    ]
-    precomputed_by_col = _batched_continuous_stats(block, col_block_idx, cont_cols) if cont_cols else {}
-
-    # Cache total unique count — reused across columns with no nulls (the common case).
-    _total_unique: int | None = None
-
-    def _col_unique_mask(nan_mask: np.ndarray) -> int:
-        """Same contract as _col_unique below, but driven off a numpy
-        nan-mask sourced from `block` — used by the RATIO/INTERVAL/CIRCULAR
-        branches below, which no longer fetch their column via df[col] at
-        all (see numeric_like_cols/block above)."""
-        nonlocal _total_unique
-        if not nan_mask.any():
-            if _total_unique is None:
-                _total_unique = int(df["catalogNumber"].nunique())
-            return _total_unique
-        return int(df.loc[~nan_mask, "catalogNumber"].nunique())
-
-    def _col_unique(raw: pd.Series) -> int:
-        """catalogNumber-uniqueness for a column's non-null rows. Used by
-        NOMINAL/ORDINAL below, which still need the actual Series (for
-        Counter-based counting) so have it in hand already."""
-        nonlocal _total_unique
-        if not raw.isna().any():
-            if _total_unique is None:
-                _total_unique = int(df["catalogNumber"].nunique())
-            return _total_unique
-        return int(df.loc[raw.notna(), "catalogNumber"].nunique())
-
-    for col in gis_cols:
-        layer = layer_meta[col]
-        vtype = col_vtype[col]
-        if vtype is None:
-            continue
-
-        match vtype:
-            case ValueType.RATIO | ValueType.INTERVAL:
-                col_values = block[:, col_block_idx[col]]
-                nan_mask = np.isnan(col_values)
-                values = col_values[np.isfinite(col_values)]
-                if values.size == 0:
-                    continue
-                unique = _col_unique_mask(nan_mask)
-                if _is_discrete(layer):
-                    counts_c = Counter(int(v) for v in values)
-                    stats = _continuous_stats_exact(values, unique, None, discrete=True)
-                    stats["mode"] = counts_c.most_common(1)[0][0]
-                    min_val, max_val = int(values.min()), int(values.max())
-                    total = len(values)
-                    all_bins = [(k, counts_c.get(k, 0)) for k in range(min_val, max_val + 1)]
-                    density_rows.append({
-                        "variable": col,
-                        "count": stats["count"],
-                        "sampleCount": total,
-                        "pointCount": len(all_bins),
-                        "points": [float(k) for k, _ in all_bins],
-                        "density": [float(v / total) for _, v in all_bins],
-                        "min": float(min_val),
-                        "max": float(max_val),
-                        "bandwidth": 0.0,
-                    })
-                else:
-                    kde = build_density_curve(values, vtype)
-                    stats = _continuous_stats_exact(values, unique, kde, precomputed=precomputed_by_col.get(col))
-                    if kde:
-                        density_rows.append({
-                            "variable": col,
-                            "count": stats["count"],
-                            "sampleCount": len(values),
-                            "pointCount": len(kde["points"]),
-                            "points": kde["points"],
-                            "density": kde["density"],
-                            "min": kde["min"],
-                            "max": kde["max"],
-                            "bandwidth": kde["bandwidth"],
-                        })
-                numerical_stats[col] = stats
-
-            case ValueType.NOMINAL:
-                raw_full = df[col]
-                raw = raw_full.dropna()
-                if raw.empty:
-                    continue
-                unique = _col_unique(raw_full)
-                raw_counts: Counter = _filter_to_known_classes(Counter(int(float(v)) for v in raw), col)
-                if not raw_counts:
-                    continue
-                summary, _ = _nominal_stats(raw_counts, unique)
-                nominal_entries.extend(_nominal_cat_entries(col, layer, raw_counts, summary))
-
-            case ValueType.ORDINAL:
-                raw_full = df[col]
-                raw = raw_full.dropna()
-                if raw.empty:
-                    continue
-                unique = _col_unique(raw_full)
-                ord_counts: Counter = _filter_to_known_classes(Counter(int(float(v)) for v in raw), col)
-                if not ord_counts:
-                    continue
-                stats = _ordinal_stats(ord_counts, unique)
-                if not stats:
-                    continue
-                ordinal_entries.extend(_ordinal_stat_entries(col, layer, ord_counts, stats))
-
-            case ValueType.CIRCULAR:
-                col_values = block[:, col_block_idx[col]]
-                nan_mask = np.isnan(col_values)
-                values = col_values[np.isfinite(col_values)]
-                if values.size == 0:
-                    continue
-                unique = _col_unique_mask(nan_mask)
-                kde = build_density_curve(values, vtype)
-                rad = np.deg2rad(values)
-                cos_s = float(np.sum(np.cos(rad)))
-                sin_s = float(np.sum(np.sin(rad)))
-                stats = _circ_stats_streaming(cos_s, sin_s, len(values), unique, kde)
-                if kde:
-                    density_rows.append({
-                        "variable": col,
-                        "count": stats["count"],
-                        "sampleCount": len(values),
-                        "pointCount": len(kde["points"]),
-                        "points": kde["points"],
-                        "density": kde["density"],
-                        "min": kde["min"],
-                        "max": kde["max"],
-                        "bandwidth": kde["bandwidth"],
-                    })
-                circular_stats[col] = stats
-
-            case _:
-                raise NotImplementedError(f"Stats not implemented for value type {vtype!r}")
-
-    density_grid_rows: list[dict] = []
-    for group, cols in composition_group_members(layer_meta).items():
-        if not set(cols) <= set(gis_cols):
-            continue
-        triples = df[cols].dropna().to_numpy(dtype=np.float64)
-        grid = build_ternary_density_grid(triples)
-        if grid is not None:
-            density_grid_rows.append({"variable": group, **grid})
-
-    pheno_counts = compute_phenology_counts(df)
-    pheno_meta = {"phenology_counts": json.dumps(dict(pheno_counts))} if pheno_counts else None
-    target.write_numerical(taxon_key, numerical_stats, pheno_meta)
-    target.write_circular(taxon_key, circular_stats)
-    target.write_nominal(taxon_key, nominal_entries)
-    target.write_ordinal(taxon_key, ordinal_entries)
-    target.write_density(taxon_key, density_rows)
-    target.write_density_grid(taxon_key, density_grid_rows)
+    acc = _df_to_acc(df, layer_meta)
+    if acc is not None:
+        _write_stats_from_acc(target, taxon_key, acc, layer_meta)
 
 
 def process_observations_df(directory: Path, df: pd.DataFrame, layer_meta: dict[str, dict]) -> None:
@@ -2128,48 +1718,6 @@ def process_observations_df(directory: Path, df: pd.DataFrame, layer_meta: dict[
     rather than reading from a fixed occurrence.parquet path.
     """
     _process_leaf_df(_DirStatsTarget(directory), "", df, layer_meta)
-
-
-def _process_leaf(taxon: TaxonRecord, target, layer_meta: dict[str, dict]) -> None:
-    needed = list(_OCC_BASE_COLS | layer_meta.keys())
-    table = _read_own_rows(taxon["taxon_key"], columns=needed)
-    if table.num_rows == 0:
-        return
-    df = _filter_df(table.to_pandas())
-    if df.empty:
-        return
-    _process_leaf_df(target, taxon["taxon_key"], df, layer_meta)
-
-
-def _collect_species_df(taxon: TaxonRecord, taxon_dir: Path, layer_meta: dict[str, dict]) -> pd.DataFrame | None:
-    """Combine occurrence data for a SPECIES and all its subspecies-equivalent descendants.
-
-    Deduplicates by catalogNumber so shared observations are not double-counted
-    (a defensive check — the consolidated file already guarantees each
-    catalogNumber appears at most once, so this is normally a no-op).
-    """
-    needed = list(_OCC_BASE_COLS | layer_meta.keys())
-    table = _read_species_rows(taxon, columns=needed)
-    if table.num_rows == 0:
-        return None
-    df = _filter_df(table.to_pandas())
-    if df.empty:
-        return None
-    return df.drop_duplicates(subset=["catalogNumber"])
-
-
-def _process_species(taxon: TaxonRecord, taxon_dir: Path, target, layer_meta: dict[str, dict]) -> None:
-    """Compute exact stats for a SPECIES, rolling in all subspecies observations."""
-    df = _collect_species_df(taxon, taxon_dir, layer_meta)
-    if df is None or df.empty:
-        return
-    _process_leaf_df(target, taxon["taxon_key"], df, layer_meta)
-    # Save accumulator so genus (parent) can merge without re-reading parquets.
-    # The acc includes all subspecies data (already combined by _collect_species_df).
-    # This stays a per-taxon-directory file — unlike the stats output above,
-    # a parent needs to fetch a *specific* child's accumulator, not a batch.
-    taxon_dir.mkdir(parents=True, exist_ok=True)
-    _save_acc(taxon_dir, _df_to_acc(df, layer_meta))
 
 
 def collect_taxon_df(taxon: TaxonRecord, storage: ParquetStorage | None = None) -> pd.DataFrame | None:
@@ -2348,41 +1896,6 @@ def compute_location_filtered_stats(
 
 
 # ---------------------------------------------------------------------------
-# Non-leaf (streaming) processing
-# ---------------------------------------------------------------------------
-
-def _process_nonleaf(taxon: TaxonRecord, taxon_dir: Path, target, layer_meta: dict[str, dict]) -> None:
-    child_accs: list[dict] = []
-
-    # Include any direct observations on this taxon (e.g. genus-level GBIF records
-    # not identified to species). Rare but valid.
-    needed = list(_OCC_BASE_COLS | layer_meta.keys())
-    table = _read_own_rows(taxon["taxon_key"], columns=needed)
-    if table.num_rows > 0:
-        df = _filter_df(table.to_pandas())
-        if not df.empty:
-            child_accs.append(_df_to_acc(df, layer_meta))
-
-    # Collect all direct children's accumulators, then batch-merge in one shot.
-    # Each child already accumulated its entire subtree (species acc = species + subspecies).
-    for child in get_children(taxon["taxon_key"]):
-        child_acc = _load_acc(TREE_ROOT / child["path"])
-        if child_acc is not None:
-            child_accs.append(child_acc)
-
-    if not child_accs:
-        return
-
-    acc = _merge_accs_batch(child_accs)
-
-    taxon_dir.mkdir(parents=True, exist_ok=True)
-    _save_acc(taxon_dir, acc)
-    _write_stats_from_acc(target, taxon["taxon_key"], acc, layer_meta)
-
-
-
-
-# ---------------------------------------------------------------------------
 # Public entry point
 # ---------------------------------------------------------------------------
 
@@ -2394,26 +1907,35 @@ def compute_taxon_stats(
 ) -> None:
     """Compute and write summary stats for one taxon node into the given sink.
 
-    SUBSPECIES/VARIETY/FORM use exact stats from their own occurrence rows.
-    SPECIES combine their own observations with any subspecies-equivalent descendants
-    before computing exact stats (so a species always reflects all sub-rank obs).
-    Higher taxa merge descendants' accumulator state (T-Digest + reservoir) rather
-    than rescanning raw occurrences. Must be called in leaf-first (bottom-up) order
-    so a non-leaf taxon's merge can read its already-completed children's .acc files.
+    Combines the taxon's own rows with its children's accumulators, which already
+    cover everything below them. So this must be called bottom-up. SUBSPECIES/
+    VARIETY/FORM only use their own rows. Stats of a SPECIES are always exact;
+    higher taxa are exact up to _KDE_MAX_SAMPLES rows (see "Accumulators").
 
     ``sink`` batches this call's output with every other taxon at the same tree
     depth into shared per-level chunk files — see scripts/process_tree.py::run_stats.
     ``layer_meta`` may be pre-built and passed in to avoid rebuilding it for every taxon.
     """
-    taxon_dir = TREE_ROOT / taxon["path"]
     if layer_meta is None:
         layer_meta = {layer["id"]: layer for layer in layers}
-    rank = taxon["rank"]
-    if rank in CONFIG.subspecies_equivalents:
-        _process_leaf(taxon, sink, layer_meta)
-    elif rank == CONFIG.species_rank:
-        _process_species(taxon, taxon_dir, sink, layer_meta)
-    else:
-        _process_nonleaf(taxon, taxon_dir, sink, layer_meta)
+    key = str(taxon["taxon_key"])
 
+    def parts() -> Iterator[dict]:
+        own = _own_quality_rows(key, layer_meta)
+        if not own.empty and (acc := _df_to_acc(own, layer_meta)) is not None:
+            yield acc
+        if taxon["rank"] in CONFIG.subspecies_equivalents:
+            return
+        catalog = load_catalog()
+        for child_key in _children_index(catalog).get(key, []):
+            if (acc := _load_acc(TREE_ROOT / catalog[child_key]["path"])) is not None:
+                yield acc
 
+    is_leaf = taxon["rank"] in CONFIG.subspecies_equivalents or taxon["rank"] == CONFIG.species_rank
+    acc = _merge_accs(parts(), layer_meta, max_rows=math.inf if is_leaf else _KDE_MAX_SAMPLES)
+    if acc is None:
+        return
+    _write_stats_from_acc(sink, key, acc, layer_meta)
+    if len(acc["priority"]) > _KDE_MAX_SAMPLES:
+        acc = _merge_accs([acc], layer_meta)
+    _save_acc(TREE_ROOT / taxon["path"], acc)

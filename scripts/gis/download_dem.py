@@ -155,7 +155,7 @@ MIN_PATCH_KM2 = 20.0   # smaller patches are coastline specks; their windows are
 # Only the Southern Ocean islands and the land south of the published 57°S
 # edge — the gaps that show. Further north the misses are thin tile-edge
 # strips (Greenland, Ellesmere, Severnaya Zemlya) and a few antimeridian
-# tiles; raise this to 90 to fill those too (~12+ h more on GamBase).
+# tiles; raise this to 90 to fill those too (~12+ h more on the rebuild host).
 MAX_FILL_LAT = -40.0
 MIN_ELEV_STD_M = 2.0          # flatter gap patches are water surfaces
 # GEDTM30 masks these two outright (their get_mask_layer); keep them empty.

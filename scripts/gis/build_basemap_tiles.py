@@ -153,8 +153,8 @@ ALL_STYLES = (
 
 # State tracking, same shape/mechanism as scripts/build_temporal.py's
 # _TEMPORAL_STATE_PATH/_push_temporal_state — a local file for `/status` to
-# read directly (GamBase) plus a push to WHEREWILD_STATUS_PUSH_URL for when
-# this runs on gambaby and the API needs it pushed rather than read locally.
+# read directly (rebuild host) plus a push to WHEREWILD_STATUS_PUSH_URL for when
+# this runs on another machine and the API needs it pushed rather than read locally.
 # Only written for real (--area planet) runs — a --area monaco test build
 # isn't something the status page should show.
 BASEMAP_STATE_PATH = Path("data/basemap_state.json")
@@ -233,7 +233,7 @@ def _push_basemap_files() -> None:
     """
     dest = os.environ.get("WW_SYNC_DEST")
     if not dest:
-        raise RuntimeError("WW_SYNC_DEST env var must be set (e.g. gambaby:/path/to/data)")
+        raise RuntimeError("WW_SYNC_DEST env var must be set (e.g. user@host:/path/to/data)")
     tiles_dest = dest.rstrip("/") + "/gis/tiles"
 
     min_free_gb = float(os.environ.get("WW_PUSH_MIN_FREE_GB", "50"))

@@ -33,6 +33,7 @@ from rasterio.windows import Window
 from rasterio.windows import from_bounds as window_from_bounds
 from rasterio.windows import transform as window_transform
 
+from util.remote_layers import remote_layer_path
 from util.storage import ParquetStorageProxy
 
 CATALOG_PATH = Path("config/gis/catalog.json")
@@ -55,7 +56,8 @@ def _extra_layers_dirs() -> list[Path]:
 def resolve_layer_path(base_dir: Path, filename: str) -> Path:
     """Resolve a layer filename to its actual path.
 
-    Checks base_dir first, then each of _extra_layers_dirs() in order.
+    Checks base_dir first, then each of _extra_layers_dirs() in order, then
+    the layers served from another machine, if any (util.remote_layers).
     Falls back to base_dir / filename if not found anywhere, so callers see
     the expected default location in any resulting FileNotFoundError.
     """
@@ -66,7 +68,7 @@ def resolve_layer_path(base_dir: Path, filename: str) -> Path:
         candidate = extra_dir / filename
         if candidate.exists():
             return candidate
-    return primary
+    return remote_layer_path(filename) or primary
 
 
 _storage = ParquetStorageProxy(

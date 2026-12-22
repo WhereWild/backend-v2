@@ -1400,7 +1400,7 @@ def _push_rasters(out_dir: str) -> None:
     """Sync temporal rasters to the configured destination.
 
     Set WW_TEMPORAL_RASTER_DEST to an rclone remote path to push directly to
-    the production server (e.g. "gambaby:/home/gambel/wherewild/backend-v2/data/gis/temporal/rasters").
+    the production server (e.g. "user@host:/path/to/data/gis/temporal/rasters").
     Falls back to B2 if unset.
     """
     transfers = os.environ.get("WW_RCLONE_TRANSFERS", "16")

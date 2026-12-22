@@ -47,6 +47,7 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 from config.config import load_config
+from util.atomic import write_json_atomic
 
 CONFIG = load_config("global")
 
@@ -63,6 +64,9 @@ INAT_DWCA_URL = "https://www.inaturalist.org/taxa/inaturalist-taxonomy.dwca.zip"
 INAT_TAXA_FILENAME = "taxa.csv"
 
 HYBRID_MARKER = "×"
+# A hybrid formula joins two epithets with × (or a plain lowercase x):
+# "Cerastium arvense × tomentosum", "Carex demissa x lepidocarpa".
+HYBRID_FORMULA_MARKERS = (HYBRID_MARKER, "x")
 INFRASPECIFIC_MARKERS = ("var.", "subsp.", "f.", "nothosubsp.", "nothovar.")
 TAXONOMY_LEVELS = ("kingdom", "phylum", "class", "order", "family", "genus", "species")
 TSV_DELIMITER = "\t"
@@ -102,7 +106,7 @@ def _load_state() -> dict:
 
 def _save_state(state: dict) -> None:
     SYNC_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    SYNC_STATE_PATH.write_text(json.dumps(state, indent=2))
+    write_json_atomic(SYNC_STATE_PATH, state)
 
 
 # ---------------------------------------------------------------------------
@@ -148,8 +152,7 @@ def name_rank(name: str, reported_rank: str) -> str:
     if reported_rank != CONFIG.species_rank and reported_rank not in CONFIG.subspecies_equivalents:
         return reported_rank
     parts = (name or "").split()
-    # Hybrids carry an extra token: "Mentha × piperita var. piperita".
-    epithet_end = 3 if len(parts) >= 3 and parts[1] == HYBRID_MARKER else 2
+    epithet_end = _species_end(parts)
     # Case-sensitive on purpose: rank markers are always lowercase, while an
     # author initial right after the binomial ("Puccinia liberta F. Kern") isn't.
     marker = parts[epithet_end] if len(parts) > epithet_end + 1 else ""
@@ -174,20 +177,36 @@ def _with_name_rank(row: dict) -> dict:
     return row
 
 
+def _species_end(parts: list[str]) -> int:
+    """Number of leading tokens that make up the species name.
+
+    Hybrids carry extra tokens, and must keep them or they collide with a real
+    species: "× Agropogon lutosus" (hybrid genus), "Mentha × piperita"
+    (nothospecies), "Cerastium arvense × tomentosum" (hybrid formula).
+    """
+    start = 1 if parts and parts[0] == HYBRID_MARKER else 0
+    end = start + 2
+    if len(parts) > start + 2 and parts[start + 1] == HYBRID_MARKER:
+        end += 1
+    if (len(parts) > end + 1 and parts[end] in HYBRID_FORMULA_MARKERS
+            and parts[end + 1][:1].islower() and parts[end + 1].replace("-", "").isalpha()):
+        end += 2
+    return end
+
+
 def clean_name(name: str, rank: str) -> str:
     if not name:
         return ""
     parts = name.split()
 
     if rank == CONFIG.species_rank:
-        if len(parts) >= 3 and parts[1] == HYBRID_MARKER:
-            return "_".join(parts[:3])
-        return "_".join(parts[:2])
+        return "_".join(parts[:_species_end(parts)])
 
     if rank in CONFIG.subspecies_equivalents:
-        if len(parts) >= 3 and parts[2].lower() in INFRASPECIFIC_MARKERS:
-            return "_".join(parts[:4])
-        return "_".join(parts[:3])
+        end = _species_end(parts)
+        if len(parts) > end and parts[end].lower() in INFRASPECIFIC_MARKERS:
+            return "_".join(parts[:end + 2])
+        return "_".join(parts[:end + 1])
 
     return name.replace(" ", "_")
 

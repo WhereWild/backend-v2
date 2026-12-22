@@ -10,6 +10,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+import rasterio.errors
 
 import scripts.enrich_tree as et
 from util.isolation import run_isolated
@@ -236,10 +237,34 @@ def test_sample_batches_raises_on_unknown_root(tmp_path, monkeypatch):
     """An unknown root would otherwise yield an empty worklist and enrich nothing."""
     monkeypatch.setattr(et.CONFIG, "taxonomy_roots", ("6", "P"))
     with patch.object(et, "load_catalog", return_value=FAKE_CATALOG), \
-         patch.object(et, "_iter_worklist_batches") as iter_batches, \
+         patch.object(et, "_write_worklist") as write_worklist, \
          pytest.raises(RuntimeError, match=r"\['P'\]"):
         et._sample_batches([{"id": "bio1"}], tmp_path)
-    iter_batches.assert_not_called()
+    write_worklist.assert_not_called()
+
+
+def test_sample_batches_one_isolated_run_per_batch(tmp_path, monkeypatch):
+    """Every worklist row group is sampled in its own process, then the worklist is removed."""
+    occ_path = tmp_path / "occurrences.parquet"
+    _make_occurrences_parquet(occ_path)  # 2 rows
+    monkeypatch.setattr(et.CONFIG, "taxonomy_roots", ("6",))
+    monkeypatch.setattr(et, "ROW_LIMIT", 1)
+    runs = []
+
+    def _direct(target, *args):
+        runs.append(args[1])
+        target(*args)
+        return 1.0
+
+    seen = []
+    with patch.object(et, "OCCURRENCES_FILE", occ_path), \
+         patch.object(et, "load_catalog", return_value=FAKE_CATALOG), \
+         patch.object(et, "run_isolated", side_effect=_direct), \
+         patch.object(et, "_process_batch", side_effect=lambda b, layers: seen.append(b.num_rows)):
+        et._sample_batches([{"id": "bio1"}], tmp_path / "staging")
+        assert not et._worklist_path().exists()
+    assert runs == [0, 1]
+    assert seen == [1, 1]
 
 
 def test_scope_taxon_keys_unknown_root(tmp_path):
@@ -352,9 +377,17 @@ def test_process_batch_missing_file(tmp_path, capsys):
     worklist = _make_worklist(["bio1"])
     layers = [{"id": "bio1", "filename": "bio1.tif", "scale_factor": 0.1, "add_offset": 0.0}]
     with patch.object(et, "LAYERS_DIR", tmp_path / "nonexistent"):
-        et._process_batch(worklist, layers)
+        staging = et._process_batch(worklist, layers)
     out = capsys.readouterr().out
     assert "not found" in out
+    assert staging is None  # left NULL for the next run, not stored as "no data here"
+
+
+def test_process_batch_unreadable_raster_raises(tmp_path):
+    (tmp_path / "bio1.tif").write_bytes(b"not a tiff")
+    layers = [{"id": "bio1", "filename": "bio1.tif", "scale_factor": 0.1, "add_offset": 0.0}]
+    with patch.object(et, "LAYERS_DIR", tmp_path), pytest.raises(rasterio.errors.RasterioIOError):
+        et._process_batch(_make_worklist(["bio1"]), layers)
 
 
 def test_process_batch_full_flow(tmp_path):
@@ -576,7 +609,7 @@ def in_process_phases():
 
     Also roots the run at FAKE_CATALOG's kingdom so _sample_batches' root check passes.
     """
-    with patch.object(et, "run_isolated", side_effect=lambda target, *args: target(*args)) as m, \
+    with patch.object(et, "run_isolated", side_effect=lambda target, *args: (target(*args), 0.0)[1]) as m, \
          patch.object(et.CONFIG, "taxonomy_roots", ("6",)), \
          patch.object(et, "load_catalog", return_value=FAKE_CATALOG):
         yield m
@@ -618,13 +651,11 @@ def test_main_processes_batch_and_finalizes(tmp_path, capsys, in_process_phases)
     occ_path = tmp_path / "occurrences.parquet"
     _make_occurrences_parquet(occ_path)
 
-    worklist = _make_worklist(["bio1"])
     mock_ds = _mock_rasterio_open([2731.0, 2830.0], nodata=65535.0)
     with patch.object(et, "CATALOG_PATH", cat_path), \
          patch.object(et, "OCCURRENCES_FILE", occ_path), \
          patch.object(et, "STAGING_DIR", tmp_path / "staging"), \
          patch.object(et, "LAYERS_DIR", layers_dir), \
-         patch.object(et, "_iter_worklist_batches", return_value=iter([worklist])), \
          patch("rasterio.open", return_value=mock_ds):
         et.main()
     out = capsys.readouterr().out
@@ -658,15 +689,15 @@ def test_main_vars_to_enrich_filters_layers(tmp_path, in_process_phases):
     cat_path.write_text(json.dumps(FAKE_CATALOG_JSON))
     captured_layer_ids = []
 
-    def fake_iter_batches(layer_ids, root_key, *, row_limit):
+    def fake_write_worklist(layer_ids, root_key, *, row_limit, worklist_path):
         captured_layer_ids.extend(layer_ids)
-        return iter([])
+        return None
 
     with patch.object(et, "CATALOG_PATH", cat_path), \
          patch.object(et, "OCCURRENCES_FILE", tmp_path / "occurrences.parquet"), \
          patch.object(et, "STAGING_DIR", tmp_path / "staging"), \
          patch.object(et, "VARS_TO_ENRICH", ["bio1"]), \
-         patch.object(et, "_iter_worklist_batches", side_effect=fake_iter_batches):
+         patch.object(et, "_write_worklist", side_effect=fake_write_worklist):
         et.main()
 
     assert captured_layer_ids == ["bio1"]
@@ -677,15 +708,15 @@ def test_main_vars_to_enrich_none_uses_all_layers(tmp_path, in_process_phases):
     cat_path.write_text(json.dumps(FAKE_CATALOG_JSON))
     captured_layer_ids = []
 
-    def fake_iter_batches(layer_ids, root_key, *, row_limit):
+    def fake_write_worklist(layer_ids, root_key, *, row_limit, worklist_path):
         captured_layer_ids.extend(layer_ids)
-        return iter([])
+        return None
 
     with patch.object(et, "CATALOG_PATH", cat_path), \
          patch.object(et, "OCCURRENCES_FILE", tmp_path / "occurrences.parquet"), \
          patch.object(et, "STAGING_DIR", tmp_path / "staging"), \
          patch.object(et, "VARS_TO_ENRICH", None), \
-         patch.object(et, "_iter_worklist_batches", side_effect=fake_iter_batches):
+         patch.object(et, "_write_worklist", side_effect=fake_write_worklist):
         et.main()
 
     assert set(captured_layer_ids) == {"bio1", "swe", "kg2"}

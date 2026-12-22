@@ -18,12 +18,22 @@ Usage:
     VARS_TO_ENRICH=precipitation,temperature_2m python -m scripts.enrich_temporal
     CLEAR_CACHE=0 python -m scripts.enrich_temporal   # keep cache for quick re-runs
 
-The .om chunk cache under cfg.temporal_cache_dir is cleared only after a run
-finishes cleanly. If the run is interrupted (Ctrl-C, SIGTERM, crash) the cache
-is left in place as a warm cache for the rerun.
+The .om chunk cache under cfg.temporal_cache_dir is bounded to roughly two
+layers' worth of chunks: the background prefetcher works at most one layer ahead
+of processing, and each layer's chunk files are deleted once it finishes (unless
+the next layer reads the same variable). Prefetching also pauses while free disk
+is below TEMPORAL_MIN_FREE_GB, and the main thread refuses to download below
+TEMPORAL_HARD_MIN_FREE_GB rather than filling the disk. A rebuild that has to
+re-enrich most of the tree needs hundreds of GB per variable, so an unbounded
+cache filled the 3.6 TB disk on 2026-12-21.
+
+Whatever is left after a clean run is cleared at the end. If the run is
+interrupted the remaining chunks stay as a warm cache for the rerun; stale .tmp
+partials from an interrupted download are removed on startup.
 """
 from __future__ import annotations
 
+import _thread
 import gc
 import os
 import threading
@@ -36,6 +46,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from config.config import load_config
+from util.disk import DISK_EMERGENCY_USED_PCT, free_gb, start_disk_watchdog
 from util.temporal import (
     _PREFETCH_WORKERS,
     TailBuffer,
@@ -67,6 +78,17 @@ VARS_TO_ENRICH: list[str] | None = [v.strip() for v in _raw_vars.split(",") if v
 
 CLEAR_CACHE: bool = os.environ.get("CLEAR_CACHE", "1") != "0"
 
+# Free-disk floors for the chunk cache. Background prefetch waits while free space
+# is under the soft floor; a download on the critical path fails under the hard
+# floor instead of running the disk (and everything else on it) out of space.
+_MIN_FREE_GB = float(os.environ.get("TEMPORAL_MIN_FREE_GB", "100"))
+_HARD_MIN_FREE_GB = float(os.environ.get("TEMPORAL_HARD_MIN_FREE_GB", "20"))
+
+# Emergency escape: if the disk holding the cache reaches this % used (df-style,
+# see util.disk) while the stage runs, the watchdog clears the chunk cache and
+# aborts the stage.
+_EMERGENCY_USED_PCT = float(os.environ.get("TEMPORAL_EMERGENCY_USED_PCT", str(DISK_EMERGENCY_USED_PCT)))
+
 # Number of occurrence rows processed per batch. Keeps peak RSS bounded
 # regardless of total observation count.
 _BATCH_ROWS = int(os.environ.get("TEMPORAL_BATCH_ROWS", "5000000"))
@@ -86,6 +108,81 @@ def _cleanup_cache(cache_dir: str) -> None:
                 path.unlink()
         except Exception as exc:
             print(f"[cleanup] failed to remove {path}: {exc}")
+
+
+def _free_gb(path: str) -> float:
+    return free_gb(path)
+
+
+def _require_free_disk(cache_dir: str, what: str) -> None:
+    free = _free_gb(cache_dir)
+    if free < _HARD_MIN_FREE_GB:
+        raise RuntimeError(
+            f"{what}: only {free:.0f} GB free on the cache disk "
+            f"(< TEMPORAL_HARD_MIN_FREE_GB={_HARD_MIN_FREE_GB:.0f}); refusing to download more chunks"
+        )
+
+
+class DiskEmergencyError(RuntimeError):
+    pass
+
+
+def _start_disk_watchdog(cache_dir: str, stop: threading.Event, tripped: threading.Event,
+                         interval_s: float = 10.0) -> threading.Thread:
+    """Poll disk usage; at _EMERGENCY_USED_PCT clear the chunk cache and abort.
+
+    The abort interrupts the main thread (KeyboardInterrupt, turned into
+    DiskEmergencyError in main). If the main thread is stuck in C code and doesn't
+    return within two minutes, the process exits hard so the disk can't fill.
+    """
+
+    def _on_trip(_pct: float, _free: float) -> None:
+        print("[EMERGENCY] clearing temporal chunk cache and aborting enrich_temporal", flush=True)
+        tripped.set()
+        _cleanup_cache(cache_dir)
+        _thread.interrupt_main()
+        if not stop.wait(120):
+            print("[EMERGENCY] main thread did not stop; exiting", flush=True)
+            _cleanup_cache(cache_dir)
+            os._exit(75)
+
+    return start_disk_watchdog(
+        cache_dir, _on_trip, stop, threshold_pct=_EMERGENCY_USED_PCT,
+        interval_s=interval_s, name="temporal-disk-watchdog",
+    )
+
+
+def _layer_vars(layer: TemporalLayer) -> set[str]:
+    """ERA5 variables whose chunk files `layer` reads."""
+    return set(layer.sources) if layer.sources else {layer.id}
+
+
+def _remove_tmp_partials(cache_dir: str) -> None:
+    chunks = Path(cache_dir) / "chunks"
+    if not chunks.is_dir():
+        return
+    removed = 0
+    for path in chunks.glob("*.tmp"):
+        path.unlink(missing_ok=True)
+        removed += 1
+    if removed:
+        print(f"[cleanup] removed {removed} partial chunk downloads")
+
+
+def _drop_var_chunks(cache_dir: str, model: str, variables: set[str]) -> None:
+    """Delete cached chunk files (and partials) for `variables`."""
+    chunks = Path(cache_dir) / "chunks"
+    freed = 0
+    for var in variables:
+        for prefix in ("chunk_", "year_"):
+            for path in chunks.glob(f"{model}_{var}_{prefix}*"):
+                try:
+                    freed += path.stat().st_size
+                    path.unlink()
+                except FileNotFoundError:
+                    pass
+    if freed:
+        print(f"[cleanup] dropped {freed / 1e9:.1f} GB of chunks for {sorted(variables)}")
 
 
 def _rss_mb() -> float | None:
@@ -197,6 +294,7 @@ def _run_layer(
         # same _chunk_entry_for_time logic process_chunk_mode uses — not the primary
         # chunk entry, which would download the wrong file.
         if dense_chunks:
+            _require_free_disk(cfg.temporal_cache_dir, f"{layer.id} batch={batch_num}")
             t_dl = time.monotonic()
             prefetch_tasks: list[tuple[object, str]] = []
             for e in dense_chunks:
@@ -364,20 +462,61 @@ def _plan_layer_downloads(layer: TemporalLayer, occ_index_path: Path, cfg):
                         yield sec_entry, layer.model, [var]
 
 
+class _LayerGate:
+    """Tracks which layer the main thread is on so the prefetcher stays at most
+    one layer ahead and never re-downloads chunks of a layer already finished."""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self.current = 0
+
+    def advance(self, idx: int) -> None:
+        with self._cond:
+            self.current = idx
+            self._cond.notify_all()
+
+    def wait_until(self, idx: int, stop: threading.Event) -> bool:
+        """Block until the main thread reaches layer `idx`; False if stopped."""
+        with self._cond:
+            while self.current < idx and not stop.is_set():
+                self._cond.wait(timeout=1.0)
+        return not stop.is_set()
+
+
 def _start_prefetcher(
     active_layers: list[TemporalLayer],
     layer_index_paths: dict[str, Path],
     counts: dict[str, int],
     cfg,
     prefetch_stop: threading.Event,
+    gate: _LayerGate | None = None,
 ) -> threading.Thread:
+    """Prefetch dense chunks for layer i while the main thread is on layer i-1.
+
+    `active_layers` indices must match the indices passed to gate.advance().
+    Without a gate, nothing is held back (tests only).
+    """
+
+    def _fetch(layer_idx: int, entry, model: str, dl_vars: list[str]):
+        # Skip work for a layer the main thread has already finished: its chunks
+        # were (or are about to be) dropped and must not be re-downloaded.
+        if gate is not None and gate.current > layer_idx:
+            return None
+        while not prefetch_stop.is_set() and _free_gb(cfg.temporal_cache_dir) < _MIN_FREE_GB:
+            if gate is not None and gate.current > layer_idx:
+                return None
+            time.sleep(15)
+        if prefetch_stop.is_set():
+            return None
+        return _download_layer_chunk(entry, model, dl_vars, cfg.temporal_cache_dir)
+
     def _run() -> None:
         submitted = 0
         failures = 0
         try:
             with ThreadPoolExecutor(max_workers=_PREFETCH_WORKERS) as pool:
                 futs = []
-                for layer in active_layers:
+                for layer_idx, layer in enumerate(active_layers):
                     if layer.derived or prefetch_stop.is_set():
                         continue
                     if counts.get(layer.id, 0) == 0:
@@ -385,14 +524,13 @@ def _start_prefetcher(
                     idx_path = layer_index_paths.get(layer.id)
                     if idx_path is None or not idx_path.exists():
                         continue
+                    if gate is not None and not gate.wait_until(layer_idx - 1, prefetch_stop):
+                        break
                     try:
                         for entry, model, dl_vars in _plan_layer_downloads(layer, idx_path, cfg):
                             if prefetch_stop.is_set():
                                 break
-                            futs.append(pool.submit(
-                                _download_layer_chunk, entry, model, dl_vars,
-                                cfg.temporal_cache_dir,
-                            ))
+                            futs.append(pool.submit(_fetch, layer_idx, entry, model, dl_vars))
                             submitted += 1
                     except Exception as exc:
                         print(f"[prefetch-bg] {layer.id}: planning failed — {exc}")
@@ -427,6 +565,7 @@ def main() -> None:
 
     Path(cfg.temporal_cache_dir).mkdir(parents=True, exist_ok=True)
     cache_dir = Path(cfg.temporal_cache_dir)
+    _remove_tmp_partials(cfg.temporal_cache_dir)
 
     all_layers = load_temporal_layers(CATALOG_PATH)
     active_layers = _filter_layers(all_layers, VARS_TO_ENRICH)
@@ -440,6 +579,9 @@ def main() -> None:
 
     prefetch_stop = threading.Event()
     prefetch_thread: threading.Thread | None = None
+    gate = _LayerGate()
+    disk_tripped = threading.Event()
+    _start_disk_watchdog(cfg.temporal_cache_dir, prefetch_stop, disk_tripped)
     try:
         print(f"[occ_index] scanning roots={list(cfg.taxonomy_roots)}")
         counts = build_per_layer_occ_indices(
@@ -455,9 +597,10 @@ def main() -> None:
             print("[done] no observations to enrich")
         else:
             prefetch_thread = _start_prefetcher(
-                active_layers, layer_index_paths, counts, cfg, prefetch_stop,
+                active_layers, layer_index_paths, counts, cfg, prefetch_stop, gate,
             )
-            for layer in active_layers:
+            for layer_idx, layer in enumerate(active_layers):
+                gate.advance(layer_idx)
                 if layer.derived:
                     continue
                 n = counts.get(layer.id, 0)
@@ -466,6 +609,22 @@ def main() -> None:
                     continue
                 print(f"[occ_index] {layer.id}: {n} observations")
                 _run_layer(layer, layer_index_paths[layer.id], cfg)
+                # Free this layer's chunks unless the next layer reads them too.
+                next_vars: set[str] = set()
+                for nxt in active_layers[layer_idx + 1:]:
+                    if not nxt.derived and counts.get(nxt.id, 0) > 0:
+                        next_vars = _layer_vars(nxt)
+                        break
+                # Drop before advancing: the prefetcher may only start on the
+                # layer after next once nothing is deleting under it.
+                _drop_var_chunks(cfg.temporal_cache_dir, layer.model, _layer_vars(layer) - next_vars)
+                gate.advance(layer_idx + 1)
+    except KeyboardInterrupt:
+        if disk_tripped.is_set():
+            raise DiskEmergencyError(
+                f"aborted: disk reached {_EMERGENCY_USED_PCT:.0f}% used; temporal chunk cache cleared"
+            ) from None
+        raise
     finally:
         # Always tell the prefetcher to stop; it's a daemon thread so the wait
         # is short. Nothing else runs here — cache cleanup below is reached only

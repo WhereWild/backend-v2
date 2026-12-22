@@ -32,6 +32,7 @@ from pathlib import Path
 import httpx
 
 from config.config import load_config
+from util.atomic import write_json_atomic
 
 GBIF_USER = os.environ.get("GBIF_USER", "")
 GBIF_PASSWORD = os.environ.get("GBIF_PASSWORD", "")
@@ -76,7 +77,7 @@ def load_sync_state() -> dict:
 
 def save_sync_state(state: dict) -> None:
     SYNC_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    SYNC_STATE_PATH.write_text(json.dumps(state, indent=2))
+    write_json_atomic(SYNC_STATE_PATH, state)
 
 
 def _taxon_key_predicate() -> dict:

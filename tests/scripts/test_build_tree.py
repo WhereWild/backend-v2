@@ -179,6 +179,19 @@ def test_clean_name_hybrid():
     assert result == "Opuntia_×_columbiana"
 
 
+@pytest.mark.parametrize(("name", "rank", "expected"), [
+    ("Cerastium arvense × tomentosum", "SPECIES", "Cerastium_arvense_×_tomentosum"),
+    ("Carex demissa x lepidocarpa", "SPECIES", "Carex_demissa_x_lepidocarpa"),
+    ("× Agropogon lutosus (Poir.) P.Fourn.", "SPECIES", "×_Agropogon_lutosus"),
+    ("× Agropogon robinsonii (Druce) Melderis", "SPECIES", "×_Agropogon_robinsonii"),
+    ("× Dactylodenia evansii var. foo Bar", "VARIETY", "×_Dactylodenia_evansii_var._foo"),
+    ("Cerastium arvense L.", "SPECIES", "Cerastium_arvense"),
+    ("Pinus x Hook.", "SPECIES", "Pinus_x"),
+])
+def test_clean_name_hybrid_forms(name, rank, expected):
+    assert build_tree.clean_name(name, rank) == expected
+
+
 def test_clean_name_variety_with_marker():
     result = build_tree.clean_name("Opuntia polyacantha var. erinacea Foo", "VARIETY")
     assert result == "Opuntia_polyacantha_var._erinacea"
@@ -1761,6 +1774,9 @@ def test_check_leaf_name_collisions_raises_over_limit(monkeypatch):
     ("Mentha × piperita var. citrata", "SPECIES", "VARIETY"),
     ("Mentha × piperita L.", "SUBSPECIES", "SPECIES"),
     ("Plantago monanthos d'Urv.", "SUBSPECIES", "SPECIES"),
+    ("× Dactylodenia evansii var. foo", "SPECIES", "VARIETY"),
+    ("× Agropogon lutosus (Poir.) P.Fourn.", "SPECIES", "SPECIES"),
+    ("Cerastium arvense × tomentosum", "SPECIES", "SPECIES"),
 ])
 def test_name_rank_author_initials_and_hybrids(name, reported, expected):
     assert build_tree.name_rank(name, reported) == expected

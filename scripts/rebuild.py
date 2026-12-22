@@ -34,11 +34,13 @@ import json
 import os
 import shutil
 import subprocess
+import threading
 import traceback as tb
 from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
+import psutil
 
 import scripts.build_tree as build_tree
 import scripts.carry_forward as carry_forward
@@ -50,6 +52,10 @@ import scripts.gis.prop_metadata as prop_metadata
 import scripts.populate_tree as populate_tree
 import scripts.process_tree as process_tree
 import scripts.sync_gbif as sync_gbif
+from config.config import load_config
+from util.atomic import write_json_atomic
+from util.disk import start_disk_watchdog
+from util.isolation import run_isolated
 
 DATA_DIR = Path("data")
 SYNC_STATE_PATH = Path("data/sync_state.json")
@@ -71,7 +77,7 @@ def _read_sync_state() -> dict:
 
 def _write_sync_state(state: dict) -> None:
     SYNC_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    SYNC_STATE_PATH.write_text(json.dumps(state, indent=2))
+    write_json_atomic(SYNC_STATE_PATH, state)
 
 
 def _now() -> str:
@@ -87,7 +93,7 @@ def _update_pipeline(updates: dict) -> None:
     _push_pipeline_state(pipeline)
 
 
-def _set_stage(name: str, status: str) -> None:
+def _set_stage(name: str, status: str, peak_rss_mb: float | None = None) -> None:
     state = _read_sync_state()
     pipeline = state.get("pipeline", {})
     pipeline["stage"] = name
@@ -98,6 +104,8 @@ def _set_stage(name: str, status: str) -> None:
         entry["started_at"] = _now()
     elif status == "completed":
         entry["finished_at"] = _now()
+    if peak_rss_mb is not None:
+        entry["peak_rss_mb"] = round(peak_rss_mb)
     stages[name] = entry
     pipeline["stages"] = stages
     state["pipeline"] = pipeline
@@ -166,7 +174,7 @@ def _push_stage() -> None:
     """Sync the full data/ directory to the production server via rclone."""
     dest = os.environ.get("WW_SYNC_DEST")
     if not dest:
-        raise RuntimeError("WW_SYNC_DEST env var must be set (e.g. gambaby:/path/to/data)")
+        raise RuntimeError("WW_SYNC_DEST env var must be set (e.g. user@host:/path/to/data)")
 
     min_free_gb = float(os.environ.get("WW_PUSH_MIN_FREE_GB", "50"))
     check = subprocess.run(
@@ -193,13 +201,17 @@ def _push_stage() -> None:
     flags = [
         "--exclude", "taxonomy/cache/**",
         "--exclude", "gis/temporal/**",
-        # The largest layers live on prod's second disk (served from
-        # WHEREWILD_EXTRA_LAYERS_DIRS, /mnt/wherewild-disk2/layers), not under
-        # data/gis/layers on its NVMe — pushed there separately, so they must
-        # stay out of this sync or it would fill the NVMe.
-        "--exclude", "gis/layers/elevation.tif",
-        "--exclude", "gis/layers/twi.tif",
-        "--exclude", "gis/layers/direct_sun.tif",
+        # Copied separately below: sync deletes what isn't here, and a layer
+        # missing here may well exist only on prod (WW_REMOTE_LAYERS).
+        "--exclude", "gis/layers/**",
+        # Source data and crops of other projects that share data/gis; the API
+        # reads none of it.
+        "--exclude", "gis/layers_utah/**",
+        "--exclude", "gis/utah_*",
+        "--exclude", "gis/utah_lidar/**",
+        "--exclude", "gis/slco_lidar/**",
+        "--exclude", "gis/elevation_slc.tif",
+        "--exclude", "gis/macrostrat_*/**",
         # The whole basemap tile tree (basemap.pmtiles, styles/, fonts/,
         # _src/, _test/) is pushed by scripts/gis/build_basemap_tiles.py's
         # own _push_basemap_files, on its own cron — entirely separate from
@@ -238,6 +250,8 @@ def _push_stage() -> None:
         "--exclude", "pipeline_state.json",
         "--exclude", "temporal_state.json",
         "--exclude", "basemap_state.json",
+    ]
+    common = [
         "--transfers", transfers,
         # rclone logs --stats at INFO by default, below its own default
         # NOTICE level, so without this the push printed no progress at all.
@@ -245,9 +259,29 @@ def _push_stage() -> None:
         "--stats-one-line", "--stats", "1m",
     ]
     print(f"  rclone sync {DATA_DIR} → {dest}")
-    r = subprocess.run(["rclone", "sync", str(DATA_DIR), dest, *flags])
+    r = subprocess.run(["rclone", "sync", str(DATA_DIR), dest, *flags, *common])
     if r.returncode != 0:
         raise RuntimeError(f"rclone sync failed with exit code {r.returncode}")
+
+    # GIS layers: new and changed files only, nothing is ever deleted on prod
+    # (a retired layer has to be removed there by hand).
+    layers_dir = DATA_DIR / "gis" / "layers"
+    if layers_dir.is_dir():
+        layers_dest = f"{dest.rstrip('/')}/gis/layers"
+        print(f"  rclone copy {layers_dir} → {layers_dest}")
+        r = subprocess.run([
+            "rclone", "copy", str(layers_dir), layers_dest,
+            # The largest layers live on prod's second disk (served from
+            # WHEREWILD_EXTRA_LAYERS_DIRS), not
+            # on its NVMe — pushed there separately, so they must stay out of
+            # this copy or it would fill the NVMe.
+            "--exclude", "elevation.tif",
+            "--exclude", "twi.tif",
+            "--exclude", "direct_sun.tif",
+            *common,
+        ])
+        if r.returncode != 0:
+            raise RuntimeError(f"rclone copy of the GIS layers failed with exit code {r.returncode}")
 
     if STATUS_PUSH_URL:
         import urllib.request
@@ -347,6 +381,45 @@ STAGES: list[tuple[str, str, object]] = [
 ]
 
 
+class DiskEmergencyError(RuntimeError):
+    pass
+
+
+def _start_rebuild_disk_watchdog(stop: threading.Event, tripped: threading.Event) -> threading.Thread:
+    """Kill the running stage if the data disk nearly fills (util.disk).
+
+    Every stage runs in its own child process, so the watchdog kills the child
+    and everything under it (aria2c, nested run_isolated children), then
+    clears the temporal chunk cache, which is pure download cache. Stage
+    outputs and data/tmp (the carry-forward copy of the old tree) are left
+    alone, so `--stage <failed stage>` resumes once space is freed. The stage
+    loop turns the kill into DiskEmergencyError, which sends the usual
+    errored notification.
+    """
+
+    def _on_trip(_pct: float, _free: float) -> None:
+        tripped.set()
+        me = psutil.Process()
+        procs = me.children(recursive=True)
+        for proc in procs:
+            try:
+                proc.kill()
+            except psutil.NoSuchProcess:
+                pass
+        psutil.wait_procs(procs, timeout=30)
+        chunks = Path(load_config("global").temporal_cache_dir) / "chunks"
+        print(f"[EMERGENCY] killed {len(procs)} stage processes; clearing {chunks}", flush=True)
+        shutil.rmtree(chunks, ignore_errors=True)
+
+    return start_disk_watchdog(Path("data"), _on_trip, stop, interval_s=30.0, name="rebuild-disk-watchdog")
+
+
+def _run_stage(stage_id: str) -> None:
+    """Run one pipeline stage. Called in a spawned child, see main()."""
+    fn = next(f for sid, _, f in STAGES if sid == stage_id)
+    fn()
+
+
 
 def main() -> None:
     stage_ids = [s[0] for s in STAGES]
@@ -432,6 +505,8 @@ def main() -> None:
             print(f"Resuming — skipping already-completed stages: {sorted(completed_stages)}\n")
 
     inhibitor = _acquire_shutdown_inhibitor()
+    disk_stop, disk_tripped = threading.Event(), threading.Event()
+    _start_rebuild_disk_watchdog(disk_stop, disk_tripped)
     try:
         started_at = (existing.get("started_at") if resuming else None) or _now()
         _update_pipeline({
@@ -473,10 +548,24 @@ def main() -> None:
                 continue
             if stage_id == "push" and not args.push and args.stage != "push":
                 continue
-            print(f"\n--- {label} ---")
+            print(f"\n--- {label} ---", flush=True)
             _set_stage(stage_id, "in_progress")
-            fn()
-            _set_stage(stage_id, "completed")
+            # Every stage runs in its own process (util.isolation), so the
+            # memory a heavy stage keeps (glibc rarely returns it) is gone
+            # before the next one starts. Running them all in this process
+            # stacked one stage's leftovers on the next one's peak: Dec 2026,
+            # carry_forward's ~30 GB + enrich_tree's sampling child OOM-killed.
+            try:
+                peak_mb = run_isolated(_run_stage, stage_id)
+            except RuntimeError as exc:
+                if disk_tripped.is_set():
+                    raise DiskEmergencyError(
+                        f"{stage_id} aborted: data disk nearly full; killed the stage and "
+                        f"cleared the temporal chunk cache. Free space, then rerun with --stage {stage_id}"
+                    ) from exc
+                raise
+            print(f"[memory] {stage_id}: peak RSS {peak_mb / 1024:.1f} GB", flush=True)
+            _set_stage(stage_id, "completed", peak_mb)
 
         finished_at = _now()
         elapsed = int((datetime.fromisoformat(finished_at) - datetime.fromisoformat(started_at)).total_seconds())
@@ -501,6 +590,7 @@ def main() -> None:
         notify("errored", {"error": error})
         raise
     finally:
+        disk_stop.set()
         _release_inhibitor(inhibitor)
 
 

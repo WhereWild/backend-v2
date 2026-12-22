@@ -10,6 +10,7 @@ from pathlib import Path
 
 import numpy as np
 import rasterio
+import rasterio.errors
 import rasterio.transform
 import rasterio.windows
 
@@ -509,6 +510,7 @@ def sample_elevation_terrain_batch(
     want_convergence: bool = False,
     want_plan_curvature: bool = False,
     want_profile_curvature: bool = False,
+    strict: bool = False,
 ) -> dict[str, list[float | None]]:
     """Sample elevation and/or any elevation-derived terrain value in a single
     pass over elevation.tif.
@@ -519,6 +521,9 @@ def sample_elevation_terrain_batch(
 
     Returns a dict with keys matching the requested outputs. Aspect is None
     on perfectly flat ground, where it is undefined.
+
+    A failed read gives None like ground without data does, unless strict:
+    then it raises (enrichment stores the values, so it has to know).
     """
     n = len(lats)
     elev_path = resolve_layer_path(LAYERS_DIR, "elevation.tif")
@@ -603,16 +608,20 @@ def sample_elevation_terrain_batch(
                             continue
                         if np.isfinite(v):
                             results["elevation"][i] = v
+                except rasterio.errors.RasterioError:
+                    if strict:
+                        raise
                 except Exception:
                     continue
     except Exception:
-        pass
+        if strict:
+            raise
     return results
 
 
-def sample_slope_batch(lats: np.ndarray, lons: np.ndarray) -> list[float | None]:
+def sample_slope_batch(lats: np.ndarray, lons: np.ndarray, *, strict: bool = False) -> list[float | None]:
     """Compute slope (degrees) for many points with a single file open."""
-    return sample_elevation_terrain_batch(lats, lons, want_slope=True).get("slope", [None] * len(lats))
+    return sample_elevation_terrain_batch(lats, lons, want_slope=True, strict=strict).get("slope", [None] * len(lats))
 
 
 def compute_slope_at_point(lat: float, lon: float) -> float | None:
@@ -620,9 +629,9 @@ def compute_slope_at_point(lat: float, lon: float) -> float | None:
     return sample_slope_batch(np.array([lat]), np.array([lon]))[0]
 
 
-def sample_aspect_batch(lats: np.ndarray, lons: np.ndarray) -> list[float | None]:
+def sample_aspect_batch(lats: np.ndarray, lons: np.ndarray, *, strict: bool = False) -> list[float | None]:
     """Compute aspect (°, N=0 clockwise) for many points with a single file open."""
-    return sample_elevation_terrain_batch(lats, lons, want_aspect=True).get("aspect", [None] * len(lats))
+    return sample_elevation_terrain_batch(lats, lons, want_aspect=True, strict=strict).get("aspect", [None] * len(lats))
 
 
 def compute_aspect_at_point(lat: float, lon: float) -> float | None:
@@ -630,9 +639,9 @@ def compute_aspect_at_point(lat: float, lon: float) -> float | None:
     return sample_aspect_batch(np.array([lat]), np.array([lon]))[0]
 
 
-def sample_heat_load_batch(lats: np.ndarray, lons: np.ndarray) -> list[float | None]:
+def sample_heat_load_batch(lats: np.ndarray, lons: np.ndarray, *, strict: bool = False) -> list[float | None]:
     """Compute heat load (MJ cm⁻² yr⁻¹) for many points with a single file open."""
-    return sample_elevation_terrain_batch(lats, lons, want_heat_load=True).get("heat_load", [None] * len(lats))
+    return sample_elevation_terrain_batch(lats, lons, want_heat_load=True, strict=strict).get("heat_load", [None] * len(lats))
 
 
 def compute_heat_load_at_point(lat: float, lon: float) -> float | None:
@@ -640,9 +649,9 @@ def compute_heat_load_at_point(lat: float, lon: float) -> float | None:
     return sample_heat_load_batch(np.array([lat]), np.array([lon]))[0]
 
 
-def sample_convergence_batch(lats: np.ndarray, lons: np.ndarray) -> list[float | None]:
+def sample_convergence_batch(lats: np.ndarray, lons: np.ndarray, *, strict: bool = False) -> list[float | None]:
     """Compute the convergence index (±100) for many points with a single file open."""
-    return sample_elevation_terrain_batch(lats, lons, want_convergence=True).get(
+    return sample_elevation_terrain_batch(lats, lons, want_convergence=True, strict=strict).get(
         "convergence", [None] * len(lats),
     )
 
@@ -652,9 +661,9 @@ def compute_convergence_at_point(lat: float, lon: float) -> float | None:
     return sample_convergence_batch(np.array([lat]), np.array([lon]))[0]
 
 
-def sample_plan_curvature_batch(lats: np.ndarray, lons: np.ndarray) -> list[float | None]:
+def sample_plan_curvature_batch(lats: np.ndarray, lons: np.ndarray, *, strict: bool = False) -> list[float | None]:
     """Compute plan curvature (m⁻¹) for many points with a single file open."""
-    return sample_elevation_terrain_batch(lats, lons, want_plan_curvature=True).get(
+    return sample_elevation_terrain_batch(lats, lons, want_plan_curvature=True, strict=strict).get(
         "plan_curvature", [None] * len(lats),
     )
 
@@ -664,9 +673,9 @@ def compute_plan_curvature_at_point(lat: float, lon: float) -> float | None:
     return sample_plan_curvature_batch(np.array([lat]), np.array([lon]))[0]
 
 
-def sample_profile_curvature_batch(lats: np.ndarray, lons: np.ndarray) -> list[float | None]:
+def sample_profile_curvature_batch(lats: np.ndarray, lons: np.ndarray, *, strict: bool = False) -> list[float | None]:
     """Compute profile curvature (m⁻¹) for many points with a single file open."""
-    return sample_elevation_terrain_batch(lats, lons, want_profile_curvature=True).get(
+    return sample_elevation_terrain_batch(lats, lons, want_profile_curvature=True, strict=strict).get(
         "profile_curvature", [None] * len(lats),
     )
 
@@ -877,12 +886,13 @@ def derive_soil_texture_array(sand: np.ndarray, silt: np.ndarray, clay: np.ndarr
 COMPOSITION_CLASSIFIERS = {"soil_texture": derive_soil_texture_array}
 
 
-def sample_soil_texture_batch(lats: np.ndarray, lons: np.ndarray) -> list[int | None]:
+def sample_soil_texture_batch(lats: np.ndarray, lons: np.ndarray, *, strict: bool = False) -> list[int | None]:
     """Compute the USDA texture class id for many points.
 
     Points should be hilbert-sorted for GDAL block-cache locality — sand/silt/clay
     are large global SoilGrids COGs, so each is opened once and sampled with
     ds.sample(), matching the large-raster path used elsewhere for these same files.
+    strict: a failed read raises instead of giving None (see sample_elevation_terrain_batch).
     """
     n = len(lats)
     out: list[int | None] = [None] * n
@@ -907,6 +917,8 @@ def sample_soil_texture_batch(lats: np.ndarray, lons: np.ndarray) -> list[int | 
         classes = derive_soil_texture_array(readings["sand"], readings["silt"], readings["clay"])
         out = [int(v) if np.isfinite(v) else None for v in classes]
     except Exception:
+        if strict:
+            raise
         return [None] * n
     return out
 

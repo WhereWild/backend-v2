@@ -48,6 +48,7 @@ import duckdb
 
 from config.config import load_config
 from util.isolation import run_isolated
+from util.memory import DUCKDB_MEMORY_LIMIT
 from util.rankings import (
     POSITION_FILE,
     RANKINGS_FILE,
@@ -203,7 +204,7 @@ _CONSOLIDATION_ROW_GROUP_SIZE = 50_000
 # than raw occurrences, but applying the same defensive config here is cheap
 # insurance against the same failure mode as this data grows.
 _DUCKDB_SPILL_DIR = Path("data/tmp/duckdb_spill")
-_DUCKDB_MEMORY_LIMIT = "28GB"
+_DUCKDB_MEMORY_LIMIT = DUCKDB_MEMORY_LIMIT
 
 
 def _duckdb_connect() -> duckdb.DuckDBPyConnection:

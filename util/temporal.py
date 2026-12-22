@@ -47,6 +47,7 @@ from rasterio.warp import Resampling as _Resampling
 from rasterio.warp import reproject as _reproject
 
 from config.config import load_config
+from util.memory import DUCKDB_MEMORY_LIMIT
 from util.taxa import TaxonRecord, get_taxon_by_id, load_catalog
 
 CONFIG = load_config("global")
@@ -1068,7 +1069,7 @@ def build_occ_index(
 
 
 _OCC_INDEX_DUCKDB_SPILL_DIR = Path("data/tmp/duckdb_spill")
-_OCC_INDEX_DUCKDB_MEMORY_LIMIT = "28GB"
+_OCC_INDEX_DUCKDB_MEMORY_LIMIT = DUCKDB_MEMORY_LIMIT
 _OCC_INDEX_BATCH_ROWS = 500_000
 
 

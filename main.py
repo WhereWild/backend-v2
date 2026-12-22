@@ -670,7 +670,7 @@ async def push_basemap_state(body: dict):
 
 
 def _status_pipeline() -> dict | None:
-    # Prefer push-populated file (gambaby); fall back to local sync_state.json (GamBase)
+    # Prefer push-populated file (production); fall back to local sync_state.json (rebuild host)
     path = _PIPELINE_STATE_PATH if _PIPELINE_STATE_PATH.exists() else _SYNC_STATE_PATH
     if not path.exists():
         return None

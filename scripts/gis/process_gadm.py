@@ -31,6 +31,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from config.config import load_config
+from util.memory import DUCKDB_MEMORY_LIMIT
 from util.taxa import load_catalog
 
 CONFIG = load_config("global")
@@ -54,7 +55,7 @@ _LOG_INTERVAL = 100
 # need more than default memory — cheap insurance to configure it the same
 # way as the rest of the pipeline.
 _DUCKDB_SPILL_DIR = Path("data/tmp/duckdb_spill")
-_DUCKDB_MEMORY_LIMIT = "28GB"
+_DUCKDB_MEMORY_LIMIT = DUCKDB_MEMORY_LIMIT
 
 
 def _duckdb_connect() -> duckdb.DuckDBPyConnection:

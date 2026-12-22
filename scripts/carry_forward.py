@@ -37,6 +37,9 @@ from pathlib import Path
 
 import duckdb
 
+from util.atomic import write_json_atomic
+from util.memory import DUCKDB_MEMORY_LIMIT
+
 OLD_OCCURRENCES_PATH = Path("data/tmp/old_occurrences.parquet")
 OCCURRENCES_FILE = Path("data/taxonomy/occurrences.parquet")
 CATALOG_PATH = Path("config/gis/catalog.json")
@@ -58,7 +61,7 @@ _BASE_COLS = frozenset([
 # well under total RAM and giving it a real temp_directory to spill into
 # turns that into "slower", not "crashes".
 _DUCKDB_SPILL_DIR = Path("data/tmp/duckdb_spill")
-_DUCKDB_MEMORY_LIMIT = "28GB"
+_DUCKDB_MEMORY_LIMIT = DUCKDB_MEMORY_LIMIT
 
 
 def _duckdb_connect() -> duckdb.DuckDBPyConnection:
@@ -201,7 +204,7 @@ def main() -> None:
     try:
         state = json.loads(SYNC_STATE_PATH.read_text()) if SYNC_STATE_PATH.exists() else {}
         state["carry_forward"] = stats
-        SYNC_STATE_PATH.write_text(json.dumps(state, indent=2))
+        write_json_atomic(SYNC_STATE_PATH, state)
     except Exception as exc:
         print(f"[carry_forward] could not write stats to sync_state.json: {exc}")
 

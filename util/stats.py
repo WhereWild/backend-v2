@@ -2224,6 +2224,7 @@ def compute_location_filtered_stats(
     layer_meta: dict[str, dict] | None = None,
     extra_filters: list[dict] | None = None,
     polygon: BaseGeometry | None = None,
+    df: pd.DataFrame | None = None,
 ) -> dict | None:
     """Compute stats on the fly for variable_id, restricted by location, phenology, timestamp, polygon, and/or chained filters from other variables.
 
@@ -2240,9 +2241,13 @@ def compute_location_filtered_stats(
     density curve / histogram / categorical distribution this returns
     reflect a chained filter exactly like they already do for location/
     phenology/timestamp, instead of only the highlighted map markers doing so.
+
+    `df` supplies the rows directly, for a taxon too large to collect whole
+    (see util.occurrence_tiles.sample_rows).
     """
-    df = collect_taxon_df(taxon, storage=storage)
     if df is None:
+        df = collect_taxon_df(taxon, storage=storage)
+    if df is None or df.empty:
         return None
     if filter_col is not None:
         if filter_col not in df.columns:

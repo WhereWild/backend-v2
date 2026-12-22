@@ -17,10 +17,11 @@ data directory (preserving sync_state.json) and runs the full pipeline:
   8. prop_metadata   — embed /gis-editor metadata (data type + legend) into GIS layers
   9. enrich_tree     — sample GIS layer values into per-taxon occurrence parquets
  10. enrich_temporal — enrich occurrences with time-windowed ERA5 weather statistics
- 11. process_tree             — compute per-taxon summary statistics and KDE density graphs
- 12. process_tree_rankings    — compute relative rankings across all taxa
- 13. process_tree_consolidate — build global stats files
- 14. push            — sync data/ to production server (only with --push)
+ 11. occurrence_tiles — build the map-tile index of displayable occurrences
+ 12. process_tree             — compute per-taxon summary statistics and KDE density graphs
+ 13. process_tree_rankings    — compute relative rankings across all taxa
+ 14. process_tree_consolidate — build global stats files
+ 15. push            — sync data/ to production server (only with --push)
 
 Pipeline state is written to sync_state.json["pipeline"] so an external
 process (e.g. a Discord bot) can poll it without coupling to this script.
@@ -42,6 +43,7 @@ from pathlib import Path
 import httpx
 import psutil
 
+import scripts.build_occurrence_tiles as build_occurrence_tiles
 import scripts.build_tree as build_tree
 import scripts.carry_forward as carry_forward
 import scripts.enrich_temporal as enrich_temporal
@@ -374,6 +376,7 @@ STAGES: list[tuple[str, str, object]] = [
     ("prop_metadata",   "Embedding /gis-editor metadata into GIS layers",     lambda: prop_metadata.main()),
     ("enrich_tree",     "Enriching tree (GIS sampling)",                      lambda: enrich_tree.main()),
     ("enrich_temporal", "Enriching tree (temporal ERA5 weather)",              lambda: enrich_temporal.main()),
+    ("occurrence_tiles", "Building map-tile index of occurrences",            lambda: build_occurrence_tiles.main()),
     ("process_tree",             "Processing tree (summary stats + KDE)",    lambda: process_tree.run_stats()),
     ("process_tree_rankings",    "Processing tree (relative rankings)",       lambda: process_tree.run_rankings()),
     ("process_tree_consolidate", "Processing tree (global consolidation)",    lambda: process_tree.run_consolidation()),

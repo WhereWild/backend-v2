@@ -63,6 +63,25 @@ def test_tile_with_variable_keeps_missing_values_null():
     assert (body["value_range"]["min"], body["value_range"]["max"]) == (12.5, 12.5)
 
 
+def test_filtered_range_covers_all_matches_not_just_the_dots():
+    """One state is a handful of dots on the world tile."""
+    dots = ROWS.assign(value=[12.5, 13.0])
+    matches = pd.DataFrame({"bio1": [1.0, 12.5, 13.0, 90.0]})
+    with patch("util.occurrence_tiles.query_tile", return_value=(dots, COUNTS)), \
+         patch("util.occurrence_tiles.sample_rows", return_value=(matches, 4)) as sample_rows, \
+         patch("main._resolve_variable_id", side_effect=lambda v: v), \
+         patch("util.tiles.load_layers", return_value=[{"id": "bio1"}]), \
+         patch("util.units.convert_value", side_effect=lambda v, *_: v):
+        url = "/species/20/occurrences/tiles"
+        filtered = client.get(f"{url}/0/0/0?variable=bio1&start_ts=5").json()["value_range"]
+        assert sample_rows.call_args[0][2].start_ts == 5
+        plain = client.get(f"{url}/0/0/0?variable=bio1").json()["value_range"]
+        client.get(f"{url}/3/0/0?variable=bio1&start_ts=5")
+    assert (filtered["min"], filtered["max"]) == (1.0, 90.0)
+    assert (plain["min"], plain["max"]) == (12.5, 13.0)
+    assert sample_rows.call_count == 1
+
+
 @pytest.mark.parametrize("tile", ["17/0/0", "-1/0/0", "3/8/0", "3/0/-1"])
 def test_out_of_range_tile_is_rejected(tile):
     assert client.get(f"/species/20/occurrences/tiles/{tile}").status_code == 400

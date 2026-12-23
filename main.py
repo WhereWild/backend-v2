@@ -2616,16 +2616,27 @@ def _occurrence_tile_payload(df: pd.DataFrame, layer: dict | None, unit_system: 
         "license_index": [license_index.get(u) for u in license_urls],
     }
     if layer is not None and "value" in df.columns:
-        raw = pd.to_numeric(df["value"], errors="coerce").tolist()
-        values = [None if math.isnan(v) else units.convert_value(v, layer, unit_system) for v in raw]
-        payload["values"] = values
-        known = pd.Series([v for v in values if v is not None], dtype=float)
-        if len(known):
-            q_low, q_high = known.quantile([0.001, 0.999]).tolist()
-            payload["value_range"] = {
-                "min": float(known.min()), "max": float(known.max()), "q01": q_low, "q99": q_high,
-            }
+        payload["values"] = _display_values(df["value"], layer, unit_system)
+        value_range = _value_range(payload["values"])
+        if value_range is not None:
+            payload["value_range"] = value_range
     return payload
+
+
+def _display_values(column: pd.Series, layer: dict, unit_system: str | None) -> list[float | None]:
+    raw = pd.to_numeric(column, errors="coerce").tolist()
+    return [None if math.isnan(v) else units.convert_value(v, layer, unit_system) for v in raw]
+
+
+def _value_range(values: list[float | None]) -> dict[str, float] | None:
+    known = pd.Series([v for v in values if v is not None], dtype=float)
+    if known.empty:
+        return None
+    q_low, q_high = known.quantile([0.001, 0.999]).tolist()
+    return {"min": float(known.min()), "max": float(known.max()), "q01": q_low, "q99": q_high}
+
+
+_RANGE_SAMPLE_ROWS = 50_000
 
 
 @lru_cache(maxsize=2048)
@@ -2642,14 +2653,21 @@ def _cached_occurrence_tile(
         layer = next((lyr for lyr in tiles.load_layers() if lyr["id"] == variable_id), None)
         if layer is None:
             raise HTTPException(status_code=404, detail=f"Variable '{variable_id}' not found")
+    filters = _occurrence_filters(
+        location, phenology, start_ts, end_ts, _parse_extra_variable_filters(extra, unit_system),
+    )
     df, detail_counts = occurrence_tiles.query_tile(
-        taxon, z, x, y,
-        _occurrence_filters(
-            location, phenology, start_ts, end_ts, _parse_extra_variable_filters(extra, unit_system),
-        ),
+        taxon, z, x, y, filters,
         variable_id=layer["id"] if layer is not None else None, detail=detail,
     )
     payload = {**_occurrence_tile_payload(df, layer, unit_system), "detail_counts": detail_counts}
+    if z == 0 and detail == 0 and "value_range" in payload and filters.is_active():
+        # The map scales its colors by this tile's range, but one state is only a
+        # handful of dots here, so take the range from all that match instead.
+        sample, _ = occurrence_tiles.sample_rows(taxon, {layer["id"]}, filters, max_rows=_RANGE_SAMPLE_ROWS)
+        payload["value_range"] = (
+            _value_range(_display_values(sample[layer["id"]], layer, unit_system)) or payload["value_range"]
+        )
     body = json.dumps(payload, separators=(",", ":"))
     return gzip.compress(body.encode(), compresslevel=5)
 

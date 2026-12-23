@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 
 import scripts.build_temporal as bt
+import util.temporal as temporal
 from util.temporal import RASTER_WC_CODES, ChunkIndex, ChunkRange
 
 # ---------------------------------------------------------------------------
@@ -100,29 +101,6 @@ def test_gfs_raw_vars_empty_when_neither():
 
 
 # ---------------------------------------------------------------------------
-# _derive_dew_point
-# ---------------------------------------------------------------------------
-
-def test_derive_dew_point_basic():
-    t = np.array([20.0, 0.0], dtype=np.float32)
-    rh = np.array([50.0, 100.0], dtype=np.float32)
-    result = bt._derive_dew_point(t, rh)
-    assert result.dtype == np.float32
-    assert result.shape == (2,)
-    # At 100% RH, dew point should equal temperature (approx)
-    assert abs(result[1] - 0.0) < 0.1
-
-
-def test_derive_dew_point_clips_rh():
-    t = np.array([20.0], dtype=np.float32)
-    # rh < 1 should be clipped to 1
-    rh = np.array([0.0], dtype=np.float32)
-    result = bt._derive_dew_point(t, rh)
-    assert result.shape == (1,)
-    assert np.isfinite(result[0])
-
-
-# ---------------------------------------------------------------------------
 # _gfs_grid
 # ---------------------------------------------------------------------------
 
@@ -149,7 +127,7 @@ def test_reproject_gfs_to(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# _full_build — mode path
+# _build_window — mode path
 # ---------------------------------------------------------------------------
 
 NOW_TS = 1_700_000_000.0
@@ -180,11 +158,11 @@ def _make_gfs_cidx_mode():
     }
 
 
-def test_full_build_mode_no_cc_cidx_returns_early(monkeypatch):
+def test_build_window_mode_no_cc_cidx_returns_early(monkeypatch):
     """Mode path with no cloud_cover in era5_cidx → early return, no save."""
     saved = []
     monkeypatch.setattr("scripts.build_temporal.save_raster_state", lambda *a, **kw: saved.append(1))
-    bt._full_build(
+    bt._build_window(
         "weather_code_simple", _mode_cfg(), 24, "24h",
         NOW_TS, ERA5_END, GFS_END,
         {},  # empty era5_cidx → no cc_cidx
@@ -194,7 +172,7 @@ def test_full_build_mode_no_cc_cidx_returns_early(monkeypatch):
     assert saved == []
 
 
-def test_full_build_mode_with_t_cidx(monkeypatch):
+def test_build_window_mode_with_t_cidx(monkeypatch):
     """Mode path: t_cidx present, t_n > 0 → temp_grid_025 computed."""
     monkeypatch.setattr("scripts.build_temporal.accumulate_raster", _fake_accumulate_raster)
     monkeypatch.setattr("scripts.build_temporal.accumulate_raster_mode", _fake_accumulate_raster_mode)
@@ -202,7 +180,7 @@ def test_full_build_mode_with_t_cidx(monkeypatch):
     saved = []
     monkeypatch.setattr("scripts.build_temporal.save_raster_state",
                         lambda *a, **kw: saved.append(kw or a))
-    bt._full_build(
+    bt._build_window(
         "weather_code_simple", _mode_cfg(), 24, "24h",
         NOW_TS, ERA5_END, GFS_END,
         _make_era5_cidx_mode(include_t=True),
@@ -212,7 +190,7 @@ def test_full_build_mode_with_t_cidx(monkeypatch):
     assert len(saved) == 1
 
 
-def test_full_build_mode_without_t_cidx(monkeypatch):
+def test_build_window_mode_without_t_cidx(monkeypatch):
     """Mode path: t_cidx absent → temp_grid_025 = None."""
     monkeypatch.setattr("scripts.build_temporal.accumulate_raster", _fake_accumulate_raster)
     monkeypatch.setattr("scripts.build_temporal.accumulate_raster_mode", _fake_accumulate_raster_mode)
@@ -220,7 +198,7 @@ def test_full_build_mode_without_t_cidx(monkeypatch):
     saved = []
     monkeypatch.setattr("scripts.build_temporal.save_raster_state",
                         lambda *a, **kw: saved.append(1))
-    bt._full_build(
+    bt._build_window(
         "weather_code_simple", _mode_cfg(), 24, "24h",
         NOW_TS, ERA5_END, GFS_END,
         _make_era5_cidx_mode(include_t=False),
@@ -230,7 +208,7 @@ def test_full_build_mode_without_t_cidx(monkeypatch):
     assert len(saved) == 1
 
 
-def test_full_build_mode_t_cidx_n_zero(monkeypatch):
+def test_build_window_mode_t_cidx_n_zero(monkeypatch):
     """Mode path: t_cidx present but accumulate returns n=0 → temp_grid_025 stays None."""
     def _acc_zero(*a, **kw):
         return _zeros4(), 0
@@ -241,7 +219,7 @@ def test_full_build_mode_t_cidx_n_zero(monkeypatch):
     saved = []
     monkeypatch.setattr("scripts.build_temporal.save_raster_state",
                         lambda *a, **kw: saved.append(1))
-    bt._full_build(
+    bt._build_window(
         "weather_code_simple", _mode_cfg(), 24, "24h",
         NOW_TS, ERA5_END, GFS_END,
         _make_era5_cidx_mode(include_t=True),
@@ -251,7 +229,7 @@ def test_full_build_mode_t_cidx_n_zero(monkeypatch):
     assert len(saved) == 1
 
 
-def test_full_build_mode_no_gfs_gap_fill(monkeypatch):
+def test_build_window_mode_no_gfs_gap_fill(monkeypatch):
     """Mode path: gfs_mode_start >= gfs_end_ts → skip GFS gap-fill."""
     monkeypatch.setattr("scripts.build_temporal.accumulate_raster", _fake_accumulate_raster)
     monkeypatch.setattr("scripts.build_temporal.accumulate_raster_mode", _fake_accumulate_raster_mode)
@@ -260,7 +238,7 @@ def test_full_build_mode_no_gfs_gap_fill(monkeypatch):
     monkeypatch.setattr("scripts.build_temporal.save_raster_state",
                         lambda *a, **kw: saved.append(1))
     # gfs_end_ts < era5_end_ts → gfs_mode_start == era5_end_ts > gfs_end_ts
-    bt._full_build(
+    bt._build_window(
         "weather_code_simple", _mode_cfg(), 24, "24h",
         NOW_TS, ERA5_END, ERA5_END - 3600,  # gfs_end < era5_end
         _make_era5_cidx_mode(include_t=False),
@@ -270,7 +248,7 @@ def test_full_build_mode_no_gfs_gap_fill(monkeypatch):
     assert len(saved) == 1
 
 
-def test_full_build_mode_gfs_missing_vars(monkeypatch):
+def test_build_window_mode_gfs_missing_vars(monkeypatch):
     """Mode path: GFS cidx missing some vars → no GFS gap-fill."""
     monkeypatch.setattr("scripts.build_temporal.accumulate_raster", _fake_accumulate_raster)
     monkeypatch.setattr("scripts.build_temporal.accumulate_raster_mode", _fake_accumulate_raster_mode)
@@ -278,7 +256,7 @@ def test_full_build_mode_gfs_missing_vars(monkeypatch):
     saved = []
     monkeypatch.setattr("scripts.build_temporal.save_raster_state",
                         lambda *a, **kw: saved.append(1))
-    bt._full_build(
+    bt._build_window(
         "weather_code_simple", _mode_cfg(), 24, "24h",
         NOW_TS, ERA5_END, GFS_END,
         _make_era5_cidx_mode(include_t=False),
@@ -289,7 +267,7 @@ def test_full_build_mode_gfs_missing_vars(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# _full_build — scalar paths
+# _build_window — scalar paths
 # ---------------------------------------------------------------------------
 
 def _temperature_cfg():
@@ -308,12 +286,12 @@ def _precip_cfg():
     return bt.VAR_CONFIGS["precipitation"].copy()
 
 
-def test_full_build_scalar_no_era5_data_returns_early(monkeypatch):
+def test_build_window_scalar_no_era5_data_returns_early(monkeypatch):
     """Scalar path: no ERA5 cidx → early return."""
     saved = []
     monkeypatch.setattr("scripts.build_temporal.save_raster_state",
                         lambda *a, **kw: saved.append(1))
-    bt._full_build(
+    bt._build_window(
         "temperature_2m", _temperature_cfg(), 24, "24h",
         NOW_TS, ERA5_END, GFS_END,
         {},  # no ERA5 data
@@ -323,14 +301,14 @@ def test_full_build_scalar_no_era5_data_returns_early(monkeypatch):
     assert saved == []
 
 
-def test_full_build_scalar_temperature_basic(monkeypatch):
+def test_build_window_scalar_temperature_basic(monkeypatch):
     """Scalar path: generic var with GFS raw vars, gfs_start < gfs_end_ts."""
     monkeypatch.setattr("scripts.build_temporal.accumulate_raster", _fake_accumulate_raster)
     monkeypatch.setattr("scripts.build_temporal.reproject_to_grid", _fake_reproject)
     saved = []
     monkeypatch.setattr("scripts.build_temporal.save_raster_state",
                         lambda *a, **kw: saved.append(1))
-    bt._full_build(
+    bt._build_window(
         "temperature_2m", _temperature_cfg(), 24, "24h",
         NOW_TS, ERA5_END, GFS_END,
         {"temperature_2m": _make_chunk_index()},
@@ -340,7 +318,7 @@ def test_full_build_scalar_temperature_basic(monkeypatch):
     assert len(saved) == 1
 
 
-def test_full_build_scalar_gfs_start_gte_gfs_end(monkeypatch):
+def test_build_window_scalar_gfs_start_gte_gfs_end(monkeypatch):
     """Scalar path: gfs_start >= gfs_end_ts → skip GFS."""
     monkeypatch.setattr("scripts.build_temporal.accumulate_raster", _fake_accumulate_raster)
     monkeypatch.setattr("scripts.build_temporal.reproject_to_grid", _fake_reproject)
@@ -348,7 +326,7 @@ def test_full_build_scalar_gfs_start_gte_gfs_end(monkeypatch):
     monkeypatch.setattr("scripts.build_temporal.save_raster_state",
                         lambda *a, **kw: saved.append(1))
     # Make era5_end_ts > gfs_end_ts so gfs_start >= gfs_end_ts
-    bt._full_build(
+    bt._build_window(
         "temperature_2m", _temperature_cfg(), 1, "1h",
         NOW_TS, NOW_TS + 3600, NOW_TS,  # era5_end > gfs_end → gfs_start == era5_end > gfs_end
         {"temperature_2m": _make_chunk_index()},
@@ -358,14 +336,14 @@ def test_full_build_scalar_gfs_start_gte_gfs_end(monkeypatch):
     assert len(saved) == 1
 
 
-def test_full_build_scalar_gfs_var_no_cidx(monkeypatch):
+def test_build_window_scalar_gfs_var_no_cidx(monkeypatch):
     """Scalar path: GFS var not in cidx → skip that gv."""
     monkeypatch.setattr("scripts.build_temporal.accumulate_raster", _fake_accumulate_raster)
     monkeypatch.setattr("scripts.build_temporal.reproject_to_grid", _fake_reproject)
     saved = []
     monkeypatch.setattr("scripts.build_temporal.save_raster_state",
                         lambda *a, **kw: saved.append(1))
-    bt._full_build(
+    bt._build_window(
         "temperature_2m", _temperature_cfg(), 24, "24h",
         NOW_TS, ERA5_END, GFS_END,
         {"temperature_2m": _make_chunk_index()},
@@ -375,14 +353,14 @@ def test_full_build_scalar_gfs_var_no_cidx(monkeypatch):
     assert len(saved) == 1
 
 
-def test_full_build_dew_point_with_gfs(monkeypatch):
+def test_build_window_dew_point_with_gfs(monkeypatch):
     """Scalar dew_point_2m path: t_cidx + rh_cidx present, n > 0."""
     monkeypatch.setattr("scripts.build_temporal.accumulate_raster", _fake_accumulate_raster)
     monkeypatch.setattr("scripts.build_temporal.reproject_to_grid", _fake_reproject)
     saved = []
     monkeypatch.setattr("scripts.build_temporal.save_raster_state",
                         lambda *a, **kw: saved.append(1))
-    bt._full_build(
+    bt._build_window(
         "dew_point_2m", _dew_point_cfg(), 24, "24h",
         NOW_TS, ERA5_END, GFS_END,
         {"dew_point_2m": _make_chunk_index()},
@@ -395,7 +373,7 @@ def test_full_build_dew_point_with_gfs(monkeypatch):
     assert len(saved) == 1
 
 
-def test_full_build_dew_point_gfs_n_zero(monkeypatch):
+def test_build_window_dew_point_gfs_n_zero(monkeypatch):
     """Scalar dew_point_2m: n == 0 → no GFS dew point added."""
     def _acc_zero(*a, **kw):
         return _zeros4(), 0
@@ -415,7 +393,7 @@ def test_full_build_dew_point_gfs_n_zero(monkeypatch):
     saved = []
     monkeypatch.setattr("scripts.build_temporal.save_raster_state",
                         lambda *a, **kw: saved.append(1))
-    bt._full_build(
+    bt._build_window(
         "dew_point_2m", _dew_point_cfg(), 24, "24h",
         NOW_TS, ERA5_END, GFS_END,
         {"dew_point_2m": _make_chunk_index()},
@@ -428,14 +406,14 @@ def test_full_build_dew_point_gfs_n_zero(monkeypatch):
     assert len(saved) == 1
 
 
-def test_full_build_dew_point_no_gfs_cidx(monkeypatch):
+def test_build_window_dew_point_no_gfs_cidx(monkeypatch):
     """Scalar dew_point_2m: missing GFS t_cidx → skip GFS branch."""
     monkeypatch.setattr("scripts.build_temporal.accumulate_raster", _fake_accumulate_raster)
     monkeypatch.setattr("scripts.build_temporal.reproject_to_grid", _fake_reproject)
     saved = []
     monkeypatch.setattr("scripts.build_temporal.save_raster_state",
                         lambda *a, **kw: saved.append(1))
-    bt._full_build(
+    bt._build_window(
         "dew_point_2m", _dew_point_cfg(), 24, "24h",
         NOW_TS, ERA5_END, GFS_END,
         {"dew_point_2m": _make_chunk_index()},
@@ -445,14 +423,14 @@ def test_full_build_dew_point_no_gfs_cidx(monkeypatch):
     assert len(saved) == 1
 
 
-def test_full_build_vpd_with_gfs(monkeypatch):
+def test_build_window_vpd_with_gfs(monkeypatch):
     """Scalar vapor_pressure_deficit: both t_cidx + rh_cidx present, n > 0."""
     monkeypatch.setattr("scripts.build_temporal.accumulate_raster", _fake_accumulate_raster)
     monkeypatch.setattr("scripts.build_temporal.reproject_to_grid", _fake_reproject)
     saved = []
     monkeypatch.setattr("scripts.build_temporal.save_raster_state",
                         lambda *a, **kw: saved.append(1))
-    bt._full_build(
+    bt._build_window(
         "vapor_pressure_deficit", _vpd_cfg(), 24, "24h",
         NOW_TS, ERA5_END, GFS_END,
         {
@@ -468,7 +446,7 @@ def test_full_build_vpd_with_gfs(monkeypatch):
     assert len(saved) == 1
 
 
-def test_full_build_vpd_gfs_n_zero(monkeypatch):
+def test_build_window_vpd_gfs_n_zero(monkeypatch):
     """Scalar VPD: n == 0 → GFS branch skipped."""
     def _acc(model, *a, **kw):
         if model == "copernicus_era5_land":
@@ -480,7 +458,7 @@ def test_full_build_vpd_gfs_n_zero(monkeypatch):
     saved = []
     monkeypatch.setattr("scripts.build_temporal.save_raster_state",
                         lambda *a, **kw: saved.append(1))
-    bt._full_build(
+    bt._build_window(
         "vapor_pressure_deficit", _vpd_cfg(), 24, "24h",
         NOW_TS, ERA5_END, GFS_END,
         {
@@ -496,14 +474,14 @@ def test_full_build_vpd_gfs_n_zero(monkeypatch):
     assert len(saved) == 1
 
 
-def test_full_build_vpd_no_gfs_cidx(monkeypatch):
+def test_build_window_vpd_no_gfs_cidx(monkeypatch):
     """Scalar VPD: missing GFS cidx → skip."""
     monkeypatch.setattr("scripts.build_temporal.accumulate_raster", _fake_accumulate_raster)
     monkeypatch.setattr("scripts.build_temporal.reproject_to_grid", _fake_reproject)
     saved = []
     monkeypatch.setattr("scripts.build_temporal.save_raster_state",
                         lambda *a, **kw: saved.append(1))
-    bt._full_build(
+    bt._build_window(
         "vapor_pressure_deficit", _vpd_cfg(), 24, "24h",
         NOW_TS, ERA5_END, GFS_END,
         {
@@ -516,14 +494,14 @@ def test_full_build_vpd_no_gfs_cidx(monkeypatch):
     assert len(saved) == 1
 
 
-def test_full_build_with_suffix(monkeypatch):
+def test_build_window_with_suffix(monkeypatch):
     """suffix is forwarded to save_raster_state."""
     monkeypatch.setattr("scripts.build_temporal.accumulate_raster", _fake_accumulate_raster)
     monkeypatch.setattr("scripts.build_temporal.reproject_to_grid", _fake_reproject)
     suffixes = []
     monkeypatch.setattr("scripts.build_temporal.save_raster_state",
                         lambda out, vid, wl, agg, sums, meta, suffix="": suffixes.append(suffix))
-    bt._full_build(
+    bt._build_window(
         "temperature_2m", _temperature_cfg(), 1, "1h",
         NOW_TS, ERA5_END, GFS_END,
         {"temperature_2m": _make_chunk_index()},
@@ -532,312 +510,6 @@ def test_full_build_with_suffix(monkeypatch):
         suffix="__f001h",
     )
     assert suffixes == ["__f001h"]
-
-
-# ---------------------------------------------------------------------------
-# _incremental_update — mode path
-# ---------------------------------------------------------------------------
-
-def _old_meta_mode(now_ts: float = NOW_TS) -> dict:
-    return {
-        "era5_window_start_ts": now_ts - 48 * 3600,
-        "era5_end_ts": now_ts - 10 * 3600,
-        "gfs_start_ts": now_ts - 10 * 3600,
-        "gfs_end_ts": now_ts - 2 * 3600,
-        "n_era5": 38,
-        "n_gfs": 8,
-    }
-
-
-def _sums_mode() -> dict:
-    return {c: np.zeros((4, 4), dtype=np.int32) for c in RASTER_WC_CODES}
-
-
-def test_incremental_mode_no_cc_cidx_returns_early(monkeypatch):
-    """Mode incremental: no cloud_cover in era5_cidx → early return."""
-    saved = []
-    monkeypatch.setattr("scripts.build_temporal.save_raster_state",
-                        lambda *a, **kw: saved.append(1))
-    bt._incremental_update(
-        "weather_code_simple", _mode_cfg(), 24, "24h",
-        _sums_mode(), _old_meta_mode(),
-        NOW_TS, ERA5_END, GFS_END,
-        {},  # no era5_cidx
-        {},
-        "/tmp/test_out",
-    )
-    assert saved == []
-
-
-def test_incremental_mode_era5_quality_swap(monkeypatch):
-    """Mode incremental: ERA5 quality swap path (era5_end_ts > old_era5_end + 3600)."""
-    monkeypatch.setattr("scripts.build_temporal.accumulate_raster_mode", _fake_accumulate_raster_mode)
-    monkeypatch.setattr("scripts.build_temporal.reproject_to_grid", _fake_reproject)
-    saved = []
-    monkeypatch.setattr("scripts.build_temporal.save_raster_state",
-                        lambda *a, **kw: saved.append(1))
-
-    old_meta = _old_meta_mode()
-    old_era5_end = float(old_meta["era5_end_ts"])
-    # new era5_end is much later
-    new_era5_end = old_era5_end + 5 * 3600
-
-    bt._incremental_update(
-        "weather_code_simple", _mode_cfg(), 24, "24h",
-        _sums_mode(), old_meta,
-        NOW_TS, new_era5_end, GFS_END,
-        _make_era5_cidx_mode(include_t=False),
-        _make_gfs_cidx_mode(),
-        "/tmp/test_out",
-    )
-    assert len(saved) == 1
-
-
-def test_incremental_mode_drop_oldest(monkeypatch):
-    """Mode incremental: drop oldest hours path (new_w_start > old_w_start)."""
-    monkeypatch.setattr("scripts.build_temporal.accumulate_raster_mode", _fake_accumulate_raster_mode)
-    monkeypatch.setattr("scripts.build_temporal.reproject_to_grid", _fake_reproject)
-    saved = []
-    monkeypatch.setattr("scripts.build_temporal.save_raster_state",
-                        lambda *a, **kw: saved.append(1))
-
-    old_meta = _old_meta_mode(NOW_TS - 48 * 3600)
-    # Use a large window_h so new_w_start is later than old_w_start
-    bt._incremental_update(
-        "weather_code_simple", _mode_cfg(), 1, "1h",  # 1h window → new_w_start = now - 0h
-        _sums_mode(), old_meta,
-        NOW_TS, ERA5_END, GFS_END,
-        _make_era5_cidx_mode(include_t=False),
-        _make_gfs_cidx_mode(),
-        "/tmp/test_out",
-    )
-    assert len(saved) == 1
-
-
-def test_incremental_mode_add_newest_gfs(monkeypatch):
-    """Mode incremental: add newest GFS hours (gfs_end_ts > old_gfs_end)."""
-    monkeypatch.setattr("scripts.build_temporal.accumulate_raster_mode", _fake_accumulate_raster_mode)
-    monkeypatch.setattr("scripts.build_temporal.reproject_to_grid", _fake_reproject)
-    saved = []
-    monkeypatch.setattr("scripts.build_temporal.save_raster_state",
-                        lambda *a, **kw: saved.append(1))
-
-    old_meta = _old_meta_mode()
-    old_gfs_end = float(old_meta["gfs_end_ts"])
-    new_gfs_end = old_gfs_end + 4 * 3600
-
-    bt._incremental_update(
-        "weather_code_simple", _mode_cfg(), 24, "24h",
-        _sums_mode(), old_meta,
-        NOW_TS, ERA5_END, new_gfs_end,
-        _make_era5_cidx_mode(include_t=False),
-        _make_gfs_cidx_mode(),
-        "/tmp/test_out",
-    )
-    assert len(saved) == 1
-
-
-def test_incremental_mode_add_newest_gfs_missing_vars(monkeypatch):
-    """Mode incremental: GFS add branch returns None when vars missing."""
-    monkeypatch.setattr("scripts.build_temporal.accumulate_raster_mode", _fake_accumulate_raster_mode)
-    monkeypatch.setattr("scripts.build_temporal.reproject_to_grid", _fake_reproject)
-    saved = []
-    monkeypatch.setattr("scripts.build_temporal.save_raster_state",
-                        lambda *a, **kw: saved.append(1))
-
-    old_meta = _old_meta_mode()
-    old_gfs_end = float(old_meta["gfs_end_ts"])
-
-    bt._incremental_update(
-        "weather_code_simple", _mode_cfg(), 24, "24h",
-        _sums_mode(), old_meta,
-        NOW_TS, ERA5_END, old_gfs_end + 4 * 3600,
-        _make_era5_cidx_mode(include_t=False),
-        {"cloud_cover": _make_chunk_index()},  # missing precip + swe → _mode_accumulate returns None
-        "/tmp/test_out",
-    )
-    assert len(saved) == 1
-
-
-def test_incremental_mode_swap_add_and_sub_none(monkeypatch):
-    """Mode incremental swap: _mode_accumulate returns None for add/sub (missing GFS vars)."""
-    # When GFS vars are missing, add/sub are None → no update to sums
-    monkeypatch.setattr("scripts.build_temporal.accumulate_raster_mode", _fake_accumulate_raster_mode)
-    monkeypatch.setattr("scripts.build_temporal.reproject_to_grid", _fake_reproject)
-    saved = []
-    monkeypatch.setattr("scripts.build_temporal.save_raster_state",
-                        lambda *a, **kw: saved.append(1))
-
-    old_meta = _old_meta_mode()
-    old_era5_end = float(old_meta["era5_end_ts"])
-    old_gfs_end = float(old_meta["gfs_end_ts"])
-
-    bt._incremental_update(
-        "weather_code_simple", _mode_cfg(), 24, "24h",
-        _sums_mode(), old_meta,
-        NOW_TS, old_era5_end + 5 * 3600, old_gfs_end + 2 * 3600,
-        _make_era5_cidx_mode(include_t=False),
-        {},  # no GFS → sub = None in swap
-        "/tmp/test_out",
-    )
-    assert len(saved) == 1
-
-
-# ---------------------------------------------------------------------------
-# _incremental_update — scalar path
-# ---------------------------------------------------------------------------
-
-def _old_meta_scalar(now_ts: float = NOW_TS) -> dict:
-    return {
-        "era5_window_start_ts": now_ts - 48 * 3600,
-        "era5_end_ts": now_ts - 10 * 3600,
-        "gfs_start_ts": now_ts - 10 * 3600,
-        "gfs_end_ts": now_ts - 2 * 3600,
-        "n_era5": 38,
-        "n_gfs": 8,
-    }
-
-
-def _sums_temperature() -> dict:
-    return {"era5_temperature_2m": _zeros4(), "gfs_temperature_2m": _zeros4()}
-
-
-def test_incremental_scalar_era5_quality_swap(monkeypatch):
-    """Scalar incremental: ERA5 quality swap (era5_end_ts > old_era5_end + 3600)."""
-    monkeypatch.setattr("scripts.build_temporal.accumulate_raster", _fake_accumulate_raster)
-    monkeypatch.setattr("scripts.build_temporal.reproject_to_grid", _fake_reproject)
-    saved = []
-    monkeypatch.setattr("scripts.build_temporal.save_raster_state",
-                        lambda *a, **kw: saved.append(1))
-
-    old_meta = _old_meta_scalar()
-    old_era5_end = float(old_meta["era5_end_ts"])
-    new_era5_end = old_era5_end + 5 * 3600
-
-    bt._incremental_update(
-        "temperature_2m", _temperature_cfg(), 24, "24h",
-        _sums_temperature(), old_meta,
-        NOW_TS, new_era5_end, GFS_END,
-        {"temperature_2m": _make_chunk_index()},
-        {"temperature_2m": _make_chunk_index()},
-        "/tmp/test_out",
-    )
-    assert len(saved) == 1
-
-
-def test_incremental_scalar_drop_oldest(monkeypatch):
-    """Scalar incremental: drop oldest hours."""
-    monkeypatch.setattr("scripts.build_temporal.accumulate_raster", _fake_accumulate_raster)
-    monkeypatch.setattr("scripts.build_temporal.reproject_to_grid", _fake_reproject)
-    saved = []
-    monkeypatch.setattr("scripts.build_temporal.save_raster_state",
-                        lambda *a, **kw: saved.append(1))
-
-    # Use 1h window so new_w_start = NOW_TS, old_w_start = much earlier
-    old_meta = _old_meta_scalar(NOW_TS - 72 * 3600)
-    bt._incremental_update(
-        "temperature_2m", _temperature_cfg(), 1, "1h",
-        _sums_temperature(), old_meta,
-        NOW_TS, ERA5_END, GFS_END,
-        {"temperature_2m": _make_chunk_index()},
-        {"temperature_2m": _make_chunk_index()},
-        "/tmp/test_out",
-    )
-    assert len(saved) == 1
-
-
-def test_incremental_scalar_add_newest_gfs(monkeypatch):
-    """Scalar incremental: add newest GFS hours."""
-    monkeypatch.setattr("scripts.build_temporal.accumulate_raster", _fake_accumulate_raster)
-    monkeypatch.setattr("scripts.build_temporal.reproject_to_grid", _fake_reproject)
-    saved = []
-    monkeypatch.setattr("scripts.build_temporal.save_raster_state",
-                        lambda *a, **kw: saved.append(1))
-
-    old_meta = _old_meta_scalar()
-    old_gfs_end = float(old_meta["gfs_end_ts"])
-    new_gfs_end = old_gfs_end + 4 * 3600
-
-    bt._incremental_update(
-        "temperature_2m", _temperature_cfg(), 24, "24h",
-        _sums_temperature(), old_meta,
-        NOW_TS, ERA5_END, new_gfs_end,
-        {"temperature_2m": _make_chunk_index()},
-        {"temperature_2m": _make_chunk_index()},
-        "/tmp/test_out",
-    )
-    assert len(saved) == 1
-
-
-def test_incremental_scalar_no_era5_cidx(monkeypatch):
-    """Scalar incremental: resolution fallback when era5_cidx is empty."""
-    monkeypatch.setattr("scripts.build_temporal.accumulate_raster", _fake_accumulate_raster)
-    monkeypatch.setattr("scripts.build_temporal.reproject_to_grid", _fake_reproject)
-    saved = []
-    monkeypatch.setattr("scripts.build_temporal.save_raster_state",
-                        lambda *a, **kw: saved.append(1))
-
-    old_meta = _old_meta_scalar()
-    bt._incremental_update(
-        "temperature_2m", _temperature_cfg(), 24, "24h",
-        _sums_temperature(), old_meta,
-        NOW_TS, ERA5_END, GFS_END,
-        {},  # no era5_cidx → resolution defaults to 3600
-        {},
-        "/tmp/test_out",
-    )
-    assert len(saved) == 1
-
-
-def test_incremental_scalar_gfs_var_missing_from_sums(monkeypatch):
-    """Scalar drop: gfs key not in sums → skip subtraction gracefully."""
-    monkeypatch.setattr("scripts.build_temporal.accumulate_raster", _fake_accumulate_raster)
-    monkeypatch.setattr("scripts.build_temporal.reproject_to_grid", _fake_reproject)
-    saved = []
-    monkeypatch.setattr("scripts.build_temporal.save_raster_state",
-                        lambda *a, **kw: saved.append(1))
-
-    # Use 1h window to trigger drop, but sums has no gfs key
-    old_meta = _old_meta_scalar(NOW_TS - 72 * 3600)
-    sums = {"era5_temperature_2m": _zeros4()}  # no gfs key
-
-    bt._incremental_update(
-        "temperature_2m", _temperature_cfg(), 1, "1h",
-        sums, old_meta,
-        NOW_TS, ERA5_END, GFS_END,
-        {"temperature_2m": _make_chunk_index()},
-        {"temperature_2m": _make_chunk_index()},
-        "/tmp/test_out",
-    )
-    assert len(saved) == 1
-
-
-def test_incremental_scalar_accum_returns_none_when_end_lte_start(monkeypatch):
-    """_accum_era5 / _accum_gfs_reproj return None when end <= start."""
-    monkeypatch.setattr("scripts.build_temporal.accumulate_raster", _fake_accumulate_raster)
-    monkeypatch.setattr("scripts.build_temporal.reproject_to_grid", _fake_reproject)
-    saved = []
-    monkeypatch.setattr("scripts.build_temporal.save_raster_state",
-                        lambda *a, **kw: saved.append(1))
-
-    # Force swap_end <= swap_start by making old_gfs_end < old_era5_end
-    old_meta = {
-        "era5_window_start_ts": NOW_TS - 48 * 3600,
-        "era5_end_ts": NOW_TS - 10 * 3600,
-        "gfs_start_ts": NOW_TS - 10 * 3600,
-        "gfs_end_ts": NOW_TS - 12 * 3600,  # gfs_end < era5_end → swap_end = min(era5, old_gfs) < swap_start
-        "n_era5": 38,
-        "n_gfs": 0,
-    }
-    bt._incremental_update(
-        "temperature_2m", _temperature_cfg(), 24, "24h",
-        _sums_temperature(), old_meta,
-        NOW_TS, NOW_TS - 5 * 3600, GFS_END,
-        {"temperature_2m": _make_chunk_index()},
-        {"temperature_2m": _make_chunk_index()},
-        "/tmp/test_out",
-    )
-    assert len(saved) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -853,283 +525,6 @@ def _minimal_var_configs():
 
 def _minimal_windows():
     return [(1, "1h")]
-
-
-def test_forecast_mode_uses_full_build_when_no_state(monkeypatch):
-    """mode agg with no existing state → _full_build is called."""
-    full_build_called = []
-    monkeypatch.setattr("scripts.build_temporal._full_build",
-                        lambda *a, **kw: full_build_called.append(a[0]))
-    monkeypatch.setattr("scripts.build_temporal.load_raster_state",
-                        lambda *a, **kw: (None, None))
-    monkeypatch.setattr("scripts.build_temporal.save_raster_state",
-                        lambda *a, **kw: None)
-
-    bt._build_forecast_aggregates(
-        {"weather_code_simple": bt.VAR_CONFIGS["weather_code_simple"]},
-        _minimal_windows(),
-        NOW_TS, ERA5_END, GFS_END,
-        {},
-        {},
-        "/tmp/test_out",
-    )
-    assert "weather_code_simple" in full_build_called
-
-
-def test_forecast_mode_slides_counts(monkeypatch):
-    """mode agg with existing state → per-code counts are updated via add/subtract."""
-    grid_shape = (2, 4)
-    existing_sums = {c: np.ones(grid_shape, dtype=np.int32) * 5 for c in RASTER_WC_CODES}
-    existing_meta = {
-        "var_id": "weather_code_simple", "window_h": 1, "window_label": "1h",
-        "era5_window_start_ts": ERA5_END - 3600,
-        "era5_end_ts": ERA5_END,
-        "gfs_start_ts": ERA5_END,
-        "gfs_end_ts": ERA5_END + 3600,
-        "n_era5": 1, "n_gfs": 1,
-        "built_at": "2023-01-01T00:00:00+00:00",
-    }
-
-    fake_delta = {c: np.ones(grid_shape, dtype=np.int32) for c in RASTER_WC_CODES}
-    monkeypatch.setattr("scripts.build_temporal.load_raster_state",
-                        lambda *a, **kw: ({**existing_sums}, {**existing_meta}))
-    monkeypatch.setattr("scripts.build_temporal.accumulate_raster_mode",
-                        lambda *a, **kw: fake_delta)
-    monkeypatch.setattr("scripts.build_temporal.reproject_to_grid",
-                        lambda arr, *a, **kw: arr)
-    saved = {}
-    monkeypatch.setattr("scripts.build_temporal.save_raster_state",
-                        lambda od, vid, wl, agg, sums, meta, suffix="": saved.update({"sums": sums, "meta": meta}))
-
-    fake_cc_cidx = ChunkIndex(
-        latest_end_time=1.0,
-        ranges=[ChunkRange(chunk_num=2023, start=0, end=1, time_len=1, source="year")],
-        resolution=3600.0,
-    )
-    era5_cidx_by_var = {"weather_code_simple": {
-        "cloud_cover": fake_cc_cidx,
-        "precipitation": fake_cc_cidx,
-        "snowfall_water_equivalent": fake_cc_cidx,
-    }}
-    gfs_cidx = {
-        "cloud_cover": fake_cc_cidx,
-        "precipitation": fake_cc_cidx,
-        "snowfall_water_equivalent": fake_cc_cidx,
-    }
-
-    bt._build_forecast_aggregates(
-        {"weather_code_simple": bt.VAR_CONFIGS["weather_code_simple"]},
-        _minimal_windows(),
-        NOW_TS, ERA5_END, NOW_TS + 8 * 3600,
-        era5_cidx_by_var,
-        gfs_cidx,
-        "/tmp/test_out",
-    )
-    assert saved, "save_raster_state was not called"
-    # counts should have changed (drop old + add new)
-    for c in RASTER_WC_CODES:
-        assert saved["sums"][c] is not None
-
-
-def test_forecast_state_already_up_to_date_skips(monkeypatch):
-    """Forecast state gfs_end_ts >= gfs_end_for_fc → early return, no save."""
-    # gfs_end_for_fc = min(GFS_END, NOW_TS + forecast_h). For forecast_h=1,
-    # gfs_end_for_fc = min(NOW_TS+2h, NOW_TS+1h) = NOW_TS+1h.
-    # Set gfs_end_ts = GFS_END = NOW_TS+2h so it's already past gfs_end_for_fc.
-    now_sums = {"era5_temperature_2m": _zeros4()}
-    now_meta = {
-        "era5_window_start_ts": NOW_TS,
-        "era5_end_ts": ERA5_END,
-        "gfs_start_ts": ERA5_END,
-        "gfs_end_ts": GFS_END,  # already ahead of any gfs_end_for_fc
-        "n_era5": 0, "n_gfs": 1,
-    }
-    monkeypatch.setattr("scripts.build_temporal.load_raster_state",
-                        lambda *a, **kw: (now_sums, now_meta))
-    saved = []
-    monkeypatch.setattr("scripts.build_temporal.save_raster_state",
-                        lambda *a, **kw: saved.append(1))
-
-    bt._build_forecast_aggregates(
-        {"temperature_2m": bt.VAR_CONFIGS["temperature_2m"]},
-        _minimal_windows(),
-        NOW_TS, ERA5_END, GFS_END,
-        {"temperature_2m": {"temperature_2m": _make_chunk_index()}},
-        {"temperature_2m": _make_chunk_index()},
-        "/tmp/test_out",
-    )
-    assert saved == []
-
-
-def test_forecast_no_existing_state_calls_full_build(monkeypatch):
-    """No existing state → _full_build is called."""
-    full_build_called = []
-    monkeypatch.setattr("scripts.build_temporal._full_build",
-                        lambda *a, **kw: full_build_called.append(a[0]))
-    monkeypatch.setattr("scripts.build_temporal.load_raster_state",
-                        lambda *a, **kw: (None, None))
-
-    bt._build_forecast_aggregates(
-        {"temperature_2m": bt.VAR_CONFIGS["temperature_2m"]},
-        _minimal_windows(),
-        NOW_TS, ERA5_END, GFS_END,
-        {},
-        {},
-        "/tmp/test_out",
-    )
-    assert "temperature_2m" in full_build_called
-
-
-def test_forecast_with_existing_state_incremental(monkeypatch):
-    """Existing state → incremental drops/adds applied, save_raster_state called."""
-    monkeypatch.setattr("scripts.build_temporal._full_build", lambda *a, **kw: None)
-
-    now_sums = {"era5_temperature_2m": _zeros4(), "gfs_temperature_2m": _zeros4()}
-    now_meta = {
-        "era5_window_start_ts": NOW_TS - 48 * 3600,
-        "era5_end_ts": ERA5_END,
-        "gfs_start_ts": ERA5_END,
-        "gfs_end_ts": NOW_TS - 2 * 3600,
-        "n_era5": 38,
-        "n_gfs": 8,
-    }
-
-    monkeypatch.setattr("scripts.build_temporal.load_raster_state",
-                        lambda *a, **kw: (now_sums, now_meta))
-    monkeypatch.setattr("scripts.build_temporal.accumulate_raster", _fake_accumulate_raster)
-    monkeypatch.setattr("scripts.build_temporal.reproject_to_grid", _fake_reproject)
-    saved = []
-    monkeypatch.setattr("scripts.build_temporal.save_raster_state",
-                        lambda *a, **kw: saved.append(1))
-
-    bt._build_forecast_aggregates(
-        {"temperature_2m": bt.VAR_CONFIGS["temperature_2m"]},
-        _minimal_windows(),
-        NOW_TS, ERA5_END, GFS_END,
-        {"temperature_2m": {"temperature_2m": _make_chunk_index()}},
-        {"temperature_2m": _make_chunk_index()},
-        "/tmp/test_out",
-    )
-    assert len(saved) >= 1
-
-
-def test_forecast_exception_in_process_printed(monkeypatch, capsys):
-    """Exception in _process is caught and printed per-future."""
-    def _raise(*a, **kw):
-        raise RuntimeError("boom")
-
-    monkeypatch.setattr("scripts.build_temporal._full_build", _raise)
-    monkeypatch.setattr("scripts.build_temporal.load_raster_state",
-                        lambda *a, **kw: (None, None))
-
-    bt._build_forecast_aggregates(
-        {"temperature_2m": bt.VAR_CONFIGS["temperature_2m"]},
-        [(1, "1h")],
-        NOW_TS, ERA5_END, GFS_END,
-        {},
-        {},
-        "/tmp/test_out",
-    )
-    out = capsys.readouterr().out
-    assert "ERROR" in out
-
-
-def test_forecast_mode_slides_counts_missing_cidx(monkeypatch):
-    """mode agg with missing era5/gfs cidx → None guards on lines 582, 587 are hit."""
-    grid_shape = (2, 4)
-    existing_sums = {c: np.ones(grid_shape, dtype=np.int32) * 5 for c in RASTER_WC_CODES}
-    existing_meta = {
-        "var_id": "weather_code_simple", "window_h": 1, "window_label": "1h",
-        "era5_window_start_ts": ERA5_END - 3600,
-        "era5_end_ts": ERA5_END,
-        "gfs_start_ts": ERA5_END,
-        "gfs_end_ts": ERA5_END + 3600,
-        "n_era5": 1, "n_gfs": 1,
-        "built_at": "2023-01-01T00:00:00+00:00",
-    }
-    saved = {}
-    monkeypatch.setattr("scripts.build_temporal.load_raster_state",
-                        lambda *a, **kw: ({**existing_sums}, {**existing_meta}))
-    monkeypatch.setattr("scripts.build_temporal.save_raster_state",
-                        lambda od, vid, wl, agg, sums, meta, suffix="": saved.update({"sums": sums}))
-
-    # Empty cidx → cc_cidx=None, gfs_cc=None → both delta functions return None early
-    bt._build_forecast_aggregates(
-        {"weather_code_simple": bt.VAR_CONFIGS["weather_code_simple"]},
-        _minimal_windows(),
-        NOW_TS, ERA5_END, NOW_TS + 8 * 3600,
-        {"weather_code_simple": {}},
-        {},
-        "/tmp/test_out",
-    )
-    assert saved  # save was still called, counts unchanged
-
-
-def test_forecast_era5_drop_end_lte_old_w_start(monkeypatch):
-    """era5_drop_end <= old_w_start → ERA5 drop loop not entered."""
-    monkeypatch.setattr("scripts.build_temporal._full_build", lambda *a, **kw: None)
-
-    # Make old_w_start = future_ts so era5_drop_end = min(new_w_start=future+fc, era5_end) may be <= old_w_start
-    now_sums = {"era5_temperature_2m": _zeros4()}
-    now_meta = {
-        "era5_window_start_ts": NOW_TS + 100 * 3600,  # future window start
-        "era5_end_ts": ERA5_END,
-        "gfs_start_ts": ERA5_END,
-        "gfs_end_ts": NOW_TS - 2 * 3600,
-        "n_era5": 0,
-        "n_gfs": 0,
-    }
-
-    monkeypatch.setattr("scripts.build_temporal.load_raster_state",
-                        lambda *a, **kw: (now_sums, now_meta))
-    monkeypatch.setattr("scripts.build_temporal.accumulate_raster", _fake_accumulate_raster)
-    monkeypatch.setattr("scripts.build_temporal.reproject_to_grid", _fake_reproject)
-    saved = []
-    monkeypatch.setattr("scripts.build_temporal.save_raster_state",
-                        lambda *a, **kw: saved.append(1))
-
-    bt._build_forecast_aggregates(
-        {"temperature_2m": bt.VAR_CONFIGS["temperature_2m"]},
-        [(1, "1h")],
-        NOW_TS, ERA5_END, GFS_END,
-        {"temperature_2m": {"temperature_2m": _make_chunk_index()}},
-        {"temperature_2m": _make_chunk_index()},
-        "/tmp/test_out",
-    )
-    assert len(saved) >= 1
-
-
-def test_forecast_gfs_add_missing_cidx(monkeypatch):
-    """GFS add: gv cidx missing → skip that var."""
-    monkeypatch.setattr("scripts.build_temporal._full_build", lambda *a, **kw: None)
-
-    now_sums = {"era5_temperature_2m": _zeros4()}
-    now_meta = {
-        "era5_window_start_ts": NOW_TS - 10 * 3600,
-        "era5_end_ts": ERA5_END,
-        "gfs_start_ts": ERA5_END,
-        "gfs_end_ts": NOW_TS - 20 * 3600,  # old_gfs_end < gfs_end_for_fc → add branch
-        "n_era5": 5,
-        "n_gfs": 0,
-    }
-
-    monkeypatch.setattr("scripts.build_temporal.load_raster_state",
-                        lambda *a, **kw: (now_sums, now_meta))
-    monkeypatch.setattr("scripts.build_temporal.accumulate_raster", _fake_accumulate_raster)
-    monkeypatch.setattr("scripts.build_temporal.reproject_to_grid", _fake_reproject)
-    saved = []
-    monkeypatch.setattr("scripts.build_temporal.save_raster_state",
-                        lambda *a, **kw: saved.append(1))
-
-    bt._build_forecast_aggregates(
-        {"temperature_2m": bt.VAR_CONFIGS["temperature_2m"]},
-        [(1, "1h")],
-        NOW_TS, ERA5_END, GFS_END,
-        {"temperature_2m": {"temperature_2m": _make_chunk_index()}},
-        {},  # no GFS cidx
-        "/tmp/test_out",
-    )
-    assert len(saved) >= 1
 
 
 # ---------------------------------------------------------------------------
@@ -1177,8 +572,7 @@ def _patch_main_base(monkeypatch, tmp_path: Path, force: bool = True,
     cidx = _make_chunk_index()
     monkeypatch.setattr("scripts.build_temporal.build_chunk_index", lambda *a, **kw: cidx)
     monkeypatch.setattr("scripts.build_temporal.load_raster_state", lambda *a, **kw: (None, None))
-    monkeypatch.setattr("scripts.build_temporal._full_build", lambda *a, **kw: None)
-    monkeypatch.setattr("scripts.build_temporal._incremental_update", lambda *a, **kw: None)
+    monkeypatch.setattr("scripts.build_temporal._build_window", lambda *a, **kw: None)
     monkeypatch.setattr("scripts.build_temporal._build_forecast_aggregates", lambda *a, **kw: None)
     monkeypatch.setattr("scripts.build_temporal._push_temporal_state", lambda *a, **kw: None)
     monkeypatch.setattr("scripts.build_temporal._push_rasters", lambda *a, **kw: None)
@@ -1190,7 +584,7 @@ def test_main_force_true_skips_stale_check(monkeypatch, tmp_path: Path):
     """force=True → runs full build, no stale check."""
     _patch_main_base(monkeypatch, tmp_path, force=True)
     full_build_calls = []
-    monkeypatch.setattr("scripts.build_temporal._full_build",
+    monkeypatch.setattr("scripts.build_temporal._build_window",
                         lambda *a, **kw: full_build_calls.append(a[0]))
     bt.main()
     assert "temperature_2m" in full_build_calls
@@ -1213,7 +607,7 @@ def test_main_force_false_data_unchanged_skips(monkeypatch, tmp_path: Path):
     }))
 
     full_build_calls = []
-    monkeypatch.setattr("scripts.build_temporal._full_build",
+    monkeypatch.setattr("scripts.build_temporal._build_window",
                         lambda *a, **kw: full_build_calls.append(a[0]))
 
     bt.main()
@@ -1226,7 +620,7 @@ def test_main_prior_state_corrupt_runs_normally(monkeypatch, tmp_path: Path):
     (tmp_path / "temporal_state.json").write_text("{not valid json{{")
 
     full_build_calls = []
-    monkeypatch.setattr("scripts.build_temporal._full_build",
+    monkeypatch.setattr("scripts.build_temporal._build_window",
                         lambda *a, **kw: full_build_calls.append(a[0]))
     bt.main()
     assert "temperature_2m" in full_build_calls
@@ -1249,7 +643,7 @@ def test_main_resumes_skips_completed_vars(monkeypatch, tmp_path: Path):
     }))
 
     full_build_calls = []
-    monkeypatch.setattr("scripts.build_temporal._full_build",
+    monkeypatch.setattr("scripts.build_temporal._build_window",
                         lambda *a, **kw: full_build_calls.append(a[0]))
     bt.main()
     # temperature_2m_1h was already done → should NOT be in full_build_calls
@@ -1273,7 +667,7 @@ def test_main_resumes_skips_forecast_if_done(monkeypatch, tmp_path: Path):
     }))
 
     forecast_calls = []
-    monkeypatch.setattr("scripts.build_temporal._full_build", lambda *a, **kw: None)
+    monkeypatch.setattr("scripts.build_temporal._build_window", lambda *a, **kw: None)
     monkeypatch.setattr("scripts.build_temporal._build_forecast_aggregates",
                         lambda *a, **kw: forecast_calls.append(1))
     bt.main()
@@ -1284,7 +678,7 @@ def test_main_force_false_no_existing_meta_runs(monkeypatch, tmp_path: Path, cap
     """force=False but no existing meta files → runs normally."""
     _patch_main_base(monkeypatch, tmp_path, force=False)
     full_build_calls = []
-    monkeypatch.setattr("scripts.build_temporal._full_build",
+    monkeypatch.setattr("scripts.build_temporal._build_window",
                         lambda *a, **kw: full_build_calls.append(a[0]))
     bt.main()
     # No meta files → skips the stale check → proceeds to build
@@ -1301,7 +695,7 @@ def test_main_force_false_data_changed_runs(monkeypatch, tmp_path: Path):
     meta_file.write_text(json.dumps(sample_meta))
 
     full_build_calls = []
-    monkeypatch.setattr("scripts.build_temporal._full_build",
+    monkeypatch.setattr("scripts.build_temporal._build_window",
                         lambda *a, **kw: full_build_calls.append(a[0]))
     bt.main()
     assert "temperature_2m" in full_build_calls
@@ -1333,14 +727,10 @@ def test_main_incremental_path(monkeypatch, tmp_path: Path):
                         lambda *a, **kw: (existing_sums, existing_meta))
 
     incremental_calls = []
-    monkeypatch.setattr("scripts.build_temporal._incremental_update",
-                        lambda *a, **kw: incremental_calls.append(a[0]))
+    monkeypatch.setattr("scripts.build_temporal._build_window",
+                        lambda *a, **kw: incremental_calls.append((a[0], kw["state"])))
     bt.main()
-    assert "temperature_2m" in incremental_calls
-
-
-
-
+    assert ("temperature_2m", (existing_sums, existing_meta)) in incremental_calls
 
 
 def test_main_empty_vars_uses_all(monkeypatch, tmp_path: Path):
@@ -1348,7 +738,7 @@ def test_main_empty_vars_uses_all(monkeypatch, tmp_path: Path):
     _patch_main_base(monkeypatch, tmp_path, force=True, vars_str="", windows_str="1h")
 
     full_build_calls = []
-    monkeypatch.setattr("scripts.build_temporal._full_build",
+    monkeypatch.setattr("scripts.build_temporal._build_window",
                         lambda *a, **kw: full_build_calls.append(a[0]))
     bt.main()
     # Should include multiple variables
@@ -1360,7 +750,7 @@ def test_main_empty_windows_uses_all(monkeypatch, tmp_path: Path):
     _patch_main_base(monkeypatch, tmp_path, force=True, vars_str="temperature_2m", windows_str="")
 
     full_build_calls = []
-    monkeypatch.setattr("scripts.build_temporal._full_build",
+    monkeypatch.setattr("scripts.build_temporal._build_window",
                         lambda *a, **kw: full_build_calls.append(a[0]))
     bt.main()
     # Should include multiple windows for temperature_2m
@@ -1403,279 +793,20 @@ def test_main_process_var_exception_printed(monkeypatch, tmp_path: Path, capsys)
     def _raise(*a, **kw):
         raise RuntimeError("full build exploded")
 
-    monkeypatch.setattr("scripts.build_temporal._full_build", _raise)
+    monkeypatch.setattr("scripts.build_temporal._build_window", _raise)
     bt.main()
     out = capsys.readouterr().out
     assert "ERROR" in out
 
 
 # ---------------------------------------------------------------------------
-# _incremental_update — mode: GFS drop branch (lines 418-422)
-# ---------------------------------------------------------------------------
-
-def test_incremental_mode_gfs_drop_branch(monkeypatch):
-    """Mode incremental: drop oldest covers GFS range (gfs_drop_end >= gfs_drop_start).
-
-    Setup (no swap branch — era5_end_ts == old_era5_end):
-      base = NOW_TS - 48h
-      old_w_start = base = NOW_TS - 48h
-      old_era5_end = base + 8h = NOW_TS - 40h
-      old_gfs_start = base + 8h = NOW_TS - 40h
-      old_gfs_end = base + 20h = NOW_TS - 28h
-      era5_end_ts == old_era5_end → no swap branch
-      window_h = 1 → new_w_start = NOW_TS
-      gfs_drop_start = max(base, old_gfs_start) = NOW_TS - 40h
-      gfs_drop_end = min(NOW_TS - 3600, NOW_TS - 28h) = NOW_TS - 28h
-      gfs_drop_end >= gfs_drop_start → NOW_TS-28h >= NOW_TS-40h ✓
-    """
-    monkeypatch.setattr("scripts.build_temporal.accumulate_raster_mode", _fake_accumulate_raster_mode)
-    monkeypatch.setattr("scripts.build_temporal.reproject_to_grid", _fake_reproject)
-    saved = []
-    monkeypatch.setattr("scripts.build_temporal.save_raster_state",
-                        lambda *a, **kw: saved.append(1))
-
-    base = NOW_TS - 48 * 3600
-    old_era5_end = base + 8 * 3600
-    old_meta = {
-        "era5_window_start_ts": base,
-        "era5_end_ts": old_era5_end,
-        "gfs_start_ts": old_era5_end,
-        "gfs_end_ts": base + 20 * 3600,
-        "n_era5": 8,
-        "n_gfs": 12,
-    }
-
-    bt._incremental_update(
-        "weather_code_simple", _mode_cfg(), 1, "1h",
-        _sums_mode(), old_meta,
-        NOW_TS, old_era5_end,  # era5_end_ts == old_era5_end → no swap
-        GFS_END,
-        _make_era5_cidx_mode(include_t=False),
-        _make_gfs_cidx_mode(),
-        "/tmp/test_out",
-    )
-    assert len(saved) == 1
-
-
-def test_incremental_mode_gfs_drop_branch_sub_none(monkeypatch):
-    """Mode incremental: GFS drop branch entered but sub=None (missing precip/swe)."""
-    monkeypatch.setattr("scripts.build_temporal.accumulate_raster_mode", _fake_accumulate_raster_mode)
-    monkeypatch.setattr("scripts.build_temporal.reproject_to_grid", _fake_reproject)
-    saved = []
-    monkeypatch.setattr("scripts.build_temporal.save_raster_state",
-                        lambda *a, **kw: saved.append(1))
-
-    base = NOW_TS - 48 * 3600
-    old_era5_end = base + 8 * 3600
-    old_meta = {
-        "era5_window_start_ts": base,
-        "era5_end_ts": old_era5_end,
-        "gfs_start_ts": old_era5_end,
-        "gfs_end_ts": base + 20 * 3600,
-        "n_era5": 8,
-        "n_gfs": 12,
-    }
-
-    # No GFS precipitation/swe → _mode_accumulate returns None for GFS sub
-    bt._incremental_update(
-        "weather_code_simple", _mode_cfg(), 1, "1h",
-        _sums_mode(), old_meta,
-        NOW_TS, old_era5_end,  # no swap
-        GFS_END,
-        _make_era5_cidx_mode(include_t=False),
-        {"cloud_cover": _make_chunk_index()},  # missing precip + swe → None
-        "/tmp/test_out",
-    )
-    assert len(saved) == 1
-
-
-# ---------------------------------------------------------------------------
-# _incremental_update — mode: _mode_accumulate end <= start (line 371)
-# ---------------------------------------------------------------------------
-
-def test_incremental_mode_accumulate_end_lte_start(monkeypatch):
-    """_mode_accumulate(start, end, ...) where end <= start → returns None."""
-    monkeypatch.setattr("scripts.build_temporal.accumulate_raster_mode", _fake_accumulate_raster_mode)
-    monkeypatch.setattr("scripts.build_temporal.reproject_to_grid", _fake_reproject)
-    saved = []
-    monkeypatch.setattr("scripts.build_temporal.save_raster_state",
-                        lambda *a, **kw: saved.append(1))
-
-    # Trigger via add newest GFS: gfs_end_ts > old_gfs_end but gfs_end_ts - old_gfs_end < resolution
-    # so _mode_accumulate(old_gfs_end + resolution, gfs_end_ts) has end < start → returns None
-    old_meta = _old_meta_mode()
-    old_gfs_end = float(old_meta["gfs_end_ts"])
-    # gfs_end_ts = old_gfs_end + 0.5h → 0.5 * resolution
-    new_gfs_end = old_gfs_end + 1800  # < 3600 (resolution) → end < start in _mode_accumulate
-
-    bt._incremental_update(
-        "weather_code_simple", _mode_cfg(), 24, "24h",
-        _sums_mode(), old_meta,
-        NOW_TS, ERA5_END, new_gfs_end,
-        _make_era5_cidx_mode(include_t=False),
-        _make_gfs_cidx_mode(),
-        "/tmp/test_out",
-    )
-    assert len(saved) == 1
-
-
-# ---------------------------------------------------------------------------
-# _incremental_update — scalar: GFS drop branch (lines 492-499)
-# ---------------------------------------------------------------------------
-
-def test_incremental_scalar_gfs_drop_branch(monkeypatch):
-    """Scalar incremental: drop oldest covers GFS range (gfs_drop_end >= gfs_drop_start).
-
-    Setup (no swap — era5_end_ts == old_era5_end):
-      base = NOW_TS - 48h, old_era5_end = base+8h, old_gfs_end = base+20h
-      window_h=1 → new_w_start = NOW_TS
-      gfs_drop_start = max(base, old_era5_end) = NOW_TS - 40h
-      gfs_drop_end = min(NOW_TS-1h, NOW_TS-28h) = NOW_TS-28h  ≥ gfs_drop_start ✓
-    """
-    monkeypatch.setattr("scripts.build_temporal.accumulate_raster", _fake_accumulate_raster)
-    monkeypatch.setattr("scripts.build_temporal.reproject_to_grid", _fake_reproject)
-    saved = []
-    monkeypatch.setattr("scripts.build_temporal.save_raster_state",
-                        lambda *a, **kw: saved.append(1))
-
-    base = NOW_TS - 48 * 3600
-    old_era5_end = base + 8 * 3600
-    old_meta = {
-        "era5_window_start_ts": base,
-        "era5_end_ts": old_era5_end,
-        "gfs_start_ts": old_era5_end,
-        "gfs_end_ts": base + 20 * 3600,
-        "n_era5": 8,
-        "n_gfs": 12,
-    }
-    sums = {"era5_temperature_2m": _zeros4(), "gfs_temperature_2m": _zeros4()}
-
-    bt._incremental_update(
-        "temperature_2m", _temperature_cfg(), 1, "1h",
-        sums, old_meta,
-        NOW_TS, old_era5_end,  # no swap
-        GFS_END,
-        {"temperature_2m": _make_chunk_index()},
-        {"temperature_2m": _make_chunk_index()},
-        "/tmp/test_out",
-    )
-    assert len(saved) == 1
-
-
-def test_incremental_scalar_gfs_drop_key_not_in_sums(monkeypatch):
-    """Scalar GFS drop: GFS drop branch entered but key not in sums → skip subtraction."""
-    monkeypatch.setattr("scripts.build_temporal.accumulate_raster", _fake_accumulate_raster)
-    monkeypatch.setattr("scripts.build_temporal.reproject_to_grid", _fake_reproject)
-    saved = []
-    monkeypatch.setattr("scripts.build_temporal.save_raster_state",
-                        lambda *a, **kw: saved.append(1))
-
-    base = NOW_TS - 48 * 3600
-    old_era5_end = base + 8 * 3600
-    old_meta = {
-        "era5_window_start_ts": base,
-        "era5_end_ts": old_era5_end,
-        "gfs_start_ts": old_era5_end,
-        "gfs_end_ts": base + 20 * 3600,
-        "n_era5": 8,
-        "n_gfs": 12,
-    }
-    sums = {"era5_temperature_2m": _zeros4()}  # no gfs key
-
-    bt._incremental_update(
-        "temperature_2m", _temperature_cfg(), 1, "1h",
-        sums, old_meta,
-        NOW_TS, old_era5_end,  # no swap
-        GFS_END,
-        {"temperature_2m": _make_chunk_index()},
-        {"temperature_2m": _make_chunk_index()},
-        "/tmp/test_out",
-    )
-    assert len(saved) == 1
-
-
-# ---------------------------------------------------------------------------
 # _build_forecast_aggregates: ERA5 cidx missing (line 580) and GFS cidx missing (line 593)
 # ---------------------------------------------------------------------------
-
-def test_forecast_era5_cidx_missing_for_rv(monkeypatch):
-    """Forecast drop ERA5: rv not in era5_cidx → continue (line 580)."""
-    monkeypatch.setattr("scripts.build_temporal._full_build", lambda *a, **kw: None)
-
-    now_sums = {"era5_temperature_2m": _zeros4()}
-    now_meta = {
-        "era5_window_start_ts": NOW_TS - 10 * 3600,
-        "era5_end_ts": ERA5_END,
-        "gfs_start_ts": ERA5_END,
-        "gfs_end_ts": ERA5_END,  # stale so guard doesn't short-circuit
-        "n_era5": 5,
-        "n_gfs": 3,
-    }
-    monkeypatch.setattr("scripts.build_temporal.load_raster_state",
-                        lambda *a, **kw: (now_sums, now_meta))
-    monkeypatch.setattr("scripts.build_temporal.accumulate_raster", _fake_accumulate_raster)
-    monkeypatch.setattr("scripts.build_temporal.reproject_to_grid", _fake_reproject)
-    saved = []
-    monkeypatch.setattr("scripts.build_temporal.save_raster_state",
-                        lambda *a, **kw: saved.append(1))
-
-    # era5_cidx_by_var has temperature_2m var but its cidx dict is empty → rv not found
-    bt._build_forecast_aggregates(
-        {"temperature_2m": bt.VAR_CONFIGS["temperature_2m"]},
-        [(1, "1h")],
-        NOW_TS, ERA5_END, GFS_END,
-        {"temperature_2m": {}},  # empty era5_cidx → cidx = None → continue
-        {"temperature_2m": _make_chunk_index()},
-        "/tmp/test_out",
-    )
-    assert len(saved) >= 1
-
-
-def test_forecast_gfs_cidx_missing_for_gv(monkeypatch):
-    """Forecast GFS drop: gfs_drop_end > old_gfs_start but gv not in gfs_cidx → continue (line 593).
-
-    Set old_gfs_start very early and new_w_start past it so gfs_drop_end > old_gfs_start.
-    old_w_start = NOW_TS - 48h, forecast_h=1 → new_w_start = NOW_TS - 47h
-    old_gfs_start = NOW_TS - 50h (earlier than new_w_start)
-    old_gfs_end = NOW_TS - 45h
-    gfs_drop_end = min(new_w_start=NOW_TS-47h, old_gfs_end=NOW_TS-45h) = NOW_TS-47h
-    gfs_drop_end > old_gfs_start → NOW_TS-47h > NOW_TS-50h ✓
-    """
-    monkeypatch.setattr("scripts.build_temporal._full_build", lambda *a, **kw: None)
-
-    now_sums = {"era5_temperature_2m": _zeros4(), "gfs_temperature_2m": _zeros4()}
-    now_meta = {
-        "era5_window_start_ts": NOW_TS - 48 * 3600,
-        "era5_end_ts": ERA5_END,
-        "gfs_start_ts": NOW_TS - 50 * 3600,  # very early
-        "gfs_end_ts": NOW_TS - 45 * 3600,
-        "n_era5": 5,
-        "n_gfs": 3,
-    }
-    monkeypatch.setattr("scripts.build_temporal.load_raster_state",
-                        lambda *a, **kw: (now_sums, now_meta))
-    monkeypatch.setattr("scripts.build_temporal.accumulate_raster", _fake_accumulate_raster)
-    monkeypatch.setattr("scripts.build_temporal.reproject_to_grid", _fake_reproject)
-    saved = []
-    monkeypatch.setattr("scripts.build_temporal.save_raster_state",
-                        lambda *a, **kw: saved.append(1))
-
-    # gfs_cidx is empty → gv not found → continue on line 593
-    bt._build_forecast_aggregates(
-        {"temperature_2m": bt.VAR_CONFIGS["temperature_2m"]},
-        [(1, "1h")],
-        NOW_TS, ERA5_END, GFS_END,
-        {"temperature_2m": {"temperature_2m": _make_chunk_index()}},
-        {},  # empty gfs_cidx → cidx = None → continue
-        "/tmp/test_out",
-    )
-    assert len(saved) >= 1
-
 
 def test_main_writes_failed_state_on_exception(monkeypatch, tmp_path: Path):
     """Unhandled exception in main work block → temporal_state.json written with status=failed."""
     _patch_main_base(monkeypatch, tmp_path, force=True)
-    monkeypatch.setattr("scripts.build_temporal._full_build", lambda *a, **kw: None)
+    monkeypatch.setattr("scripts.build_temporal._build_window", lambda *a, **kw: None)
     monkeypatch.setattr("scripts.build_temporal._build_forecast_aggregates",
                         lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("boom")))
 
@@ -1690,7 +821,7 @@ def test_main_writes_failed_state_on_exception(monkeypatch, tmp_path: Path):
 def test_main_writes_completed_state(monkeypatch, tmp_path: Path):
     """Successful run → temporal_state.json written with status=completed."""
     _patch_main_base(monkeypatch, tmp_path, force=True)
-    monkeypatch.setattr("scripts.build_temporal._full_build", lambda *a, **kw: None)
+    monkeypatch.setattr("scripts.build_temporal._build_window", lambda *a, **kw: None)
 
     bt.main()
 
@@ -1714,7 +845,7 @@ def test_main_exits_if_pid_alive(monkeypatch, tmp_path: Path, capsys):
     }))
 
     full_build_calls = []
-    monkeypatch.setattr("scripts.build_temporal._full_build",
+    monkeypatch.setattr("scripts.build_temporal._build_window",
                         lambda *a, **kw: full_build_calls.append(a[0]))
     bt.main()
 
@@ -1737,7 +868,7 @@ def test_main_resumes_if_pid_dead(monkeypatch, tmp_path: Path):
     }))
 
     full_build_calls = []
-    monkeypatch.setattr("scripts.build_temporal._full_build",
+    monkeypatch.setattr("scripts.build_temporal._build_window",
                         lambda *a, **kw: full_build_calls.append(a[0]))
     bt.main()
 
@@ -1785,3 +916,171 @@ def test_alert_push_failure_swallows_bot_errors(monkeypatch, tmp_path, capsys):
     bt._alert_push_failure("temporal raster push", "x")
 
     assert "push alert: failed: bot down" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------
+# Sliding a window gives what building it from nothing gives
+# ---------------------------------------------------------------------------
+
+_SLIDE_T0 = 1_699_920_000.0  # on a full hour
+
+
+class _SmallReader:
+    shape = (2, 3, 400)
+
+    def __init__(self, data):
+        self._data = data
+
+    def read_array(self, key):
+        return self._data[key]
+
+
+@pytest.fixture
+def small_world(monkeypatch):
+    """400 hours of weather on a 2 × 3 grid, near freezing and with changing winds.
+    Every GFS cycle replaces the hours from its start on; "cycle" is the latest."""
+    rng = np.random.default_rng(3)
+    ranges = {"temperature_2m": (-6, 4), "dew_point_2m": (-12, -6), "relative_humidity_2m": (20, 100), "cloud_cover": (0, 100),
+              "precipitation": (0, 3), "snowfall_water_equivalent": (0, 0.2), "wind_u_component_10m": (-9, 3), "wind_v_component_10m": (-3, 9)}
+
+    def made_up(v):
+        values = rng.uniform(*ranges[v], (2, 3, 400))
+        if v in ("precipitation", "snowfall_water_equivalent"):
+            values[rng.random(values.shape) < 0.5] = 0.0
+        return values
+
+    world = {("copernicus_era5", v): made_up(v) for v in ranges}
+    runs = {(v, cycle): made_up(v) for v in ranges for cycle in range(0, 400, 6)}
+
+    def gfs(v):
+        out = runs[v, 0].copy()
+        for cycle in range(6, world["cycle"] + 1, 6):
+            out[:, :, cycle:] = runs[v, cycle][:, :, cycle:]
+        return out
+
+    world["gfs"] = gfs
+    monkeypatch.setattr("util.temporal._open_chunk", lambda entry, model, var, **kw: _SmallReader(
+        gfs(var) if model == "ncep_gfs013" else world[model, var]))
+    for module in ("scripts.build_temporal", "util.temporal"):
+        monkeypatch.setattr(f"{module}.reproject_to_grid", lambda src, *a, **kw: src)
+    monkeypatch.setitem(temporal.RASTER_GRIDS["ncep_gfs013"], "flipud", False)
+    return world
+
+
+def _slide_index() -> ChunkIndex:
+    entry = ChunkRange(1, _SLIDE_T0, _SLIDE_T0 + 399 * 3600, 400, "chunk")
+    return ChunkIndex(latest_end_time=entry.end, resolution=3600.0, ranges=[entry])
+
+
+_SLIDE_VARS = ["weather_code_simple", "temperature_2m", "precipitation", "dew_point_2m", "vapor_pressure_deficit",
+               "wind_speed_10m", "wind_direction_10m"]
+# (now, last ERA5 hour, GFS cycle): more hours, more ERA5, a new cycle, all of them at
+# once, a skipped cycle, ERA5 beyond the old cycle, a pause longer than a short window
+_SLIDE_STEPS = [(200, 180, 192), (201, 180, 192), (205, 184, 192), (206, 184, 198), (212, 195, 204), (213, 195, 204),
+                (228, 210, 222), (290, 270, 282)]
+
+
+def _slide_world(var_id):
+    cfg = bt.VAR_CONFIGS[var_id]
+    if cfg["agg"] == "mode":
+        gfs = {v: _slide_index() for v in ("cloud_cover", "precipitation", "snowfall_water_equivalent", "temperature_2m")}
+        return cfg, {"_temperature_for_wc" if v == "temperature_2m" else v: index for v, index in gfs.items()}, gfs
+    return cfg, {v: _slide_index() for v in bt._era5_raw_vars(cfg)}, {v: _slide_index() for v in bt._gfs_raw_vars(cfg)}
+
+
+def _assert_same_state(var_id, got_dir, want_dir, label, suffix=""):
+    got, want = (np.load(d / f"{var_id}_w{suffix}.npy") for d in (got_dir, want_dir))
+    if var_id == "wind_direction_10m":
+        got, want = (got - want + 180) % 360 - 180, 0 * want
+    np.testing.assert_allclose(got, want, atol=2e-2, err_msg=f"{label}")
+    (got_sums, got_meta), (want_sums, want_meta) = (bt.load_raster_state(str(d), var_id, "w", suffix=suffix) for d in (got_dir, want_dir))
+    assert got_sums.keys() == want_sums.keys(), label
+    for key in want_sums:
+        np.testing.assert_allclose(got_sums[key], want_sums[key], atol=2e-2, err_msg=f"{label} {key}")
+    assert {k: v for k, v in got_meta.items() if k.startswith(("n_", "gfs_", "era5_"))} == {
+        k: v for k, v in want_meta.items() if k.startswith(("n_", "gfs_", "era5_"))}, label
+
+
+@pytest.mark.parametrize("var_id", _SLIDE_VARS)
+@pytest.mark.parametrize("window_h", [1, 8, 24, 168])
+def test_sliding_equals_a_fresh_build(var_id, window_h, small_world, tmp_path):
+    cfg, era5, gfs = _slide_world(var_id)
+    slid = tmp_path / "slid"
+
+    def build(step, where, state=(None, None)):
+        small_world["cycle"] = step[2]
+        now, era5_end, cycle = (_SLIDE_T0 + h * 3600 for h in step)
+        bt._build_window(var_id, cfg, window_h, "w", now, era5_end, now, era5, gfs, str(where), cycle_init_ts=cycle, state=state)
+
+    build(_SLIDE_STEPS[0], slid)
+    for n, step in enumerate(_SLIDE_STEPS[1:]):
+        build(step, slid, bt.load_raster_state(str(slid), var_id, "w"))
+        build(step, tmp_path / f"fresh{n}")
+        _assert_same_state(var_id, slid, tmp_path / f"fresh{n}", step)
+
+
+@pytest.mark.parametrize("var_id", _SLIDE_VARS)
+def test_a_window_is_what_its_hours_say(var_id, small_world, tmp_path):
+    cfg, era5, gfs = _slide_world(var_id)
+    now, era5_end, cycle = 213, 195, 204
+    small_world["cycle"] = cycle
+    bt._build_window(var_id, cfg, 24, "w", *(_SLIDE_T0 + h * 3600 for h in (now, era5_end, now)), era5, gfs, str(tmp_path),
+                     cycle_init_ts=_SLIDE_T0 + cycle * 3600)
+    result = np.load(tmp_path / f"{var_id}_w.npy")
+
+    def era5_hours(v):
+        return small_world["copernicus_era5", v][:, :, now - 23:era5_end + 1]
+
+    def gfs_hours(v):
+        return small_world["gfs"](v)[:, :, era5_end + 1:now + 1]
+
+    def hours(v):
+        return np.concatenate([era5_hours(v), gfs_hours(v)], axis=2)
+
+    gfs_dew_point = temporal._rh_to_dew_point(gfs_hours("temperature_2m"), gfs_hours("relative_humidity_2m"))
+    dew_point = np.concatenate([era5_hours("dew_point_2m"), gfs_dew_point], axis=2)
+    if var_id == "weather_code_simple":
+        codes = temporal.weather_code_array(
+            *(hours(v) for v in ("cloud_cover", "precipitation", "snowfall_water_equivalent")), 3600.0, temp=hours("temperature_2m"))
+        counts = np.stack([(codes == c).sum(axis=2) for c in RASTER_WC_CODES])
+        np.testing.assert_array_equal(result, np.array(RASTER_WC_CODES)[counts.argmax(axis=0)])
+    elif var_id == "wind_direction_10m":
+        u, v = hours("wind_u_component_10m"), hours("wind_v_component_10m")
+        want = np.degrees(np.arctan2(-u.mean(axis=2), -v.mean(axis=2))) % 360
+        assert np.abs((result - want + 180) % 360 - 180).max() < 1e-2
+    else:
+        want = {
+            "temperature_2m": lambda: hours("temperature_2m").mean(axis=2),
+            "precipitation": lambda: hours("precipitation").sum(axis=2),
+            "dew_point_2m": lambda: dew_point.mean(axis=2),
+            "vapor_pressure_deficit": lambda: temporal.vpd_kpa(hours("temperature_2m"), dew_point).mean(axis=2),
+            "wind_speed_10m": lambda: np.hypot(hours("wind_u_component_10m"), hours("wind_v_component_10m")).mean(axis=2),
+        }[var_id]()
+        np.testing.assert_allclose(result, want, atol=1e-3)
+
+
+def test_updated_files_of_the_same_cycle_replace_the_forecast(small_world, tmp_path):
+    cfg, era5, gfs = _slide_world("temperature_2m")
+    times = [_SLIDE_T0 + h * 3600 for h in (200, 180, 200)]
+    for version, cycle in (("first", 186), ("second", 198)):
+        small_world["cycle"] = cycle  # what the files hold; both runs take it for cycle 192
+        kw = {"cycle_init_ts": _SLIDE_T0 + 192 * 3600, "gfs_version": version}
+        state = bt.load_raster_state(str(tmp_path / "slid"), "temperature_2m", "w")
+        bt._build_window("temperature_2m", cfg, 24, "w", *times, era5, gfs, str(tmp_path / "slid"), state=state, **kw)
+    bt._build_window("temperature_2m", cfg, 24, "w", *times, era5, gfs, str(tmp_path / "fresh"), **kw)
+    _assert_same_state("temperature_2m", tmp_path / "slid", tmp_path / "fresh", "same cycle")
+
+
+def test_wrongly_moved_state_is_not_built_on(small_world, tmp_path):
+    cfg, era5, gfs = _slide_world("temperature_2m")
+    small_world["cycle"] = 192
+    times = [_SLIDE_T0 + h * 3600 for h in (200, 180, 200)]
+    for name in ("good", "bad"):
+        bt._build_window("temperature_2m", cfg, 24, "w", *times, era5, gfs, str(tmp_path / name), cycle_init_ts=_SLIDE_T0 + 192 * 3600)
+    sums, meta = bt.load_raster_state(str(tmp_path / "bad"), "temperature_2m", "w")
+    sums["gfs_temperature_2m"] = sums["gfs_temperature_2m"] + 50
+    meta["n_gfs_stable"] += 5
+    for name, state in (("good", bt.load_raster_state(str(tmp_path / "good"), "temperature_2m", "w")), ("bad", (sums, meta))):
+        bt._build_window("temperature_2m", cfg, 24, "w", *(t + 3600 * (n != 1) for n, t in enumerate(times)), era5, gfs, str(tmp_path / name),
+                         cycle_init_ts=_SLIDE_T0 + 192 * 3600, state=state)
+    _assert_same_state("temperature_2m", tmp_path / "bad", tmp_path / "good", "recovered")

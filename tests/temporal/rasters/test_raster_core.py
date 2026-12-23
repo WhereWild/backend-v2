@@ -286,12 +286,13 @@ class TestAccumulateRasterMode:
         total = sum(result[c][0, 0] for c in RASTER_WC_CODES)
         assert total == n
 
-    def test_with_temp_grid(self, monkeypatch) -> None:
-        n, ny, nx = 1, 2, 2
+    def test_snow_or_rain_is_decided_hour_by_hour(self, monkeypatch) -> None:
+        n, ny, nx = 2, 2, 2
         data_by_var = {
             "cloud_cover": np.zeros((ny, nx, n)),
             "precipitation": np.full((ny, nx, n), 2.0),
-            "snowfall_water_equivalent": np.full((ny, nx, n), 0.5),
+            "snowfall_water_equivalent": np.zeros((ny, nx, n)),
+            "temperature_2m": np.dstack([np.full((ny, nx), 15.0), np.full((ny, nx), -5.0)]),
         }
         _, _fake_open = self._make_fixtures(n, ny, nx, data_by_var)
         monkeypatch.setattr("util.temporal._open_chunk", _fake_open)
@@ -299,18 +300,15 @@ class TestAccumulateRasterMode:
         cloud_idx = self._make_index(n)
         precip_idx = self._make_index(n)
         swe_idx = self._make_index(n)
-        temp_grid = np.full((ny, nx), -5.0)  # below freezing
 
         result = accumulate_raster_mode(
             "copernicus_era5",
-            _T0, _T0,
+            _T0, _T0 + 3600.0,
             cloud_idx, precip_idx, swe_idx,
-            temp_grid_025=temp_grid,
+            temp_index=self._make_index(n),
         )
 
-        assert set(result.keys()) == set(RASTER_WC_CODES)
-        total = sum(result[c][0, 0] for c in RASTER_WC_CODES)
-        assert total == n
+        assert {c: int(result[c][0, 0]) for c in result if result[c].any()} == {61: 1, 71: 1}
 
     def test_break_at_second_chunk(self, monkeypatch) -> None:
         # Second cloud chunk starts after end_ts → break (line 1431 in accumulate_raster_mode)
@@ -359,9 +357,7 @@ class TestAccumulateRasterMode:
         for arr in result.values():
             assert arr.sum() == 0
 
-    def test_missing_precip_entry(self, monkeypatch) -> None:
-        # precip/swe index has no range covering cloud timestamps →
-        # _cidx_entry_for returns None,-1 (line 1425); pr/sw data stays zero
+    def test_hours_without_precipitation_are_not_counted(self, monkeypatch) -> None:
         n, ny, nx = 1, 2, 2
         data_by_var = {"cloud_cover": np.full((ny, nx, n), 50.0)}
         _, _fake_open = self._make_fixtures(n, ny, nx, data_by_var)
@@ -379,7 +375,7 @@ class TestAccumulateRasterMode:
 
         assert set(result.keys()) == set(RASTER_WC_CODES)
         total = sum(result[c][0, 0] for c in RASTER_WC_CODES)
-        assert total == n
+        assert total == 0
 
     def test_degenerate_range_skipped(self, monkeypatch) -> None:
         # Inverted start_ts > end_ts — chunk must span both values so the outer

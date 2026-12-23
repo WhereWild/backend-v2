@@ -247,14 +247,6 @@ class TestChunkHelpers:
         assert result.read_bytes() == b"omdata"
         assert "year_2022.om" in fetched["uri"]
 
-    def test_download_layer_chunk_downloads_each_var(self, monkeypatch):
-        entry = util.temporal.ChunkRange(chunk_num=2020, start=0, end=0, time_len=1, source="year")
-        called = []
-        monkeypatch.setattr("util.temporal._download_chunk", lambda e, model, var, cache_dir: called.append(var))
-        result = util.temporal._download_layer_chunk(entry, "copernicus_era5", ["cloud_cover", "precipitation"], "/tmp")
-        assert called == ["cloud_cover", "precipitation"]
-        assert result is entry
-
 
 # ---------------------------------------------------------------------------
 # build_chunk_index
@@ -719,27 +711,6 @@ class TestBuildPerLayerOccIndices:
 
 
 # ---------------------------------------------------------------------------
-# map_to_worklist — empty table
-# ---------------------------------------------------------------------------
-
-class TestMapToWorklist:
-    def test_empty_table_returns_empty(self):
-        empty = pa.table({
-            "taxon_path": pa.array([], type=pa.string()),
-            "row_idx": pa.array([], type=pa.int64()),
-            "latitude": pa.array([], type=pa.float64()),
-            "longitude": pa.array([], type=pa.float64()),
-            "timestamp": pa.array([], type=pa.float64()),
-        })
-        entry = util.temporal.ChunkRange(chunk_num=1, start=0, end=3600, time_len=2, source="year")
-        index = util.temporal.ChunkIndex(latest_end_time=3600, resolution=3600, ranges=[entry])
-        result = util.temporal.map_to_worklist(empty, index, "lat_asc_lon_pm180", 0.25)
-        assert result.num_rows == 0
-        assert "chunk_num" in result.column_names
-        assert "elevation" in result.column_names
-
-
-# ---------------------------------------------------------------------------
 # Elevation correction infrastructure
 # ---------------------------------------------------------------------------
 
@@ -789,34 +760,6 @@ class TestBuildOccIndexElevation:
         self._patch_catalog(monkeypatch)
         result = self._build(tmp_path, str(tmp_path))
         assert "elevation" in result.column_names
-
-
-class TestMapToWorklistElevation:
-    def _make_occ(self, elev=None):
-        d = {
-            "taxon_path": pa.array(["/a.parquet"], type=pa.string()),
-            "row_idx": pa.array([0], type=pa.int64()),
-            "latitude": pa.array([52.0], type=pa.float64()),
-            "longitude": pa.array([13.0], type=pa.float64()),
-            "timestamp": pa.array([3600.0], type=pa.float64()),
-        }
-        if elev is not None:
-            d["elevation"] = pa.array([elev], type=pa.float64())
-        return pa.table(d)
-
-    def _index(self):
-        entry = util.temporal.ChunkRange(chunk_num=0, start=0, end=7200, time_len=2, source="chunk")
-        return util.temporal.ChunkIndex(latest_end_time=7200, resolution=3600, ranges=[entry])
-
-    def test_elevation_passed_through(self):
-        result = util.temporal.map_to_worklist(self._make_occ(elev=500.0), self._index(), "lat_asc_lon_pm180", 0.25)
-        assert "elevation" in result.column_names
-        assert result["elevation"][0].as_py() == pytest.approx(500.0)
-
-    def test_elevation_nan_when_absent(self):
-        result = util.temporal.map_to_worklist(self._make_occ(), self._index(), "lat_asc_lon_pm180", 0.25)
-        assert "elevation" in result.column_names
-        assert np.isnan(result["elevation"][0].as_py())
 
 
 class TestReadModelElevation:

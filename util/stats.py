@@ -1648,15 +1648,15 @@ def _bulk_numeric_block(df: pd.DataFrame, cols: list[str]) -> np.ndarray:
     and Series construction were measurable per-column costs); doing the
     whole block in one call amortizes that across every column at once.
 
-    Fast path: every column already float64 (the normal case for a cleanly
-    enriched GIS layer) — a single DataFrame.to_numpy() call. Falls back to
+    Fast path: every column already float64 or float32 (the normal case for
+    cleanly enriched GIS and weather layers) — a single DataFrame.to_numpy() call. Falls back to
     the old per-column pd.to_numeric(errors="coerce") path only for columns
-    that aren't already float64 (defensive: not-yet-cleanly-typed data,
+    that aren't floats already (defensive: not-yet-cleanly-typed data,
     e.g. numeric strings), exactly matching what the un-batched code always
     did for that case.
     """
     sub = df[cols]
-    if (sub.dtypes == np.float64).all():
+    if sub.dtypes.isin([np.dtype(np.float64), np.dtype(np.float32)]).all():
         return sub.to_numpy(dtype=np.float64, na_value=np.nan)
     return np.column_stack([
         (df[c].to_numpy(dtype=np.float64, na_value=np.nan) if df[c].dtype == np.float64

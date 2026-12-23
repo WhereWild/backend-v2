@@ -856,6 +856,7 @@ def _cached_list_variables(
     deploy_version: str, data_version: str, temporal_version: str,
 ) -> list:
     forecast_suffix = f"__f{forecast_h:03d}h" if forecast_h in _VALID_FORECAST_HOURS and forecast_h > 0 else ""
+    forecast_hours = tiles.forecast_hours_by_layer()
     result = []
     for layer, category in tiles.load_layers_with_category():
         value_type = _VALUE_TYPE_MAP.get(layer.get("value_type", ""), "continuous")
@@ -888,6 +889,7 @@ def _cached_list_variables(
             "group_label": layer.get("group_label") or None,
             "agg": layer.get("agg") or None,
             "version": tiles.get_layer_version(layer, forecast_suffix),
+            "forecast_hours": forecast_hours.get(f"{layer.get('var_id')}_{layer.get('window_label')}", []),
             "composition_group": layer.get("composition_group") or None,
             "composition_axis": layer.get("composition_axis") or None,
             "composition_label": layer.get("composition_label") or None,
@@ -962,8 +964,11 @@ def _lookup_temporal_value_at_timestamp(
     }))
 
     for layer in candidates:
+        window = variable.removeprefix(f"{layer.id}_{layer.agg}_").removesuffix("h")
+        if not window.isdigit() or int(window) not in layer.windows:
+            continue
         try:
-            updates = upload._process_one_layer(layer, occ_table)
+            updates = upload._process_one_layer(layer, occ_table, windows=[int(window)])
         except Exception:
             continue
         pairs = updates.get("__upload__", {}).get(variable)

@@ -122,8 +122,8 @@ class GlobalConfig:
     data_root: str = "data"
 
     # Temporal enrichment
-    # ERA5 starts 1940-01-01; earliest obs needs a full 90-day (2160h) lookback,
-    # so the first enrichable date is 1940-01-01 + 90d = 1940-04-01.
+    # ERA5 starts 1940-01-01. Observations soon after it get no value for the
+    # windows that would reach back further (see util.temporal._MIN_COVERAGE).
     temporal_min_date: str = "1940-04-01"
     temporal_worklist_batch_rows: int = 100_000
     temporal_cache_dir: str = "data/cache/temporal"

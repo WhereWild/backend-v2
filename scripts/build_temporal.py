@@ -28,6 +28,7 @@ import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -39,6 +40,8 @@ from config.config import load_config
 from util.temporal import (
     RASTER_GRIDS,
     RASTER_WC_CODES,
+    RASTER_WIND_SPEED,
+    WIND_COMPONENTS,
     ChunkIndex,
     _chunk_entry_for_time,
     _download_chunk,
@@ -76,7 +79,8 @@ def _gfs_detect_cycle(
     """Check S3 LastModified for all GFS chunks that could affect this run.
 
     Returns (changed, new_cycle_init_ts, new_last_modified_dict).
-    new_cycle_init_ts = floor(max(new LastModified), 6h) across all changed chunks.
+    new_cycle_init_ts = floor(max(LastModified), 6h), whether or not it is new here:
+    a run that was interrupted leaves windows of an earlier cycle behind.
     """
     unique_chunks: dict[str, tuple[object, str, str]] = {}
     for gv, cidx in gfs_cidx.items():
@@ -89,7 +93,8 @@ def _gfs_detect_cycle(
                     unique_chunks[key] = (entry, "ncep_gfs013", gv)
 
     new_lm: dict[str, str] = {}
-    max_changed_lm: datetime | None = None
+    latest: datetime | None = None
+    changed = False
 
     for key, (entry, model, gv) in unique_chunks.items():
         fname = f"chunk_{entry.chunk_num}.om"
@@ -101,15 +106,13 @@ def _gfs_detect_cycle(
                 continue
             lm_str = str(lm)
             new_lm[key] = lm_str
-            if lm_str != prior_last_modified.get(key):
-                if max_changed_lm is None or lm > max_changed_lm:
-                    max_changed_lm = lm
+            changed = changed or lm_str != prior_last_modified.get(key)
+            if latest is None or lm > latest:
+                latest = lm
         except Exception as e:
             print(f"  [cycle-detect] HEAD {uri}: {e}")
 
-    changed = max_changed_lm is not None
-    cycle_init_ts = _floor_to_6h(max_changed_lm) if changed else 0.0
-    return changed, cycle_init_ts, new_lm
+    return changed, _floor_to_6h(latest) if latest else 0.0, new_lm
 
 
 def _alert_push_failure(kind: str, detail: str) -> None:
@@ -149,9 +152,14 @@ def _push_temporal_state(state: dict) -> None:
 # Variable config
 # ---------------------------------------------------------------------------
 
-WINDOW_HOURS = [1, 8, 24, 72, 168, 720, 2160]
-WINDOW_LABELS: dict[int, str] = {1: "1h", 8: "8h", 24: "24h", 72: "3d", 168: "7d", 720: "30d", 2160: "90d"}
+WINDOW_HOURS = [1, 8, 24, 72, 168, 720, 2160, 4320, 6480, 8760]
+WINDOW_LABELS: dict[int, str] = {1: "1h", 8: "8h", 24: "24h", 72: "3d", 168: "7d", 720: "30d", 2160: "90d", 4320: "180d", 6480: "270d", 8760: "365d"}
 FORECAST_HOURS = [1, 8, 24, 72, 168]
+
+# Building a long window from nothing keeps a thread's day-sized arrays in memory
+# for many minutes, so only this many run at once.
+_LONG_WINDOW_H = 720
+_long_builds = threading.BoundedSemaphore(int(os.environ.get("TEMPORAL_LONG_BUILDS", "2")))
 
 VAR_CONFIGS: dict[str, dict] = {
     "temperature_2m": {
@@ -204,8 +212,8 @@ VAR_CONFIGS: dict[str, dict] = {
     },
     "wind_speed_10m": {
         "era5_model": "copernicus_era5",
-        "era5_derived_needs": ["wind_u_component_10m", "wind_v_component_10m"],
-        "gfs_derived_needs": ["wind_u_component_10m", "wind_v_component_10m"],
+        "era5_var": "wind_speed_10m",
+        "gfs_var": "wind_speed_10m",
         "agg": "avg",
     },
     "wind_direction_10m": {
@@ -243,10 +251,13 @@ def _gfs_raw_vars(cfg: dict) -> list[str]:
     return list(cfg.get("gfs_derived_needs", []))
 
 
-def _derive_dew_point(t: np.ndarray, rh: np.ndarray) -> np.ndarray:
-    rh_c = np.clip(rh, 1.0, 100.0)
-    gamma = np.log(rh_c / 100.0) + 17.625 * t / (243.04 + t)
-    return (243.04 * gamma / (17.625 - gamma)).astype(np.float32)
+def _raster_index(model: str, raw_var: str) -> ChunkIndex:
+    return build_chunk_index(model, WIND_COMPONENTS[0] if raw_var == RASTER_WIND_SPEED else raw_var)
+
+
+def _files_by_var(indices: dict, var_of=lambda key: key) -> dict:
+    """The indices whose variable has files of its own."""
+    return {key: index for key, index in indices.items() if var_of(key) != RASTER_WIND_SPEED}
 
 
 def _gfs_grid(model: str = "ncep_gfs013") -> dict:
@@ -269,11 +280,12 @@ def _accum_gfs_mode_reproj(
     start: float, end: float,
     gfs_cc, gfs_pr, gfs_sw,
     dst_model: str,
+    gfs_temp=None,
 ) -> dict | None:
     """Accumulate GFS mode count arrays and reproject to dst_model grid."""
     if end < start or not (gfs_cc and gfs_pr and gfs_sw):
         return None
-    counts = accumulate_raster_mode("ncep_gfs013", start, end, gfs_cc, gfs_pr, gfs_sw)
+    counts = accumulate_raster_mode("ncep_gfs013", start, end, gfs_cc, gfs_pr, gfs_sw, gfs_temp)
     gfs_g = RASTER_GRIDS["ncep_gfs013"]
     dst_g = RASTER_GRIDS[dst_model]
     result = {}
@@ -289,10 +301,103 @@ def _accum_gfs_mode_reproj(
 
 
 # ---------------------------------------------------------------------------
-# Full build for one var + window
+# One var + window
+#
+# A window is made of three buckets of hours, each with its own sums:
+#
+#   era5      from the start of the window to the last ERA5 hour
+#   stable    GFS after that, before the latest GFS cycle: values no longer change
+#   forecast  GFS from the latest cycle on: replaced as a whole by the next cycle
+#
+# As time goes on, hours enter and leave EVERY bucket: ERA5 takes hours over from
+# GFS, a new cycle moves forecast hours to stable, and the oldest hours leave the
+# window. An hour that isn't taken out of the bucket it leaves is counted twice
+# until the next build from nothing. This happened for a long time when there
+# were separate functions for a new cycle, for more hours of the same cycle and
+# for forecast maps, so there is only this one way to move a window. Whatever
+# changes here, test_sliding_equals_a_fresh_build has to hold.
 # ---------------------------------------------------------------------------
 
-def _full_build(
+Hours = tuple[float, float]  # first and last hour; empty if last < first
+
+
+def _bucket_hours(w_start: float, era5_end: float, gfs_end: float, cycle_init: float, step: float) -> dict[str, Hours]:
+    gfs_start = max(era5_end + step, w_start)
+    # Without a known cycle all of GFS may still change
+    stable_end = min(cycle_init - step, gfs_end) if cycle_init > 0 else gfs_start - step
+    return {
+        "era5": (w_start, era5_end),
+        "stable": (gfs_start, stable_end),
+        "forecast": (max(gfs_start, stable_end + step), gfs_end),
+    }
+
+
+def _hour_count(hours: Hours, step: float) -> int:
+    return max(0, int(round((hours[1] - hours[0]) / step)) + 1)
+
+
+def _moves(old: Hours, new: Hours, step: float) -> list[tuple[int, Hours]] | None:
+    """What to add (1) and take out (-1) to get from old to new; None if reading
+    the new hours from nothing is less work."""
+    if _hour_count((max(old[0], new[0]), min(old[1], new[1])), step) == 0:
+        return None
+    moves = [
+        (-1, (old[0], new[0] - step)), (-1, (new[1] + step, old[1])),
+        (1, (new[0], old[0] - step)), (1, (old[1] + step, new[1])),
+    ]
+    moves = [(sign, hours) for sign, hours in moves if _hour_count(hours, step)]
+    return moves if sum(_hour_count(hours, step) for _, hours in moves) < _hour_count(new, step) else None
+
+
+def _bucket_keys(var_id: str, cfg: dict, bucket: str) -> list[str]:
+    """Names of a bucket's sums, as compute_raster_final expects them."""
+    if cfg["agg"] == "mode":
+        prefix = {"era5": "era5_wc_", "stable": "gfs_stable_wc_", "forecast": "gfs_forecast_wc_"}[bucket]
+        return [f"{prefix}{c}" for c in RASTER_WC_CODES]
+    prefix = {"era5": "era5_", "stable": "gfs_", "forecast": "gfs_forecast_"}[bucket]
+    if var_id == "vapor_pressure_deficit":
+        return [f"{prefix}vpd"]
+    if var_id == "dew_point_2m":
+        return [f"{prefix}dew_point_2m"]
+    return [f"{prefix}{raw}" for raw in (_era5_raw_vars(cfg) if bucket == "era5" else _gfs_raw_vars(cfg))]
+
+
+def _accumulate_hours(
+    var_id: str, cfg: dict, bucket: str, hours: Hours, cidx: dict[str, ChunkIndex],
+) -> tuple[list[np.ndarray], int] | None:
+    """Sums over the hours, in the order of _bucket_keys, on the variable's own
+    grid, and how many hours there were; None if a source is missing."""
+    start, end = hours
+    dst_model = cfg["era5_model"]
+    is_era5 = bucket == "era5"
+
+    if cfg["agg"] == "mode":
+        sources = [cidx.get(v) for v in ("cloud_cover", "precipitation", "snowfall_water_equivalent")]
+        if not all(sources):
+            return None
+        if is_era5:
+            counts = accumulate_raster_mode(dst_model, start, end, *sources, cidx.get("_temperature_for_wc"))  # type: ignore[arg-type]
+        else:
+            counts = _accum_gfs_mode_reproj(start, end, *sources, dst_model, cidx.get("temperature_2m"))
+        return [counts[c] for c in RASTER_WC_CODES], _hour_count(hours, sources[0].resolution)  # type: ignore[index, union-attr]
+
+    raw_vars = _era5_raw_vars(cfg) if is_era5 else _gfs_raw_vars(cfg)
+    if not all(cidx.get(raw) for raw in raw_vars):
+        return None
+    if var_id == "vapor_pressure_deficit" and is_era5:
+        total, n = accumulate_vpd_raster(dst_model, start, end, *(cidx[raw] for raw in raw_vars))
+        return [total], n
+    if var_id in ("vapor_pressure_deficit", "dew_point_2m") and not is_era5:
+        total, n = accumulate_vpd_raster_gfs(start, end, *(cidx[raw] for raw in raw_vars), dst_model, dew_point=var_id == "dew_point_2m")
+        return [total], n
+    totals, n = [], 0
+    for raw in raw_vars:
+        total, n = accumulate_raster(dst_model if is_era5 else "ncep_gfs013", raw, start, end, cidx[raw])
+        totals.append(total if is_era5 else _reproject_gfs_to(total.astype(np.float32), dst_model).astype(np.float64))
+    return totals, n
+
+
+def _build_window(
     var_id: str,
     cfg: dict,
     window_h: int,
@@ -305,864 +410,77 @@ def _full_build(
     out_dir: str,
     suffix: str = "",
     cycle_init_ts: float = 0.0,
+    gfs_version: str = "",
+    state: tuple[dict[str, np.ndarray] | None, dict | None] = (None, None),
 ) -> None:
-    era5_model = cfg["era5_model"]
+    """Write a window that ends at now_ts, going on from a saved state if there
+    is one and from nothing otherwise. Forecasts are only gone on with while
+    `gfs_version`, which stands for the contents of the GFS files, is the same."""
     agg = cfg["agg"]
+    step = next((c.resolution for c in list(era5_cidx.values()) + list(gfs_cidx.values()) if c is not None), 3600.0)
+    old_sums, old_meta = state
+    if old_sums is None or old_meta is None:
+        old_sums, old_meta = {}, {}
+    old_cycle = float(old_meta.get("gfs_cycle_init_ts", 0.0))
+    old_version = old_meta.get("gfs_version", "")
+    cycle_init_ts, gfs_version = cycle_init_ts or old_cycle, gfs_version or old_version
+
     w_start = now_ts - (window_h - 1) * 3600
+    new = _bucket_hours(w_start, era5_end_ts, gfs_end_ts, cycle_init_ts, step)
+    old = _bucket_hours(
+        float(old_meta["era5_window_start_ts"]), float(old_meta["era5_end_ts"]), float(old_meta["gfs_end_ts"]), old_cycle, step,
+    ) if old_meta else {}
 
     sums: dict[str, np.ndarray] = {}
-    n_era5, n_gfs_stable, n_gfs_forecast = 0, 0, 0
-
-    # GFS starts one step AFTER era5_end_ts so the boundary hour is not counted
-    # in both ERA5 and GFS sums simultaneously.
-    resolution = next((c.resolution for c in list(era5_cidx.values()) + list(gfs_cidx.values()) if c is not None), 3600.0)
-    gfs_start = max(era5_end_ts + resolution, w_start)
-
-    # stable = [gfs_start, cycle_init_ts); forecast = [cycle_init_ts, gfs_end_ts]
-    # If cycle_init_ts == 0 (unknown), treat entire GFS window as forecast.
-    gfs_stable_end = (cycle_init_ts - resolution) if cycle_init_ts > gfs_start else (gfs_start - resolution)
-    gfs_fc_start = cycle_init_ts if cycle_init_ts > gfs_start else gfs_start
-
-    if agg == "mode":
-        cc_cidx = era5_cidx.get("cloud_cover")
-        pr_cidx = era5_cidx.get("precipitation")
-        sw_cidx = era5_cidx.get("snowfall_water_equivalent")
-        t_cidx = era5_cidx.get("_temperature_for_wc")  # ERA5-land temp, pre-fetched
-
-        if not cc_cidx:
-            print(f"  [{window_label}] {var_id}: no ERA5 cloud_cover, skipping")
-            return
-
-        # Accumulate mean temperature at ERA5 0.25° for snow/rain cutoff
-        temp_grid_025: np.ndarray | None = None
-        if t_cidx:
-            t_sum, t_n = accumulate_raster("copernicus_era5", "temperature_2m",
-                                           w_start, era5_end_ts, t_cidx)
-            if t_n > 0:
-                temp_grid_025 = (t_sum / t_n).astype(np.float32)
-
-        era5_counts = accumulate_raster_mode(
-            era5_model, w_start, era5_end_ts,
-            cc_cidx, pr_cidx, sw_cidx,  # type: ignore[arg-type]
-            temp_grid_025=temp_grid_025,
+    counts = {"era5": 0, "stable": 0, "forecast": 0}
+    for bucket, hours in new.items():
+        keys = _bucket_keys(var_id, cfg, bucket)
+        old_n = int(old_meta.get({"era5": "n_era5", "stable": "n_gfs_stable", "forecast": "n_gfs_forecast"}[bucket], 0))
+        usable = (
+            old_n > 0
+            and all(key in old_sums for key in keys)
+            # A number of hours that doesn't fit means that it was moved wrongly
+            and (bucket == "era5" or old_n == _hour_count(old[bucket], step))
+            # Other files have other values for the same hours
+            and (bucket != "forecast" or (cycle_init_ts == old_cycle and cycle_init_ts > 0 and gfs_version == old_version))
         )
-        for c in RASTER_WC_CODES:
-            sums[f"era5_wc_{c}"] = era5_counts[c]
-        n_era5 = max(0, int(round((era5_end_ts - w_start) / cc_cidx.resolution)) + 1)
-
-        gfs_cc = gfs_cidx.get("cloud_cover")
-        gfs_pr = gfs_cidx.get("precipitation")
-        gfs_sw = gfs_cidx.get("snowfall_water_equivalent")
-        if gfs_cc and gfs_pr and gfs_sw:
-            # GFS stable: [gfs_start, cycle_init_ts)
-            if cycle_init_ts > 0:
-                gfs_stable_end = cycle_init_ts - gfs_cc.resolution
-                if gfs_stable_end >= gfs_start:
-                    stable = _accum_gfs_mode_reproj(gfs_start, gfs_stable_end, gfs_cc, gfs_pr, gfs_sw, era5_model)
-                    if stable:
-                        for c in RASTER_WC_CODES:
-                            sums[f"gfs_stable_wc_{c}"] = stable[c]
-                        n_gfs_stable = max(0, int(round((gfs_stable_end - gfs_start) / gfs_cc.resolution)) + 1)
-            # GFS forecast: [cycle_init_ts or gfs_start, gfs_end_ts]
-            gfs_fc_start = max(cycle_init_ts, gfs_start) if cycle_init_ts > 0 else gfs_start
-            if gfs_fc_start <= gfs_end_ts:
-                fc = _accum_gfs_mode_reproj(gfs_fc_start, gfs_end_ts, gfs_cc, gfs_pr, gfs_sw, era5_model)
-                if fc:
-                    for c in RASTER_WC_CODES:
-                        sums[f"gfs_forecast_wc_{c}"] = fc[c]
-                    n_gfs_forecast = max(0, int(round((gfs_end_ts - gfs_fc_start) / gfs_cc.resolution)) + 1)
-
-    elif var_id == "vapor_pressure_deficit":
-        t_cidx = era5_cidx.get("temperature_2m")
-        td_cidx = era5_cidx.get("dew_point_2m")
-        if not t_cidx or not td_cidx:
-            print(f"  [{window_label}] {var_id}: missing ERA5-land temperature/dew_point index, skipping")
-            return
-        vpd_sum, n = accumulate_vpd_raster(era5_model, w_start, era5_end_ts, t_cidx, td_cidx)
-        sums["era5_vpd"] = vpd_sum
-        n_era5 = n
-
-        t_cidx_gfs = gfs_cidx.get("temperature_2m")
-        rh_cidx_gfs = gfs_cidx.get("relative_humidity_2m")
-        if t_cidx_gfs and rh_cidx_gfs:
-            if gfs_start <= gfs_stable_end:
-                vpd_stable, n_s = accumulate_vpd_raster_gfs(
-                    gfs_start, gfs_stable_end, t_cidx_gfs, rh_cidx_gfs, era5_model
-                )
-                sums["gfs_vpd"] = vpd_stable
-                n_gfs_stable = n_s
-            if gfs_fc_start <= gfs_end_ts:
-                vpd_fc, n_f = accumulate_vpd_raster_gfs(
-                    gfs_fc_start, gfs_end_ts, t_cidx_gfs, rh_cidx_gfs, era5_model
-                )
-                sums["gfs_forecast_vpd"] = vpd_fc
-                n_gfs_forecast = n_f
-
-        if not sums:
-            print(f"  [{window_label}] {var_id}: no ERA5 data, skipping")
-            return
-
-    else:
-        # Scalar accumulation: ERA5 portion
-        for rv in _era5_raw_vars(cfg):
-            cidx = era5_cidx.get(rv)
-            if not cidx:
-                continue
-            acc, n = accumulate_raster(era5_model, rv, w_start, era5_end_ts, cidx)
-            sums[f"era5_{rv}"] = acc
-            n_era5 = max(n_era5, n)
-
-        if not sums:
-            print(f"  [{window_label}] {var_id}: no ERA5 data, skipping")
-            return
-
-        dst_g = RASTER_GRIDS[era5_model]
-        gfs_g = RASTER_GRIDS["ncep_gfs013"]
-
-        def _accum_gfs_reproj_full(gv: str, t0: float, t1: float) -> tuple[np.ndarray | None, int]:
-            cidx = gfs_cidx.get(gv)
-            if not cidx or t0 > t1:
-                return None, 0
-            acc, n = accumulate_raster("ncep_gfs013", gv, t0, t1, cidx)
-            reproj = reproject_to_grid(
-                acc.astype(np.float32),
-                gfs_g["lat_min"], gfs_g["lat_max"], gfs_g["lon_min"], gfs_g["lon_max"],
-                dst_g["ny"], dst_g["nx"],
-                dst_g["lat_min"], dst_g["lat_max"], dst_g["lon_min"], dst_g["lon_max"],
-            )
-            return reproj.astype(np.float64), n
-
-        if var_id == "dew_point_2m":
-            t_cidx = gfs_cidx.get("temperature_2m")
-            rh_cidx = gfs_cidx.get("relative_humidity_2m")
-
-            def _accum_td(t0: float, t1: float) -> tuple[np.ndarray | None, int]:
-                if not t_cidx or not rh_cidx or t0 > t1:
-                    return None, 0
-                t_sum, t_n = accumulate_raster("ncep_gfs013", "temperature_2m", t0, t1, t_cidx)
-                rh_sum, rh_n = accumulate_raster("ncep_gfs013", "relative_humidity_2m", t0, t1, rh_cidx)
-                n = min(t_n, rh_n)
-                if n == 0:
-                    return None, 0
-                td = _derive_dew_point((t_sum / n).astype(np.float32), (rh_sum / n).astype(np.float32))
-                r = reproject_to_grid(td, gfs_g["lat_min"], gfs_g["lat_max"], gfs_g["lon_min"], gfs_g["lon_max"],
-                                      dst_g["ny"], dst_g["nx"], dst_g["lat_min"], dst_g["lat_max"], dst_g["lon_min"], dst_g["lon_max"])
-                return r.astype(np.float64) * n, n
-
-            if gfs_start <= gfs_stable_end:
-                arr, n = _accum_td(gfs_start, gfs_stable_end)
-                if arr is not None:
-                    sums["gfs_dew_point_2m"] = arr
-                    n_gfs_stable = n
-            if gfs_fc_start <= gfs_end_ts:
-                arr, n = _accum_td(gfs_fc_start, gfs_end_ts)
-                if arr is not None:
-                    sums["gfs_forecast_dew_point_2m"] = arr
-                    n_gfs_forecast = n
-
+        moves = _moves(old[bucket], hours, step) if usable else None
+        if moves is None:
+            totals, n, moves = None, 0, [(1, hours)] if _hour_count(hours, step) else []
         else:
-            for gv in _gfs_raw_vars(cfg):
-                if gfs_start <= gfs_stable_end:
-                    arr, n = _accum_gfs_reproj_full(gv, gfs_start, gfs_stable_end)
-                    if arr is not None:
-                        sums[f"gfs_{gv}"] = arr
-                        n_gfs_stable = max(n_gfs_stable, n)
-                if gfs_fc_start <= gfs_end_ts:
-                    arr, n = _accum_gfs_reproj_full(gv, gfs_fc_start, gfs_end_ts)
-                    if arr is not None:
-                        sums[f"gfs_forecast_{gv}"] = arr
-                        n_gfs_forecast = max(n_gfs_forecast, n)
-
-    n_gfs = n_gfs_stable + n_gfs_forecast
-    meta = {
-        "var_id": var_id, "window_h": window_h, "window_label": window_label,
-        "era5_window_start_ts": w_start, "era5_end_ts": era5_end_ts,
-        "gfs_start_ts": gfs_start,
-        "gfs_end_ts": gfs_end_ts,
-        "gfs_cycle_init_ts": cycle_init_ts,
-        "n_era5": n_era5, "n_gfs": n_gfs,
-        "n_gfs_stable": n_gfs_stable, "n_gfs_forecast": n_gfs_forecast,
-        "built_at": datetime.fromtimestamp(now_ts, tz=UTC).isoformat(),
-    }
-    save_raster_state(out_dir, var_id, window_label, agg, sums, meta, suffix=suffix)
-    print(
-        f"  [{window_label}] {var_id}: {n_era5}h ERA5 + {n_gfs_stable}h GFS-stable"
-        f" + {n_gfs_forecast}h GFS-fc → {out_dir}/{var_id}_{window_label}{suffix}.npy"
-    )
-
-
-# ---------------------------------------------------------------------------
-# Incremental update for one var + window
-# ---------------------------------------------------------------------------
-
-def _incremental_update(
-    var_id: str,
-    cfg: dict,
-    window_h: int,
-    window_label: str,
-    sums: dict[str, np.ndarray],
-    old_meta: dict,
-    now_ts: float,
-    era5_end_ts: float,
-    gfs_end_ts: float,
-    era5_cidx: dict[str, ChunkIndex],
-    gfs_cidx: dict[str, ChunkIndex],
-    out_dir: str,
-) -> None:
-    agg = cfg["agg"]
-    era5_model = cfg["era5_model"]
-    new_w_start = now_ts - (window_h - 1) * 3600
-    old_w_start = float(old_meta["era5_window_start_ts"])
-    old_era5_end = float(old_meta["era5_end_ts"])
-    old_gfs_start = float(old_meta["gfs_start_ts"])
-    old_gfs_end = float(old_meta["gfs_end_ts"])
-    n_era5 = int(old_meta["n_era5"])
-    n_gfs_stable = int(old_meta.get("n_gfs_stable", old_meta["n_gfs"]))
-    n_gfs_forecast = int(old_meta.get("n_gfs_forecast", 0))
-    cycle_init_ts = float(old_meta.get("gfs_cycle_init_ts", 0.0))
-
-    if agg == "mode":
-        cc_cidx = era5_cidx.get("cloud_cover")
-        pr_cidx = era5_cidx.get("precipitation")
-        sw_cidx = era5_cidx.get("snowfall_water_equivalent")
-        gfs_cc = gfs_cidx.get("cloud_cover")
-        gfs_pr = gfs_cidx.get("precipitation")
-        gfs_sw = gfs_cidx.get("snowfall_water_equivalent")
-        if not cc_cidx:
-            return
-
-        resolution = cc_cidx.resolution
-        zero = np.zeros_like(next(iter(sums.values())))
-
-        def _era5_mode_delta(start: float, end: float) -> dict | None:
-            if end < start or not (cc_cidx and pr_cidx and sw_cidx):
-                return None
-            return accumulate_raster_mode(era5_model, start, end, cc_cidx, pr_cidx, sw_cidx)  # type: ignore[arg-type]
-
-        # ERA5 quality swap: add ERA5 to era5_wc_*, subtract GFS from gfs_stable_wc_*
-        # (swap range is always ≤ era5_end_ts < cycle_init_ts → entirely in stable bucket)
-        if era5_end_ts > old_era5_end:
-            swap_start = max(old_era5_end + resolution, old_w_start)
-            swap_end = min(era5_end_ts, old_gfs_end)
-            if swap_end >= swap_start:
-                era5_add = _era5_mode_delta(swap_start, swap_end)
-                gfs_sub = _accum_gfs_mode_reproj(swap_start, swap_end, gfs_cc, gfs_pr, gfs_sw, era5_model)
-                swap_n = int(round((swap_end - swap_start) / resolution)) + 1
-                for c in RASTER_WC_CODES:
-                    if era5_add:
-                        sums[f"era5_wc_{c}"] = sums.get(f"era5_wc_{c}", zero) + era5_add[c]
-                    if gfs_sub:
-                        sums[f"gfs_stable_wc_{c}"] = np.maximum(0, sums.get(f"gfs_stable_wc_{c}", zero) - gfs_sub[c])
-                n_era5 += swap_n
-                n_gfs_stable -= swap_n
-                old_gfs_start = era5_end_ts + resolution
-
-        if new_w_start > old_w_start:
-            # ERA5 window drop
-            era5_drop_end = min(new_w_start - resolution, era5_end_ts)
-            if era5_drop_end >= old_w_start:
-                sub = _era5_mode_delta(old_w_start, era5_drop_end)
-                if sub:
-                    for c in RASTER_WC_CODES:
-                        sums[f"era5_wc_{c}"] = np.maximum(0, sums.get(f"era5_wc_{c}", zero) - sub[c])
-                n_era5 -= int(round((era5_drop_end - old_w_start) / resolution)) + 1
-
-            # GFS window drop — split at cycle_init_ts
-            gfs_drop_start = max(old_w_start, old_gfs_start)
-            gfs_drop_end = min(new_w_start - resolution, old_gfs_end)
-            if gfs_drop_end >= gfs_drop_start:
-                if cycle_init_ts > 0:
-                    stable_drop_end = min(gfs_drop_end, cycle_init_ts - resolution)
-                    fc_drop_start = max(gfs_drop_start, cycle_init_ts)
-                else:
-                    stable_drop_end = gfs_drop_start - 1
-                    fc_drop_start = gfs_drop_start
-                if stable_drop_end >= gfs_drop_start:
-                    sub = _accum_gfs_mode_reproj(gfs_drop_start, stable_drop_end, gfs_cc, gfs_pr, gfs_sw, era5_model)
-                    if sub:
-                        for c in RASTER_WC_CODES:
-                            sums[f"gfs_stable_wc_{c}"] = np.maximum(0, sums.get(f"gfs_stable_wc_{c}", zero) - sub[c])
-                    n_gfs_stable -= int(round((stable_drop_end - gfs_drop_start) / resolution)) + 1
-                if fc_drop_start <= gfs_drop_end:
-                    sub = _accum_gfs_mode_reproj(fc_drop_start, gfs_drop_end, gfs_cc, gfs_pr, gfs_sw, era5_model)
-                    if sub:
-                        for c in RASTER_WC_CODES:
-                            sums[f"gfs_forecast_wc_{c}"] = np.maximum(0, sums.get(f"gfs_forecast_wc_{c}", zero) - sub[c])
-                    n_gfs_forecast -= int(round((gfs_drop_end - fc_drop_start) / resolution)) + 1
-
-        # Add newest GFS hours → always forecast bucket
-        if gfs_end_ts > old_gfs_end:
-            add_start = max(old_gfs_end + resolution, new_w_start)
-            if gfs_end_ts >= add_start:
-                add = _accum_gfs_mode_reproj(add_start, gfs_end_ts, gfs_cc, gfs_pr, gfs_sw, era5_model)
-                if add:
-                    for c in RASTER_WC_CODES:
-                        sums[f"gfs_forecast_wc_{c}"] = sums.get(f"gfs_forecast_wc_{c}", zero) + add[c]
-                n_gfs_forecast += int(round((gfs_end_ts - add_start) / cc_cidx.resolution)) + 1
-
-    elif var_id == "vapor_pressure_deficit":
-        # VPD incremental: accumulate per-timestep VPD directly (not T/Td separately)
-        t_cidx = era5_cidx.get("temperature_2m")
-        td_cidx = era5_cidx.get("dew_point_2m")
-        t_cidx_gfs = gfs_cidx.get("temperature_2m")
-        rh_cidx_gfs = gfs_cidx.get("relative_humidity_2m")
-        resolution = t_cidx.resolution if t_cidx else 3600.0
-
-        def _vpd_era5(start: float, end: float) -> np.ndarray | None:
-            if not t_cidx or not td_cidx or end < start:
-                return None
-            acc, _ = accumulate_vpd_raster(era5_model, start, end, t_cidx, td_cidx)
-            return acc.astype(np.float32)
-
-        def _vpd_gfs(start: float, end: float) -> np.ndarray | None:
-            if not t_cidx_gfs or not rh_cidx_gfs or end < start:
-                return None
-            acc, _ = accumulate_vpd_raster_gfs(start, end, t_cidx_gfs, rh_cidx_gfs, era5_model)
-            return acc.astype(np.float32)
-
-        if era5_end_ts > old_era5_end:
-            swap_start = max(old_era5_end + resolution, old_w_start)
-            swap_end = min(era5_end_ts, old_gfs_end)
-            if swap_end >= swap_start:
-                swap_n = int(round((swap_end - swap_start) / resolution)) + 1
-                added = _vpd_era5(swap_start, swap_end)
-                if added is not None:
-                    sums["era5_vpd"] = sums.get("era5_vpd", np.zeros_like(added)) + added
-                if cycle_init_ts > 0:
-                    stable_swap_end = min(swap_end, cycle_init_ts - resolution)
-                    fc_swap_start = max(swap_start, cycle_init_ts)
-                else:
-                    stable_swap_end = swap_start - 1
-                    fc_swap_start = swap_start
-                stable_swap_n = max(0, int(round((stable_swap_end - swap_start) / resolution)) + 1) if stable_swap_end >= swap_start else 0
-                fc_swap_n = max(0, int(round((swap_end - fc_swap_start) / resolution)) + 1) if fc_swap_start <= swap_end else 0
-                if stable_swap_end >= swap_start:
-                    dropped = _vpd_gfs(swap_start, stable_swap_end)
-                    if dropped is not None and "gfs_vpd" in sums:
-                        sums["gfs_vpd"] = sums["gfs_vpd"] - dropped
-                if fc_swap_start <= swap_end:
-                    dropped = _vpd_gfs(fc_swap_start, swap_end)
-                    if dropped is not None and "gfs_forecast_vpd" in sums:
-                        sums["gfs_forecast_vpd"] = sums["gfs_forecast_vpd"] - dropped
-                n_era5 += swap_n
-                n_gfs_stable -= stable_swap_n
-                n_gfs_forecast -= fc_swap_n
-                old_gfs_start = era5_end_ts + resolution
-
-        # Drops: split at cycle_init_ts — stable bucket vs forecast bucket
-        if new_w_start > old_w_start:
-            era5_drop_end = min(new_w_start - resolution, era5_end_ts)
-            if era5_drop_end >= old_w_start:
-                drop_n = int(round((era5_drop_end - old_w_start) / resolution)) + 1
-                dropped = _vpd_era5(old_w_start, era5_drop_end)
-                if dropped is not None and "era5_vpd" in sums:
-                    sums["era5_vpd"] = sums["era5_vpd"] - dropped
-                n_era5 -= drop_n
-
-            gfs_drop_start = max(old_w_start, old_gfs_start)
-            gfs_drop_end = min(new_w_start - resolution, old_gfs_end)
-            if gfs_drop_end >= gfs_drop_start:
-                if cycle_init_ts > 0:
-                    stable_drop_end = min(gfs_drop_end, cycle_init_ts - resolution)
-                    fc_drop_start = max(gfs_drop_start, cycle_init_ts)
-                else:
-                    stable_drop_end = gfs_drop_start - 1
-                    fc_drop_start = gfs_drop_start
-                if stable_drop_end >= gfs_drop_start:
-                    dropped = _vpd_gfs(gfs_drop_start, stable_drop_end)
-                    sn = int(round((stable_drop_end - gfs_drop_start) / resolution)) + 1
-                    if dropped is not None and "gfs_vpd" in sums:
-                        sums["gfs_vpd"] = sums["gfs_vpd"] - dropped
-                    n_gfs_stable -= sn
-                if fc_drop_start <= gfs_drop_end:
-                    dropped = _vpd_gfs(fc_drop_start, gfs_drop_end)
-                    fn = int(round((gfs_drop_end - fc_drop_start) / resolution)) + 1
-                    if dropped is not None and "gfs_forecast_vpd" in sums:
-                        sums["gfs_forecast_vpd"] = sums["gfs_forecast_vpd"] - dropped
-                    n_gfs_forecast -= fn
-
-        # Adds always go to forecast bucket
-        if gfs_end_ts > old_gfs_end:
-            add_start = max(old_gfs_end + resolution, new_w_start)
-            if gfs_end_ts >= add_start:
-                add_n = int(round((gfs_end_ts - add_start) / resolution)) + 1
-                added = _vpd_gfs(add_start, gfs_end_ts)
-                if added is not None:
-                    sums["gfs_forecast_vpd"] = sums.get("gfs_forecast_vpd", np.zeros_like(added)) + added
-                n_gfs_forecast += add_n
-
-    else:
-        # Scalar incremental
-        resolution = next(iter(era5_cidx.values())).resolution if era5_cidx else 3600.0
-        dst_g = RASTER_GRIDS[era5_model]
-        gfs_g = RASTER_GRIDS["ncep_gfs013"]
-
-        def _accum_era5(rv: str, start: float, end: float) -> np.ndarray | None:
-            cidx = era5_cidx.get(rv)
-            if not cidx or end < start:
-                return None
-            acc, _ = accumulate_raster(era5_model, rv, start, end, cidx)
-            return acc.astype(np.float32)
-
-        def _accum_gfs_reproj(gv: str, start: float, end: float) -> np.ndarray | None:
-            cidx = gfs_cidx.get(gv)
-            if not cidx or end < start:
-                return None
-            acc, _ = accumulate_raster("ncep_gfs013", gv, start, end, cidx)
-            return reproject_to_grid(
-                acc.astype(np.float32),
-                gfs_g["lat_min"], gfs_g["lat_max"], gfs_g["lon_min"], gfs_g["lon_max"],
-                dst_g["ny"], dst_g["nx"],
-                dst_g["lat_min"], dst_g["lat_max"], dst_g["lon_min"], dst_g["lon_max"],
-            )
-
-        if era5_end_ts > old_era5_end:
-            swap_start = max(old_era5_end + resolution, old_w_start)
-            swap_end = min(era5_end_ts, old_gfs_end)
-            if swap_end >= swap_start:
-                swap_n = int(round((swap_end - swap_start) / resolution)) + 1
-                for rv in _era5_raw_vars(cfg):
-                    added = _accum_era5(rv, swap_start, swap_end)
-                    if added is not None:
-                        key = f"era5_{rv}"
-                        sums[key] = sums.get(key, np.zeros_like(added)) + added
-                # ERA5 quality swap: split GFS drop between stable and forecast buckets.
-                # When cycle_init_ts=0 (unknown), everything is in the forecast bucket.
-                if cycle_init_ts > 0:
-                    stable_swap_end = min(swap_end, cycle_init_ts - resolution)
-                    fc_swap_start = max(swap_start, cycle_init_ts)
-                else:
-                    stable_swap_end = swap_start - 1  # nothing in stable
-                    fc_swap_start = swap_start          # all in forecast
-                stable_swap_n = max(0, int(round((stable_swap_end - swap_start) / resolution)) + 1) if stable_swap_end >= swap_start else 0
-                fc_swap_n = max(0, int(round((swap_end - fc_swap_start) / resolution)) + 1) if fc_swap_start <= swap_end else 0
-                for gv in _gfs_raw_vars(cfg):
-                    if stable_swap_end >= swap_start:
-                        dropped = _accum_gfs_reproj(gv, swap_start, stable_swap_end)
-                        if dropped is not None and f"gfs_{gv}" in sums:
-                            sums[f"gfs_{gv}"] = sums[f"gfs_{gv}"] - dropped
-                    if fc_swap_start <= swap_end:
-                        dropped = _accum_gfs_reproj(gv, fc_swap_start, swap_end)
-                        if dropped is not None and f"gfs_forecast_{gv}" in sums:
-                            sums[f"gfs_forecast_{gv}"] = sums[f"gfs_forecast_{gv}"] - dropped
-                n_era5 += swap_n
-                n_gfs_stable -= stable_swap_n
-                n_gfs_forecast -= fc_swap_n
-                old_gfs_start = era5_end_ts + resolution
-
-        if new_w_start > old_w_start:
-            era5_drop_end = min(new_w_start - resolution, era5_end_ts)
-            if era5_drop_end >= old_w_start:
-                drop_n = int(round((era5_drop_end - old_w_start) / resolution)) + 1
-                for rv in _era5_raw_vars(cfg):
-                    dropped = _accum_era5(rv, old_w_start, era5_drop_end)
-                    if dropped is not None:
-                        key = f"era5_{rv}"
-                        if key in sums:
-                            sums[key] = sums[key] - dropped
-                n_era5 -= drop_n
-
-            gfs_drop_start = max(old_w_start, old_gfs_start)
-            gfs_drop_end = min(new_w_start - resolution, old_gfs_end)
-            if gfs_drop_end >= gfs_drop_start:
-                if cycle_init_ts > 0:
-                    stable_drop_end = min(gfs_drop_end, cycle_init_ts - resolution)
-                    fc_drop_start = max(gfs_drop_start, cycle_init_ts)
-                else:
-                    stable_drop_end = gfs_drop_start - 1  # nothing in stable
-                    fc_drop_start = gfs_drop_start          # all in forecast
-                for gv in _gfs_raw_vars(cfg):
-                    if stable_drop_end >= gfs_drop_start:
-                        dropped = _accum_gfs_reproj(gv, gfs_drop_start, stable_drop_end)
-                        if dropped is not None and f"gfs_{gv}" in sums:
-                            sums[f"gfs_{gv}"] = sums[f"gfs_{gv}"] - dropped
-                    if fc_drop_start <= gfs_drop_end:
-                        dropped = _accum_gfs_reproj(gv, fc_drop_start, gfs_drop_end)
-                        if dropped is not None and f"gfs_forecast_{gv}" in sums:
-                            sums[f"gfs_forecast_{gv}"] = sums[f"gfs_forecast_{gv}"] - dropped
-                stable_dn = max(0, int(round((stable_drop_end - gfs_drop_start) / resolution)) + 1) if stable_drop_end >= gfs_drop_start else 0
-                fc_dn = max(0, int(round((gfs_drop_end - fc_drop_start) / resolution)) + 1) if fc_drop_start <= gfs_drop_end else 0
-                n_gfs_stable -= stable_dn
-                n_gfs_forecast -= fc_dn
-
-        # Adds always go to forecast bucket (new data >= cycle_init_ts)
-        if gfs_end_ts > old_gfs_end:
-            add_start = max(old_gfs_end + resolution, new_w_start)
-            if gfs_end_ts >= add_start:
-                add_n = int(round((gfs_end_ts - add_start) / resolution)) + 1
-                for gv in _gfs_raw_vars(cfg):
-                    added = _accum_gfs_reproj(gv, add_start, gfs_end_ts)
-                    if added is not None:
-                        key = f"gfs_forecast_{gv}"
-                        sums[key] = sums.get(key, np.zeros_like(added)) + added
-                n_gfs_forecast += add_n
-
-    n_era5 = max(n_era5, 0)
-    n_gfs_stable = max(n_gfs_stable, 0)
-    n_gfs_forecast = max(n_gfs_forecast, 0)
-    n_gfs = n_gfs_stable + n_gfs_forecast
-    meta = {
-        **old_meta,
-        "era5_end_ts": era5_end_ts,
-        "era5_window_start_ts": new_w_start,
-        "gfs_start_ts": max(era5_end_ts + resolution, new_w_start),
-        "gfs_end_ts": gfs_end_ts,
-        "gfs_cycle_init_ts": cycle_init_ts,
-        "n_era5": n_era5, "n_gfs": n_gfs,
-        "n_gfs_stable": n_gfs_stable, "n_gfs_forecast": n_gfs_forecast,
-        "built_at": datetime.fromtimestamp(now_ts, tz=UTC).isoformat(),
-    }
-    save_raster_state(out_dir, var_id, window_label, agg, sums, meta)
-
-
-# ---------------------------------------------------------------------------
-# GFS cycle re-derive: rebuild only the GFS portion when frontier chunk changes
-# ---------------------------------------------------------------------------
-
-def _gfs_rederive(
-    var_id: str,
-    cfg: dict,
-    window_h: int,
-    window_label: str,
-    existing_sums: dict,
-    existing_meta: dict,
-    now_ts: float,
-    era5_end_ts: float,
-    gfs_end_ts: float,
-    era5_cidx: dict,
-    gfs_cidx: dict,
-    out_dir: str,
-    new_cycle_init_ts: float = 0.0,
-) -> None:
-    """Re-accumulate GFS forecast sums after a GFS cycle update.
-
-    Strategy (stable/forecast split):
-    - Graduate [old_cycle_init_ts, new_cycle_init_ts) from forecast → stable (re-read ~6h, now frozen)
-    - Discard all gfs_forecast_* sums
-    - Rebuild gfs_forecast_* from [new_cycle_init_ts, new_gfs_end_ts]
-    - gfs_* (stable) sums are preserved as-is (chunk values frozen at ≤ old cycle init)
-    - ERA5 quality swap + ERA5 window drop applied normally
-    - For mode vars: can't separate ERA5/GFS in count arrays → fall back to _full_build
-    """
-    agg = cfg["agg"]
-
-    era5_model = cfg["era5_model"]
-    resolution = 3600.0
-    dst_g = RASTER_GRIDS[era5_model]
-    gfs_g = RASTER_GRIDS["ncep_gfs013"]
-
-    new_w_start = now_ts - (window_h - 1) * 3600
-    new_gfs_start = max(era5_end_ts + resolution, new_w_start)
-
-    old_w_start = float(existing_meta["era5_window_start_ts"])
-    old_era5_end = float(existing_meta["era5_end_ts"])
-    old_gfs_end = float(existing_meta["gfs_end_ts"])
-    old_cycle_init_ts = float(existing_meta.get("gfs_cycle_init_ts", 0.0))
-
-    if agg == "mode":
-        cc_cidx = era5_cidx.get("cloud_cover")
-        pr_cidx = era5_cidx.get("precipitation")
-        sw_cidx = era5_cidx.get("snowfall_water_equivalent")
-        gfs_cc = gfs_cidx.get("cloud_cover")
-        gfs_pr = gfs_cidx.get("precipitation")
-        gfs_sw = gfs_cidx.get("snowfall_water_equivalent")
-        if not (cc_cidx and gfs_cc and gfs_pr and gfs_sw):
-            _full_build(var_id, cfg, window_h, window_label, now_ts, era5_end_ts, gfs_end_ts,
-                        era5_cidx, gfs_cidx, out_dir, cycle_init_ts=new_cycle_init_ts)
-            return
-
-        # Preserve ERA5 and stable GFS count arrays; zero forecast bucket.
-        sums: dict = {}
-        for k, v in existing_sums.items():
-            sums[k] = np.zeros_like(v) if "gfs_forecast_wc_" in str(k) else v.copy()
-        zero = np.zeros_like(next(iter(sums.values())))
-
-        n_gfs_stable = int(existing_meta.get("n_gfs_stable", 0))
-        n_gfs_forecast = 0
-
-        # ERA5 quality swap: add ERA5 to era5_wc_*, subtract GFS from gfs_stable_wc_*
-        if era5_end_ts > old_era5_end:
-            swap_start = max(old_era5_end + resolution, old_w_start)
-            swap_end = min(era5_end_ts, old_gfs_end)
-            if swap_end >= swap_start:
-                era5_add = accumulate_raster_mode(era5_model, swap_start, swap_end, cc_cidx, pr_cidx, sw_cidx)  # type: ignore[arg-type]
-                gfs_sub = _accum_gfs_mode_reproj(swap_start, swap_end, gfs_cc, gfs_pr, gfs_sw, era5_model)
-                for c in RASTER_WC_CODES:
-                    sums[f"era5_wc_{c}"] = sums.get(f"era5_wc_{c}", zero) + era5_add[c]
-                    if gfs_sub:
-                        sums[f"gfs_stable_wc_{c}"] = np.maximum(0, sums.get(f"gfs_stable_wc_{c}", zero) - gfs_sub[c])
-
-        # ERA5 window drop
-        if new_w_start > old_w_start:
-            era5_drop_end = min(new_w_start - resolution, era5_end_ts)
-            if era5_drop_end >= old_w_start:
-                sub = accumulate_raster_mode(era5_model, old_w_start, era5_drop_end, cc_cidx, pr_cidx, sw_cidx)  # type: ignore[arg-type]
-                for c in RASTER_WC_CODES:
-                    if f"era5_wc_{c}" in sums:
-                        sums[f"era5_wc_{c}"] = np.maximum(0, sums[f"era5_wc_{c}"] - sub[c])
-
-        # Graduate [old_cycle_init_ts, new_cycle_init_ts) from forecast → stable
-        # Clamp to window: don't accumulate steps before new_gfs_start (outside window).
-        if old_cycle_init_ts > 0 and new_cycle_init_ts > old_cycle_init_ts:
-            grad_start = max(old_cycle_init_ts, new_gfs_start)
-            grad_end = new_cycle_init_ts - resolution
-            if grad_end >= grad_start:
-                grad = _accum_gfs_mode_reproj(grad_start, grad_end, gfs_cc, gfs_pr, gfs_sw, era5_model)
-                grad_n = int(round((grad_end - grad_start) / resolution)) + 1
-                if grad:
-                    for c in RASTER_WC_CODES:
-                        sums[f"gfs_stable_wc_{c}"] = sums.get(f"gfs_stable_wc_{c}", zero) + grad[c]
-                    n_gfs_stable += grad_n
-
-        # Rebuild forecast from [new_cycle_init_ts, gfs_end_ts]
-        fc_start = max(new_cycle_init_ts, new_gfs_start) if new_cycle_init_ts > 0 else new_gfs_start
-        if fc_start <= gfs_end_ts:
-            fc = _accum_gfs_mode_reproj(fc_start, gfs_end_ts, gfs_cc, gfs_pr, gfs_sw, era5_model)
-            fc_n = int(round((gfs_end_ts - fc_start) / resolution)) + 1
-            if fc:
-                for c in RASTER_WC_CODES:
-                    sums[f"gfs_forecast_wc_{c}"] = fc[c]
-                n_gfs_forecast = fc_n
-
-        n_era5 = (
-            int(round((era5_end_ts - new_w_start) / resolution)) + 1
-            if new_w_start <= era5_end_ts else 0
-        )
-        n_era5 = max(n_era5, 0)
-        n_gfs_stable = max(n_gfs_stable, 0)
-        n_gfs_forecast = max(n_gfs_forecast, 0)
-        meta = {
-            **existing_meta,
-            "era5_end_ts": era5_end_ts,
-            "era5_window_start_ts": new_w_start,
-            "gfs_start_ts": new_gfs_start,
-            "gfs_end_ts": gfs_end_ts,
-            "gfs_cycle_init_ts": new_cycle_init_ts,
-            "n_era5": n_era5,
-            "n_gfs": n_gfs_stable + n_gfs_forecast,
-            "n_gfs_stable": n_gfs_stable,
-            "n_gfs_forecast": n_gfs_forecast,
-            "built_at": datetime.fromtimestamp(now_ts, tz=UTC).isoformat(),
-        }
-        save_raster_state(out_dir, var_id, window_label, agg, sums, meta)
-        print(
-            f"  [{window_label}] {var_id}: GFS cycle rederive → {n_gfs_stable}h stable"
-            f" + {n_gfs_forecast}h forecast, ERA5 {n_era5}h preserved", flush=True
-        )
+            totals, n = [old_sums[key] for key in keys], old_n
+        for sign, part in moves:
+            with _long_builds if _hour_count(part, step) >= _LONG_WINDOW_H else nullcontext():
+                got = _accumulate_hours(var_id, cfg, bucket, part, era5_cidx if bucket == "era5" else gfs_cidx)
+            if got is None:
+                totals, n = None, 0
+                break
+            totals = got[0] if totals is None else [a + sign * b for a, b in zip(totals, got[0])]
+            n += sign * got[1]
+        if totals is None:
+            if bucket == "era5" and _hour_count(hours, step):
+                print(f"  [{window_label}] {var_id}: no ERA5 data, skipping")
+                return
+            continue
+        sums.update(zip(keys, [np.maximum(t, 0) for t in totals] if agg == "mode" else totals))
+        counts[bucket] = max(n, 0)
+    if not sums:
+        print(f"  [{window_label}] {var_id}: no data, skipping")
         return
 
-    # Preserve ERA5 and stable GFS sums; zero only forecast sums.
-    sums: dict = {}
-    for k, v in existing_sums.items():
-        sums[k] = np.zeros_like(v) if str(k).startswith("gfs_forecast_") else v.copy()
-
-    n_gfs_stable = int(existing_meta.get("n_gfs_stable", existing_meta.get("n_gfs", 0)))
-    n_gfs_forecast = 0
-
-    def _gfs_acc(gv: str, start: float, end: float) -> np.ndarray | None:
-        cidx = gfs_cidx.get(gv)
-        if not cidx or end < start:
-            return None
-        acc, _ = accumulate_raster("ncep_gfs013", gv, start, end, cidx)
-        return reproject_to_grid(
-            acc.astype(np.float32),
-            gfs_g["lat_min"], gfs_g["lat_max"], gfs_g["lon_min"], gfs_g["lon_max"],
-            dst_g["ny"], dst_g["nx"],
-            dst_g["lat_min"], dst_g["lat_max"], dst_g["lon_min"], dst_g["lon_max"],
-        )
-
-    if var_id == "vapor_pressure_deficit":
-        t_cidx = era5_cidx.get("temperature_2m")
-        td_cidx = era5_cidx.get("dew_point_2m")
-        t_cidx_gfs = gfs_cidx.get("temperature_2m")
-        rh_cidx_gfs = gfs_cidx.get("relative_humidity_2m")
-
-        def _vpd_era5_acc(start: float, end: float) -> np.ndarray | None:
-            if not t_cidx or not td_cidx or end < start:
-                return None
-            acc, _ = accumulate_vpd_raster(era5_model, start, end, t_cidx, td_cidx)
-            return acc.astype(np.float32)
-
-        def _vpd_gfs_acc(start: float, end: float) -> np.ndarray | None:
-            if not t_cidx_gfs or not rh_cidx_gfs or end < start:
-                return None
-            acc, _ = accumulate_vpd_raster_gfs(start, end, t_cidx_gfs, rh_cidx_gfs, era5_model)
-            return acc.astype(np.float32)
-
-        # ERA5 quality swap
-        if era5_end_ts > old_era5_end:
-            swap_start = max(old_era5_end + resolution, old_w_start)
-            swap_end = min(era5_end_ts, old_gfs_end)
-            if swap_end >= swap_start:
-                added = _vpd_era5_acc(swap_start, swap_end)
-                if added is not None:
-                    sums["era5_vpd"] = sums.get("era5_vpd", np.zeros_like(added)) + added
-
-        # ERA5 window drop
-        if new_w_start > old_w_start:
-            era5_drop_end = min(new_w_start - resolution, era5_end_ts)
-            if era5_drop_end >= old_w_start:
-                dropped = _vpd_era5_acc(old_w_start, era5_drop_end)
-                if dropped is not None and "era5_vpd" in sums:
-                    sums["era5_vpd"] = sums["era5_vpd"] - dropped
-
-        # Graduate old forecast → stable, then rebuild new forecast
-        # Clamp to window: don't accumulate steps before new_gfs_start (outside window).
-        if old_cycle_init_ts > 0 and new_cycle_init_ts > old_cycle_init_ts:
-            grad_start = max(old_cycle_init_ts, new_gfs_start)
-            grad_end = new_cycle_init_ts - resolution
-            if grad_end >= grad_start:
-                graduated = _vpd_gfs_acc(grad_start, grad_end)
-                grad_n = int(round((grad_end - grad_start) / resolution)) + 1
-                if graduated is not None:
-                    sums["gfs_vpd"] = sums.get("gfs_vpd", np.zeros_like(graduated)) + graduated
-                    n_gfs_stable += grad_n
-
-        if new_cycle_init_ts > 0 and new_cycle_init_ts <= gfs_end_ts:
-            fc_start = max(new_cycle_init_ts, new_gfs_start)
-            if fc_start <= gfs_end_ts:
-                vpd_fc, n_f = accumulate_vpd_raster_gfs(fc_start, gfs_end_ts, t_cidx_gfs, rh_cidx_gfs, era5_model)
-                sums["gfs_forecast_vpd"] = vpd_fc
-                n_gfs_forecast = n_f
-        elif new_gfs_start <= gfs_end_ts and t_cidx_gfs and rh_cidx_gfs:
-            vpd_fc, n_gfs_forecast = accumulate_vpd_raster_gfs(
-                new_gfs_start, gfs_end_ts, t_cidx_gfs, rh_cidx_gfs, era5_model
-            )
-            sums["gfs_forecast_vpd"] = vpd_fc
-
-    elif var_id == "dew_point_2m":
-        td_era5_cidx = era5_cidx.get("dew_point_2m")
-        t_cidx_gfs = gfs_cidx.get("temperature_2m")
-        rh_cidx_gfs = gfs_cidx.get("relative_humidity_2m")
-
-        def _accum_td(start: float, end: float) -> tuple[np.ndarray | None, int]:
-            if not t_cidx_gfs or not rh_cidx_gfs or start > end:
-                return None, 0
-            t_sum, t_n = accumulate_raster("ncep_gfs013", "temperature_2m", start, end, t_cidx_gfs)
-            rh_sum, rh_n = accumulate_raster("ncep_gfs013", "relative_humidity_2m", start, end, rh_cidx_gfs)
-            n = min(t_n, rh_n)
-            if n == 0:
-                return None, 0
-            td = _derive_dew_point((t_sum / n).astype(np.float32), (rh_sum / n).astype(np.float32))
-            r = reproject_to_grid(td, gfs_g["lat_min"], gfs_g["lat_max"], gfs_g["lon_min"], gfs_g["lon_max"],
-                                  dst_g["ny"], dst_g["nx"], dst_g["lat_min"], dst_g["lat_max"], dst_g["lon_min"], dst_g["lon_max"])
-            return r.astype(np.float64) * n, n
-
-        # ERA5 quality swap
-        if era5_end_ts > old_era5_end:
-            swap_start = max(old_era5_end + resolution, old_w_start)
-            swap_end = min(era5_end_ts, old_gfs_end)
-            if swap_end >= swap_start and td_era5_cidx:
-                added, _ = accumulate_raster(era5_model, "dew_point_2m", swap_start, swap_end, td_era5_cidx)
-                key = "era5_dew_point_2m"
-                sums[key] = sums.get(key, np.zeros_like(added)) + added
-
-        # ERA5 window drop
-        if new_w_start > old_w_start and td_era5_cidx:
-            era5_drop_end = min(new_w_start - resolution, era5_end_ts)
-            if era5_drop_end >= old_w_start:
-                dropped, _ = accumulate_raster(era5_model, "dew_point_2m", old_w_start, era5_drop_end, td_era5_cidx)
-                if "era5_dew_point_2m" in sums:
-                    sums["era5_dew_point_2m"] = sums["era5_dew_point_2m"] - dropped
-
-        # Graduate old forecast → stable
-        # Clamp to window: don't accumulate steps before new_gfs_start (outside window).
-        if old_cycle_init_ts > 0 and new_cycle_init_ts > old_cycle_init_ts:
-            grad_start = max(old_cycle_init_ts, new_gfs_start)
-            grad_end = new_cycle_init_ts - resolution
-            if grad_end >= grad_start:
-                arr, grad_n = _accum_td(grad_start, grad_end)
-                if arr is not None:
-                    sums["gfs_dew_point_2m"] = sums.get("gfs_dew_point_2m", np.zeros_like(arr)) + arr
-                    n_gfs_stable += grad_n
-
-        # Rebuild new forecast
-        fc_start = max(new_cycle_init_ts, new_gfs_start) if new_cycle_init_ts > 0 else new_gfs_start
-        if fc_start <= gfs_end_ts:
-            arr, n_gfs_forecast = _accum_td(fc_start, gfs_end_ts)
-            if arr is not None:
-                sums["gfs_forecast_dew_point_2m"] = arr
-
-    else:
-        # Standard scalar vars
-        def _era5_acc(rv: str, start: float, end: float) -> np.ndarray | None:
-            cidx = era5_cidx.get(rv)
-            if not cidx or end < start:
-                return None
-            acc, _ = accumulate_raster(era5_model, rv, start, end, cidx)
-            return acc.astype(np.float32)
-
-        # ERA5 quality swap
-        if era5_end_ts > old_era5_end:
-            swap_start = max(old_era5_end + resolution, old_w_start)
-            swap_end = min(era5_end_ts, old_gfs_end)
-            if swap_end >= swap_start:
-                for rv in _era5_raw_vars(cfg):
-                    added = _era5_acc(rv, swap_start, swap_end)
-                    if added is not None:
-                        key = f"era5_{rv}"
-                        sums[key] = sums.get(key, np.zeros_like(added)) + added
-
-        # ERA5 window drop
-        if new_w_start > old_w_start:
-            era5_drop_end = min(new_w_start - resolution, era5_end_ts)
-            if era5_drop_end >= old_w_start:
-                for rv in _era5_raw_vars(cfg):
-                    dropped = _era5_acc(rv, old_w_start, era5_drop_end)
-                    if dropped is not None:
-                        key = f"era5_{rv}"
-                        if key in sums:
-                            sums[key] = sums[key] - dropped
-
-        # Graduate [old_cycle_init_ts, new_cycle_init_ts) from forecast → stable
-        # Clamp to window: don't accumulate steps before new_gfs_start (outside window).
-        if old_cycle_init_ts > 0 and new_cycle_init_ts > old_cycle_init_ts:
-            grad_start = max(old_cycle_init_ts, new_gfs_start)
-            grad_end = new_cycle_init_ts - resolution
-            if grad_end >= grad_start:
-                grad_n = int(round((grad_end - grad_start) / resolution)) + 1
-                for gv in _gfs_raw_vars(cfg):
-                    arr = _gfs_acc(gv, grad_start, grad_end)
-                    if arr is not None:
-                        sums[f"gfs_{gv}"] = sums.get(f"gfs_{gv}", np.zeros_like(arr)) + arr.astype(np.float64)
-                n_gfs_stable += grad_n
-
-        # Rebuild forecast sums from [new_cycle_init_ts, gfs_end_ts]
-        fc_start = max(new_cycle_init_ts, new_gfs_start) if new_cycle_init_ts > 0 else new_gfs_start
-        if fc_start <= gfs_end_ts:
-            fc_n = int(round((gfs_end_ts - fc_start) / resolution)) + 1
-            for gv in _gfs_raw_vars(cfg):
-                arr = _gfs_acc(gv, fc_start, gfs_end_ts)
-                if arr is not None:
-                    sums[f"gfs_forecast_{gv}"] = arr.astype(np.float64)
-                    n_gfs_forecast = max(n_gfs_forecast, fc_n)
-
-    n_era5 = (
-        int(round((era5_end_ts - new_w_start) / resolution)) + 1
-        if new_w_start <= era5_end_ts else 0
-    )
-    n_era5 = max(n_era5, 0)
-    n_gfs_stable = max(n_gfs_stable, 0)
-    n_gfs_forecast = max(n_gfs_forecast, 0)
-    n_gfs = n_gfs_stable + n_gfs_forecast
-
-    meta = {
-        **existing_meta,
-        "era5_end_ts": era5_end_ts,
-        "era5_window_start_ts": new_w_start,
-        "gfs_start_ts": new_gfs_start,
+    save_raster_state(out_dir, var_id, window_label, agg, sums, {
+        "var_id": var_id, "window_h": window_h, "window_label": window_label,
+        "era5_window_start_ts": w_start, "era5_end_ts": era5_end_ts,
+        "gfs_start_ts": new["stable"][0],
         "gfs_end_ts": gfs_end_ts,
-        "gfs_cycle_init_ts": new_cycle_init_ts,
-        "n_era5": n_era5,
-        "n_gfs": n_gfs,
-        "n_gfs_stable": n_gfs_stable,
-        "n_gfs_forecast": n_gfs_forecast,
+        "gfs_cycle_init_ts": cycle_init_ts, "gfs_version": gfs_version,
+        "n_era5": counts["era5"], "n_gfs": counts["stable"] + counts["forecast"],
+        "n_gfs_stable": counts["stable"], "n_gfs_forecast": counts["forecast"],
         "built_at": datetime.fromtimestamp(now_ts, tz=UTC).isoformat(),
-    }
-    save_raster_state(out_dir, var_id, window_label, agg, sums, meta)
+    }, suffix=suffix)
     print(
-        f"  [{window_label}] {var_id}: GFS cycle rederive → {n_gfs_stable}h stable"
-        f" + {n_gfs_forecast}h forecast, ERA5 {n_era5}h preserved", flush=True
+        f"  [{window_label}] {var_id}{suffix}: {counts['era5']}h ERA5 + {counts['stable']}h GFS-stable + {counts['forecast']}h GFS-fc",
+        flush=True,
     )
 
 
@@ -1180,208 +498,25 @@ def _build_forecast_aggregates(
     gfs_cidx: dict[str, ChunkIndex],
     out_dir: str,
     max_workers: int = 8,
+    cycle_init_ts: float = 0.0,
+    gfs_version: str = "",
 ) -> None:
     print("\n=== forecast aggregate builds ===")
     for forecast_h in FORECAST_HOURS:
         future_ts = now_ts + forecast_h * 3600
-        gfs_end_for_fc = min(gfs_data_end_ts, future_ts)
         suffix = f"__f{forecast_h:03d}h"
         print(f"\n--- +{forecast_h}h forecast ---", flush=True)
         t0 = time.perf_counter()
 
-        combos = [(vid, cfg, wh, wl) for vid, cfg in var_configs.items() for wh, wl in windows]
-
         def _process(vid: str, cfg: dict, wh: int, wl: str) -> None:
-            agg = cfg["agg"]
-            now_sums, now_meta = load_raster_state(out_dir, vid, wl, suffix=suffix)
-            if now_sums is None:
-                if wh >= forecast_h:
-                    # Window is large enough that the new window start doesn't overshoot
-                    # old_gfs_end — safe to slide from the base window state.
-                    now_sums, now_meta = load_raster_state(out_dir, vid, wl)
-                if now_sums is None:
-                    # window_h < forecast_h: sliding would add the entire forecast period
-                    # instead of just the window slice at the horizon, so full-build instead.
-                    _full_build(vid, cfg, wh, wl, future_ts, era5_end_ts, gfs_end_for_fc,
-                                era5_cidx_by_var.get(vid, {}), gfs_cidx, out_dir, suffix=suffix)
-                    return
-            if float(now_meta.get("gfs_end_ts", 0)) >= gfs_end_for_fc:
-                return  # forecast state already up to date
+            state = load_raster_state(out_dir, vid, wl, suffix=suffix)
+            if state[0] is None:
+                state = load_raster_state(out_dir, vid, wl)  # the window that ends now
+            _build_window(vid, cfg, wh, wl, future_ts, era5_end_ts, min(gfs_data_end_ts, future_ts),
+                          era5_cidx_by_var.get(vid, {}), gfs_cidx, out_dir, suffix=suffix,
+                          cycle_init_ts=cycle_init_ts, gfs_version=gfs_version, state=state)
 
-            sums = {k: v.copy() for k, v in now_sums.items()}
-            n_era5 = int(now_meta["n_era5"])
-            n_gfs = int(now_meta["n_gfs"])
-            old_w_start = float(now_meta["era5_window_start_ts"])
-            old_gfs_end = float(now_meta["gfs_end_ts"])
-            old_gfs_start = float(now_meta["gfs_start_ts"])
-            # Target window start for this forecast horizon — works whether we
-            # loaded from the base state or from an existing forecast state.
-            # Must match _full_build: future_ts - (wh-1)*3600 so the drop removes
-            # exactly the oldest step and n stays = wh.
-            new_w_start = future_ts - (wh - 1) * 3600
-
-            era5_cidx = era5_cidx_by_var.get(vid, {})
-            era5_model = cfg["era5_model"]
-            dst_g = RASTER_GRIDS[era5_model]
-            gfs_g = RASTER_GRIDS["ncep_gfs013"]
-            resolution = next((v.resolution for k, v in era5_cidx.items() if not k.startswith("_")), 3600.0)
-
-            if agg == "mode":
-                cc_cidx = era5_cidx.get("cloud_cover")
-                pr_cidx = era5_cidx.get("precipitation")
-                sw_cidx = era5_cidx.get("snowfall_water_equivalent")
-                gfs_cc = gfs_cidx.get("cloud_cover")
-                gfs_pr = gfs_cidx.get("precipitation")
-                gfs_sw = gfs_cidx.get("snowfall_water_equivalent")
-                cycle_init_ts = float(now_meta.get("gfs_cycle_init_ts", 0.0))
-                n_gfs_stable = int(now_meta.get("n_gfs_stable", n_gfs))
-                n_gfs_forecast = int(now_meta.get("n_gfs_forecast", 0))
-                zero = np.zeros_like(next(iter(sums.values())))
-
-                era5_drop_end = min(new_w_start - resolution, era5_end_ts)
-                if era5_drop_end >= old_w_start:
-                    sub = accumulate_raster_mode(era5_model, old_w_start, era5_drop_end, cc_cidx, pr_cidx, sw_cidx) if cc_cidx else None  # type: ignore[arg-type]
-                    if sub:
-                        for c in RASTER_WC_CODES:
-                            sums[f"era5_wc_{c}"] = np.maximum(0, sums.get(f"era5_wc_{c}", zero) - sub[c])
-                    n_era5 -= int(round((era5_drop_end - old_w_start) / resolution)) + 1
-
-                gfs_drop_end = min(new_w_start - resolution, old_gfs_end)
-                if gfs_drop_end >= old_gfs_start:
-                    if cycle_init_ts > 0:
-                        stable_drop_end = min(gfs_drop_end, cycle_init_ts - resolution)
-                        fc_drop_start = max(old_gfs_start, cycle_init_ts)
-                    else:
-                        stable_drop_end = old_gfs_start - 1
-                        fc_drop_start = old_gfs_start
-                    if stable_drop_end >= old_gfs_start:
-                        sub = _accum_gfs_mode_reproj(old_gfs_start, stable_drop_end, gfs_cc, gfs_pr, gfs_sw, era5_model)
-                        if sub:
-                            for c in RASTER_WC_CODES:
-                                sums[f"gfs_stable_wc_{c}"] = np.maximum(0, sums.get(f"gfs_stable_wc_{c}", zero) - sub[c])
-                        n_gfs_stable -= int(round((stable_drop_end - old_gfs_start) / resolution)) + 1
-                    if fc_drop_start <= gfs_drop_end:
-                        sub = _accum_gfs_mode_reproj(fc_drop_start, gfs_drop_end, gfs_cc, gfs_pr, gfs_sw, era5_model)
-                        if sub:
-                            for c in RASTER_WC_CODES:
-                                sums[f"gfs_forecast_wc_{c}"] = np.maximum(0, sums.get(f"gfs_forecast_wc_{c}", zero) - sub[c])
-                        n_gfs_forecast -= int(round((gfs_drop_end - fc_drop_start) / resolution)) + 1
-
-                if gfs_end_for_fc > old_gfs_end:
-                    add = _accum_gfs_mode_reproj(old_gfs_end + resolution, gfs_end_for_fc, gfs_cc, gfs_pr, gfs_sw, era5_model)
-                    if add:
-                        for c in RASTER_WC_CODES:
-                            sums[f"gfs_forecast_wc_{c}"] = sums.get(f"gfs_forecast_wc_{c}", zero) + add[c]
-                    n_gfs_forecast += int(round((gfs_end_for_fc - old_gfs_end) / resolution))
-
-                n_era5 = max(n_era5, 0)
-                n_gfs_stable = max(n_gfs_stable, 0)
-                n_gfs_forecast = max(n_gfs_forecast, 0)
-                n_gfs = n_gfs_stable + n_gfs_forecast
-                fc_meta = {
-                    **now_meta,
-                    "era5_window_start_ts": new_w_start,
-                    "gfs_start_ts": max(era5_end_ts, new_w_start),
-                    "gfs_end_ts": gfs_end_for_fc,
-                    "n_era5": n_era5, "n_gfs": n_gfs,
-                    "n_gfs_stable": n_gfs_stable, "n_gfs_forecast": n_gfs_forecast,
-                    "built_at": datetime.fromtimestamp(now_ts, tz=UTC).isoformat(),
-                }
-                save_raster_state(out_dir, vid, wl, agg, sums, fc_meta, suffix=suffix)
-                return
-
-            else:
-                cycle_init_ts = float(now_meta.get("gfs_cycle_init_ts", 0.0))
-                n_gfs_stable = int(now_meta.get("n_gfs_stable", n_gfs))
-                n_gfs_forecast = int(now_meta.get("n_gfs_forecast", 0))
-
-                def _gfs_reproj_fc(gv: str, start: float, end: float) -> np.ndarray | None:
-                    cidx = gfs_cidx.get(gv)
-                    if not cidx or end < start:
-                        return None
-                    acc, _ = accumulate_raster("ncep_gfs013", gv, start, end, cidx)
-                    return reproject_to_grid(
-                        acc.astype(np.float32),
-                        gfs_g["lat_min"], gfs_g["lat_max"], gfs_g["lon_min"], gfs_g["lon_max"],
-                        dst_g["ny"], dst_g["nx"],
-                        dst_g["lat_min"], dst_g["lat_max"], dst_g["lon_min"], dst_g["lon_max"],
-                    )
-
-                # Drop oldest hours from ERA5 tail (exclude new_w_start — it stays in window)
-                era5_drop_end = min(new_w_start - resolution, era5_end_ts)
-                if era5_drop_end >= old_w_start:
-                    drop_n = int(round((era5_drop_end - old_w_start) / resolution)) + 1
-                    for rv in _era5_raw_vars(cfg):
-                        cidx = era5_cidx.get(rv)
-                        if not cidx:
-                            continue
-                        dropped, _ = accumulate_raster(era5_model, rv, old_w_start, era5_drop_end, cidx)
-                        key = f"era5_{rv}"
-                        if key in sums:
-                            sums[key] = np.maximum(0.0, sums[key] - dropped)
-                    n_era5 -= drop_n
-
-                # GFS drops — split at cycle_init_ts
-                gfs_drop_end = min(new_w_start - resolution, old_gfs_end)
-                if gfs_drop_end >= old_gfs_start:
-                    if cycle_init_ts > 0:
-                        stable_drop_end = min(gfs_drop_end, cycle_init_ts - resolution)
-                        fc_drop_start = max(old_gfs_start, cycle_init_ts)
-                    else:
-                        stable_drop_end = old_gfs_start - 1  # nothing in stable
-                        fc_drop_start = old_gfs_start         # all in forecast
-                    for gv in _gfs_raw_vars(cfg):
-                        if stable_drop_end >= old_gfs_start:
-                            r = _gfs_reproj_fc(gv, old_gfs_start, stable_drop_end)
-                            if r is not None and f"gfs_{gv}" in sums:
-                                sums[f"gfs_{gv}"] = np.maximum(0.0, sums[f"gfs_{gv}"] - r)
-                        if fc_drop_start <= gfs_drop_end:
-                            r = _gfs_reproj_fc(gv, fc_drop_start, gfs_drop_end)
-                            if r is not None and f"gfs_forecast_{gv}" in sums:
-                                sums[f"gfs_forecast_{gv}"] = np.maximum(0.0, sums[f"gfs_forecast_{gv}"] - r)
-                    sdn = max(0, int(round((stable_drop_end - old_gfs_start) / resolution)) + 1) if stable_drop_end >= old_gfs_start else 0
-                    fdn = max(0, int(round((gfs_drop_end - fc_drop_start) / resolution)) + 1) if fc_drop_start <= gfs_drop_end else 0
-                    n_gfs_stable -= sdn
-                    n_gfs_forecast -= fdn
-
-                # Add GFS forecast hours → always to forecast bucket (start from old_gfs_end+1 step)
-                if gfs_end_for_fc > old_gfs_end:
-                    add_n = int(round((gfs_end_for_fc - old_gfs_end) / resolution))
-                    for gv in _gfs_raw_vars(cfg):
-                        r = _gfs_reproj_fc(gv, old_gfs_end + resolution, gfs_end_for_fc)
-                        if r is not None:
-                            key = f"gfs_forecast_{gv}"
-                            sums[key] = sums.get(key, np.zeros_like(r)) + r
-                    n_gfs_forecast += add_n
-
-                n_era5 = max(n_era5, 0)
-                n_gfs_stable = max(n_gfs_stable, 0)
-                n_gfs_forecast = max(n_gfs_forecast, 0)
-                n_gfs = n_gfs_stable + n_gfs_forecast
-                fc_meta = {
-                    **now_meta,
-                    "era5_window_start_ts": new_w_start,
-                    "gfs_start_ts": max(era5_end_ts, new_w_start),
-                    "gfs_end_ts": gfs_end_for_fc,
-                    "n_era5": n_era5, "n_gfs": n_gfs,
-                    "n_gfs_stable": n_gfs_stable, "n_gfs_forecast": n_gfs_forecast,
-                    "built_at": datetime.fromtimestamp(now_ts, tz=UTC).isoformat(),
-                }
-                save_raster_state(out_dir, vid, wl, agg, sums, fc_meta, suffix=suffix)
-                return
-
-            n_era5 = max(n_era5, 0)
-            n_gfs = max(n_gfs, 0)
-            fc_meta = {
-                **now_meta,
-                "era5_window_start_ts": new_w_start,
-                "gfs_start_ts": max(era5_end_ts, new_w_start),
-                "gfs_end_ts": gfs_end_for_fc,
-                "n_era5": n_era5, "n_gfs": n_gfs,
-                "built_at": datetime.fromtimestamp(now_ts, tz=UTC).isoformat(),
-            }
-            save_raster_state(out_dir, vid, wl, agg, sums, fc_meta, suffix=suffix)
-
+        combos = [(vid, cfg, wh, wl) for vid, cfg in var_configs.items() for wh, wl in windows]
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
             futures = {pool.submit(_process, vid, cfg, wh, wl): (vid, wl) for vid, cfg, wh, wl in combos}
             for fut in as_completed(futures):
@@ -1437,7 +572,8 @@ def _prefetch_chunks(
     """Download all chunk files needed for this run in parallel before processing.
 
     Covers:
-    - GFS: add position (gfs_end_ts) + all window drop positions
+    - GFS: add position (gfs_end_ts) + window drop positions that GFS covers
+    - ERA5: window drop positions that ERA5 covers
     - ERA5: quality-swap zone ([old_era5_end, era5_end_ts]) when ERA5 has advanced
 
     Multiple timestamps that resolve to the same file are deduplicated.
@@ -1456,7 +592,9 @@ def _prefetch_chunks(
         frontier_entry, _ = _chunk_entry_for_time(cidx, gfs_end_ts)
         frontier_chunk_num = frontier_entry.chunk_num if frontier_entry is not None else None
 
-        timestamps = [gfs_end_ts] + [gfs_end_ts - wh * 3600 for wh in window_hours]
+        # Hours that ERA5 covers are ERA5's in every window (below); GFS is still
+        # read for those it only just took over.
+        timestamps = [gfs_end_ts] + [ts for wh in window_hours if (ts := gfs_end_ts - wh * 3600) >= old_era5_end_ts]
         for ts in timestamps:
             entry, _ = _chunk_entry_for_time(cidx, ts)
             if entry is not None and entry.source != "year":
@@ -1477,6 +615,14 @@ def _prefetch_chunks(
                     key = f"{era5_model}_{rv}_chunk_{entry.chunk_num}.om"
                     if key not in needed:
                         needed[key] = (entry, era5_model, rv, False)
+
+    # ERA5: the hours that drop out of the longer windows
+    for (era5_model, rv), cidx in era5_cidx_flat.items():
+        for wh in window_hours:
+            ts = gfs_end_ts - wh * 3600
+            entry, _ = _chunk_entry_for_time(cidx, ts) if ts <= era5_end_ts else (None, -1)
+            if entry is not None and entry.source != "year":
+                needed.setdefault(f"{era5_model}_{rv}_chunk_{entry.chunk_num}.om", (entry, era5_model, rv, False))
 
     if not needed:
         return set()
@@ -1665,12 +811,12 @@ def main() -> None:
             gfs_raw_needed.update(_gfs_raw_vars(vcfg))
         # weather_code needs mode GFS sources
         if "weather_code_simple" in var_configs:
-            gfs_raw_needed.update(["cloud_cover", "precipitation", "snowfall_water_equivalent"])
+            gfs_raw_needed.update(["cloud_cover", "precipitation", "snowfall_water_equivalent", "temperature_2m"])
 
         gfs_cidx: dict[str, ChunkIndex] = {}
         for gv in sorted(gfs_raw_needed):
             try:
-                gfs_cidx[gv] = build_chunk_index("ncep_gfs013", gv)
+                gfs_cidx[gv] = _raster_index("ncep_gfs013", gv)
                 print(f"  GFS {gv}: {len(gfs_cidx[gv].ranges)} range(s)")
             except Exception as e:
                 print(f"  GFS {gv}: unavailable ({e})")
@@ -1682,8 +828,9 @@ def main() -> None:
         prev_lm: dict = prior_state.get("gfs_chunk_last_modified", {})
         max_window_h = max((h for h, _ in windows), default=168)
         gfs_cycle_changed, new_cycle_init_ts, gfs_chunk_last_modified = _gfs_detect_cycle(
-            gfs_cidx, gfs_end_ts, max_window_h, _fs, prev_lm
+            _files_by_var(gfs_cidx), gfs_end_ts, max_window_h, _fs, prev_lm
         )
+        gfs_version = max(gfs_chunk_last_modified.values(), default="")
         if gfs_cycle_changed:
             from datetime import datetime as _dt
             cycle_label = _dt.fromtimestamp(new_cycle_init_ts, tz=UTC).strftime("%Y-%m-%dT%HZ")
@@ -1703,7 +850,7 @@ def main() -> None:
                     print(f"  ERA5 temperature_2m (for weather_code): {e}")
             for rv in raw_vars:
                 try:
-                    era5_cidx[rv] = build_chunk_index(era5_model, rv)
+                    era5_cidx[rv] = _raster_index(era5_model, rv)
                     print(f"  ERA5 {var_id}/{rv}: {len(era5_cidx[rv].ranges)} range(s)")
                 except Exception as e:
                     print(f"  ERA5 {var_id}/{rv}: {e}")
@@ -1722,7 +869,7 @@ def main() -> None:
         # ── Pre-fetch all needed chunks in parallel ────────────────────────────
         chunk_cache_dir = Path(out_dir).parent / "chunks"
         _needed_chunks = _prefetch_chunks(
-            gfs_cidx, era5_cidx_flat,
+            _files_by_var(gfs_cidx), _files_by_var(era5_cidx_flat, lambda key: key[1]),
             gfs_end_ts, era5_end_ts, old_era5_end_ts,
             [h for h, _ in windows],
             str(chunk_cache_dir),
@@ -1738,30 +885,12 @@ def main() -> None:
                 return
             era5_end = era5_end_ts
             era5_cidx = era5_cidx_by_var.get(var_id, {})
-            existing_sums, existing_meta = load_raster_state(out_dir, var_id, wl)
-            # Migration: scalar/VPD missing gfs_cycle_init_ts, or mode using old blended format
-            needs_migration = (
-                existing_meta is not None and (
-                    ("gfs_cycle_init_ts" not in existing_meta and vcfg.get("agg") != "mode")
-                    or (vcfg.get("agg") == "mode" and existing_sums is not None
-                        and f"era5_wc_{RASTER_WC_CODES[0]}" not in existing_sums)
-                )
-            )
-            if force or existing_sums is None or needs_migration:
-                reason = "migration" if needs_migration else ("force" if force else "no state")
-                print(f"  [{wl}] {var_id} full build ({reason}) …", flush=True)
-                _full_build(var_id, vcfg, window_h, wl, now_ts, era5_end, gfs_end_ts,
-                            era5_cidx, gfs_cidx, out_dir, cycle_init_ts=new_cycle_init_ts)
-            elif gfs_cycle_changed:
-                print(f"  [{wl}] {var_id} GFS cycle re-derive …", flush=True)
-                _gfs_rederive(var_id, vcfg, window_h, wl, existing_sums, existing_meta,
-                              now_ts, era5_end, gfs_end_ts, era5_cidx, gfs_cidx, out_dir,
-                              new_cycle_init_ts=new_cycle_init_ts)
-            else:
-                stale_h = (now_ts - float(existing_meta["gfs_end_ts"])) / 3600
-                print(f"  [{wl}] {var_id} incremental ({stale_h:.1f}h stale) …", flush=True)
-                _incremental_update(var_id, vcfg, window_h, wl, existing_sums, existing_meta,
-                                    now_ts, era5_end, gfs_end_ts, era5_cidx, gfs_cidx, out_dir)
+            state = (None, None) if force else load_raster_state(out_dir, var_id, wl)
+            how = "from nothing" if state[0] is None else "new GFS cycle" if gfs_cycle_changed else "incremental"
+            print(f"  [{wl}] {var_id} {how} …", flush=True)
+            _build_window(var_id, vcfg, window_h, wl, now_ts, era5_end, gfs_end_ts,
+                          era5_cidx, gfs_cidx, out_dir, cycle_init_ts=new_cycle_init_ts,
+                          gfs_version=gfs_version, state=state)
             with _state_lock:
                 completed_vars.append(var_key)
                 _write_state("running")
@@ -1802,6 +931,7 @@ def main() -> None:
             _build_forecast_aggregates(
                 var_configs, windows, now_ts, era5_end_ts, gfs_data_end_ts,
                 era5_cidx_by_var, gfs_cidx, out_dir, max_workers=_fc_workers,
+                cycle_init_ts=new_cycle_init_ts, gfs_version=gfs_version,
             )
             forecast_done[0] = True
             _write_state("running")

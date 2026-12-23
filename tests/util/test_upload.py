@@ -1315,3 +1315,50 @@ def test_add_metadata_to_archive_stores_image_url_without_embedding(tmp_path):
         assert metadata["imageUrl"] == "https://example.com/photo.jpg"
         assert metadata["imageLicense"] == "CC BY 4.0"
         assert metadata["imageCreator"] == "Someone"
+
+
+# ---------------------------------------------------------------------------
+# Weather of uploads
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def weather_files(monkeypatch):
+    """Files of 500 hours with a steady wind of 5 m/s from the west."""
+    import util.temporal as tu
+
+    class File:
+        shape, chunks = (721, 1440, 500), (1, 6, 500)
+
+        def __init__(self, var):
+            self.value = {"wind_u_component_10m": 5.0}.get(var, 0.0)
+
+        def __getitem__(self, key):
+            return np.full(np.empty((1440, 500), dtype=bool)[key[1]].shape, self.value, dtype=np.float32)
+
+    ranges = [tu.ChunkRange(n, n * 500 * 3600.0, (n * 500 + 499) * 3600.0, 500, "chunk") for n in range(40)]
+    index = tu.ChunkIndex(ranges[-1].end, 3600.0, ranges)
+    monkeypatch.setattr(tu, "build_chunk_index", lambda *a, **kw: index)
+    monkeypatch.setattr(up, "build_chunk_index", lambda *a, **kw: index)
+    monkeypatch.setattr(tu, "_open_chunk_s3", lambda entry, model, var: File(var))
+
+
+def _places(n: int):
+    return up._df_to_occ_table(pd.DataFrame({
+        "decimalLatitude": np.linspace(-60, 60, n), "decimalLongitude": 10.0, "eventTimestamp": 19_000 * 3600.0}))
+
+
+def test_uploads_get_wind(weather_files):
+    for layer in up.load_temporal_layers(up._CATALOG_PATH):
+        if layer.id in ("wind_speed_10m", "wind_direction_10m"):
+            got = up._process_one_layer(layer, _places(2), windows=[1, 24])["__upload__"]
+            want = 5.0 if layer.id == "wind_speed_10m" else 270.0
+            assert len(got) == 2
+            for pairs in got.values():
+                assert np.concatenate([values for _, values in pairs]).tolist() == pytest.approx([want] * 2)
+
+
+def test_uploads_of_many_places_go_without_the_longest_windows(weather_files):
+    layer = next(lyr for lyr in up.load_temporal_layers(up._CATALOG_PATH) if lyr.id == "precipitation")
+    assert up._affordable_windows(_places(2), layer)[-1] == 8760
+    assert 168 <= up._affordable_windows(_places(100), layer)[-1] < 8760
+    assert up._affordable_windows(_places(480), layer)[-1] == 168

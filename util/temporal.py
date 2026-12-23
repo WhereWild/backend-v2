@@ -7,11 +7,7 @@
 Enriches occurrence parquets with time-windowed weather statistics from
 Open-Meteo ERA5 data (s3://openmeteo/data/, public/anonymous).
 
-Processing model: chunks are processed sequentially in ascending time order.
-Each chunk is downloaded on-demand, processed, then deleted. A tail buffer
-(last max_window_steps timesteps per active grid cell) is kept in memory
-across chunk boundaries so 2160h windows spanning two chunks are handled
-correctly without re-downloaded.
+Processing model: see "Windowed values per observation" below.
 
 Elevation correction: lapse-rate correction (model_elev - obs_elev) * 0.0065 °C/m
 is applied to temperature-like variables.  Model elevation comes from
@@ -76,13 +72,6 @@ ELEVATION_CORRECTABLE_VARS: frozenset[str] = frozenset({
 # Γ = 6.5°C/km from U.S. Standard Atmosphere, 1976 (COESA) — https://www.pdas.com/atmos.html
 # Same constant and formula used by Open-Meteo (GenericReader.swift, https://github.com/open-meteo/open-meteo).
 _LAPSE_RATE = 0.0065  # °C per metre
-
-# ERA5 coverage begins 1940-01-01; the longest enrichment window is 90 days,
-# so the earliest date a fully-covered value can be written is 1940-04-01.
-# For chunks whose data starts at or after this threshold, a cnts==0 result
-# means "no coverage YET" (e.g. an upstream S3 gap) — leave the row null so
-# it is retried next run.  Only pre-ERA5 observations get the NaN sentinel.
-_ERA5_MIN_TS: float = datetime(1940, 4, 1, tzinfo=UTC).timestamp()
 
 # Per-model HSURF elevation grid cache {model: np.ndarray shape (ny, nx)}.
 _MODEL_ELEV_CACHE: dict[str, np.ndarray] = {}
@@ -297,60 +286,6 @@ def window_stats_batch(
         counts[hours] = (ccount[end_idx] - prefix_cnt).astype(np.int64)
 
     return sums, counts
-
-
-def _window_mode_batch(
-    series: np.ndarray,
-    time_indices: np.ndarray,
-    steps: dict[int, int],
-) -> dict[int, np.ndarray]:
-    """Sliding-window mode for an integer-valued (nominal) series.
-
-    Builds a (n+1, n_codes) prefix-count matrix so that each (observation,
-    window) lookup is O(n_codes) with pure array indexing — no Python loop
-    over observations.  For weather codes (0–75, n_codes≤76) this is ~20×
-    faster than per-observation slicing when observations are dense.
-    """
-    result: dict[int, np.ndarray] = {}
-    n = len(series)
-
-    if time_indices.size == 0 or n == 0:
-        for hours in steps:
-            result[hours] = np.full(0, np.nan)
-        return result
-
-    finite = np.isfinite(series)
-    if not finite.any():
-        for hours in steps:
-            result[hours] = np.full(len(time_indices), np.nan)
-        return result
-
-    int_vals = np.where(finite, series, 0).astype(np.int64)
-    n_codes = int(int_vals[finite].max()) + 1
-
-    # Build one-hot matrix then cumsum to get prefix counts.
-    valid = np.flatnonzero(finite)
-    one_hot = np.zeros((n, n_codes), dtype=np.int32)
-    one_hot[valid, int_vals[valid]] = 1
-    prefix = np.empty((n + 1, n_codes), dtype=np.int32)
-    prefix[0] = 0
-    np.cumsum(one_hot, axis=0, out=prefix[1:])
-
-    ti = np.asarray(time_indices, dtype=np.int64)
-    ends = np.clip(ti + 1, 0, n)
-
-    for hours, window_len in steps.items():
-        modes = np.full(len(ti), np.nan)
-        if window_len <= 0:
-            result[hours] = modes
-            continue
-        starts = np.maximum(0, ti - window_len + 1)
-        counts = prefix[ends] - prefix[starts]   # (m, n_codes)
-        has_any = counts.any(axis=1)
-        modes[has_any] = counts[has_any].argmax(axis=1).astype(float)
-        result[hours] = modes
-
-    return result
 
 
 # ---------------------------------------------------------------------------
@@ -573,23 +508,28 @@ class CellStore:
         """(grid shape or None, series by cell)"""
         if self.memory is not None:
             return self.memory.get(name, (None, {}))
+        # One mapped array, so that reading a few hours doesn't load all of it
         try:
-            with np.load(self._dir / f"{name}.npz") as f:
-                return tuple(f["shape"].tolist()), dict(zip(map(tuple, f["cells"].tolist()), f["series"]))
+            kept = np.load(self._dir / f"{name}.npy", mmap_mode="r")
         except FileNotFoundError:
             return None, {}
+        cells = kept["cell"][1:].tolist()
+        return tuple(kept["cell"][0].tolist()), {(la, lo): kept["series"][i] for i, (la, lo) in enumerate(cells, 1)}
 
     def save(self, name: str, shape: tuple[int, ...], series: dict[Cell, np.ndarray]) -> None:
         if self.memory is not None:
             self.memory[name] = (shape, series)
             return
         self._dir.mkdir(parents=True, exist_ok=True)
-        tmp = self._dir / f"{name}.tmp.npz"
-        np.savez(
-            tmp, shape=np.array(shape), cells=np.array(list(series), dtype=np.int32).reshape(-1, 2),
-            series=np.stack(list(series.values())) if series else np.empty((0, 0), dtype=np.float32),
-        )
-        tmp.replace(self._dir / f"{name}.npz")
+        length = len(next(iter(series.values()))) if series else 0
+        table = np.zeros(len(series) + 1, dtype=[("cell", np.int32, (2,)), ("series", np.float32, (length,))])
+        table["cell"][0] = shape[:2]  # the first row holds the grid's size
+        for i, (cell, values) in enumerate(series.items(), 1):
+            table["cell"][i], table["series"][i] = cell, values
+        tmp = self._dir / f"{name}.tmp"
+        with tmp.open("wb") as f:
+            np.save(f, table)
+        tmp.replace(self._dir / f"{name}.npy")
 
 
 def cells_dir(cache_dir: str) -> Path:
@@ -870,21 +810,6 @@ def _download_chunk(
     return target
 
 
-_PREFETCH_WORKERS = 8
-
-
-def _download_layer_chunk(
-    chunk_entry: ChunkRange,
-    model: str,
-    variables: list[str],
-    cache_dir: str,
-) -> ChunkRange:
-    """Download all variable files for one chunk; return the entry (for futures)."""
-    for var in variables:
-        _download_chunk(chunk_entry, model, var, cache_dir)
-    return chunk_entry
-
-
 # ---------------------------------------------------------------------------
 # Chunk index (S3 metadata only — no .om downloads)
 # ---------------------------------------------------------------------------
@@ -1040,52 +965,6 @@ def _chunk_entry_for_time(idx: ChunkIndex, ts: float) -> tuple[ChunkRange | None
     return None, -1
 
 
-@dataclass
-class SourceFile:
-    """Where one variable's series for a primary chunk comes from. Variables
-    can be cut into files differently, so it may start inside a file (offset)
-    and continue in the next one (ext)."""
-    variable: str
-    entry: ChunkRange | None  # None: no file covers it
-    offset: int = 0
-    ext: ChunkRange | None = None
-    ext_offset: int = 0
-    ext_steps: int = 0
-
-    def entries(self) -> list[ChunkRange]:
-        return [e for e in (self.entry, self.ext) if e is not None]
-
-
-def source_files(
-    chunk_entry: ChunkRange,
-    variables: list[str],
-    secondary_indices: dict[str, ChunkIndex] | None,
-    resolution: float,
-) -> list[SourceFile]:
-    """The files with `variables` for a chunk of the first of them."""
-    files = [SourceFile(variables[0], chunk_entry)]
-    # From the primary's actual file start (before any year-file clip)
-    file_start_ts = chunk_entry.start - chunk_entry.file_offset * resolution
-    total = chunk_entry.file_offset + chunk_entry.time_len
-    for var in variables[1:]:
-        index = (secondary_indices or {}).get(var)
-        if index is None:
-            files.append(SourceFile(var, chunk_entry))
-            continue
-        entry, offset = _chunk_entry_for_time(index, file_start_ts)
-        if entry is None:
-            files.append(SourceFile(var, None))
-            continue
-        source = SourceFile(var, entry, offset)
-        available = entry.file_offset + entry.time_len - offset
-        if available < total:
-            ext, ext_offset = _chunk_entry_for_time(index, entry.end + resolution)
-            if ext is not None:
-                source.ext, source.ext_offset, source.ext_steps = ext, ext_offset, total - available
-        files.append(source)
-    return files
-
-
 def cell_file_name(entry: ChunkRange, model: str, variable: str) -> str:
     return f"{model}_{variable}_{Path(_chunk_filename(entry)).stem}"
 
@@ -1096,71 +975,6 @@ def fetch_source_cells(
     return fetch_cells(
         cell_file_name(entry, model, variable), lambda: _open_chunk_s3(entry, model, variable), cells, store,
     )
-
-
-# Seconds process_chunk* spent waiting for data, for enrich_temporal's log.
-READ_TIMES = {"fetch": 0.0, "read": 0.0}
-
-
-class _Sources:
-    """The series of all variables of a chunk, per grid cell."""
-
-    def __init__(
-        self,
-        files: list[SourceFile],
-        model: str,
-        cache_dir: str,
-        cells: Iterable[Cell],
-        range_request: bool,
-        raw_cache: dict | None,
-    ) -> None:
-        t0 = time.perf_counter()
-        self._files = files
-        self._readers: list[list] = []
-        self.shape: tuple[int, ...] = ()
-        cells = set(cells) if range_request else set()
-        store = CellStore(cache_dir, raw_cache)
-        for f in files:
-            readers = []
-            for entry in f.entries():
-                if range_request:
-                    shape, series = fetch_source_cells(entry, model, f.variable, cells, store)
-                    readers.append(series)
-                else:
-                    reader = OmFileReader(str(_download_chunk(entry, model, f.variable, cache_dir)))
-                    shape = reader.shape
-                    readers.append(reader)
-                self.shape = self.shape or shape
-            self._readers.append(readers)
-        READ_TIMES["fetch"] += time.perf_counter() - t0
-
-    @staticmethod
-    def _series(reader, cell: Cell) -> np.ndarray:
-        data = reader[cell] if isinstance(reader, dict) else reader[cell[0], cell[1], :]
-        return np.asarray(data, dtype=np.float64)
-
-    def read(self, lat_idx: int, lon_idx: int) -> list[np.ndarray] | None:
-        """One series per variable, as long as the first and NaN where a
-        variable has no file. None if any of them couldn't be read."""
-        t0 = time.perf_counter()
-        cell = (lat_idx, lon_idx)
-        try:
-            out = [self._series(self._readers[0][0], cell)]
-            length = len(out[0])
-            for f, readers in zip(self._files[1:], self._readers[1:]):
-                series = np.full(length, np.nan)
-                if readers:
-                    part = self._series(readers[0], cell)[f.offset:f.offset + length]
-                    if len(part) < length and len(readers) > 1:
-                        more = self._series(readers[1], cell)[f.ext_offset:f.ext_offset + f.ext_steps]
-                        part = np.concatenate([part, more])[:length]
-                    series[:len(part)] = part
-                out.append(series)
-        except Exception:
-            return None
-        finally:
-            READ_TIMES["read"] += time.perf_counter() - t0
-        return out if length else None
 
 
 # ---------------------------------------------------------------------------
@@ -1359,6 +1173,20 @@ def _occ_index_duckdb_connect() -> duckdb.DuckDBPyConnection:
     return con
 
 
+def _sort_occ_index(source: Path, dest: Path, step: float) -> None:
+    con = _occ_index_duckdb_connect()
+    try:
+        con.execute("RESET threads")
+        con.execute(f"""
+            COPY (
+                SELECT * FROM read_parquet('{source.as_posix()}')
+                ORDER BY round(latitude / {step}), round(longitude / {step * _BLOCK}), longitude, "timestamp"
+            ) TO '{dest.as_posix()}' (FORMAT PARQUET, ROW_GROUP_SIZE 500000)
+        """)
+    finally:
+        con.close()
+
+
 def build_per_layer_occ_indices(
     root_taxon_ids: str | Iterable[str],
     data_root: str,
@@ -1415,6 +1243,7 @@ def build_per_layer_occ_indices(
         for layer in layers
     }
     all_skip_cols = list({c for cols in per_layer_cols.values() for c in cols})
+    contents = {layer.id: hashlib.sha256() for layer in layers}  # which rows each index holds
 
     t0 = time.monotonic()
 
@@ -1484,6 +1313,7 @@ def build_per_layer_occ_indices(
                         else:
                             needs = np.ones(n_rows, dtype=bool)  # columns absent → all rows need enrichment
 
+                        contents[layer.id].update(needs.tobytes())
                         if not needs.any():
                             continue
 
@@ -1499,6 +1329,23 @@ def build_per_layer_occ_indices(
             finally:
                 con.close()
 
+    # By place, so that a batch holds all observations of a grid cell and its
+    # weather is read once. Layers that need the same rows share the sorted file.
+    done: dict[tuple, Path] = {}
+    for layer in layers:
+        if not counts[layer.id]:
+            continue
+        path = index_paths[layer.id]
+        key = (contents[layer.id].digest(), layer.grid_step)
+        tmp = path.with_suffix(".tmp")
+        tmp.unlink(missing_ok=True)
+        if key in done:
+            os.link(done[key], tmp)
+        else:
+            _sort_occ_index(path, tmp, layer.grid_step)
+            done[key] = path
+        tmp.replace(path)
+
     elapsed = time.monotonic() - t0
     summary = "  ".join(f"{layer.id}:{counts[layer.id]}" for layer in layers)
     print(f"[occ_index] done: elapsed={elapsed:.1f}s  {summary}")
@@ -1506,729 +1353,344 @@ def build_per_layer_occ_indices(
 
 
 # ---------------------------------------------------------------------------
-# Worklist construction
+# Windowed values per observation
+#
+# A window ends at the observation's hour and can reach back a year, over many
+# weather files (since 2022 one file holds 21 days). So the work is cut up by
+# place, not by file: observations in the same grid block (neighbouring cells
+# that are compressed together) and close enough in time to share data form a
+# unit, and every unit reads the one continuous series it needs from whichever
+# files hold it.
+#
+#   locate            observations → grid cell and hour, sorted by block
+#   split_units       runs of observations that share a series
+#   plan_files        which files (or only which cells of them) all units need
+#   window_values     the values
 # ---------------------------------------------------------------------------
 
-def map_to_worklist(
-    occ_table: pa.Table,
-    chunk_index: ChunkIndex,
-    grid_mode: str,
-    step: float,
-    accumulated: bool = False,
-) -> pa.Table:
-    """Project occurrence index onto a model chunk grid.
+# Grid cells per compressed block, along longitude
+_BLOCK = 6
+# A window needs this share of its hours, else it has no value: a total over
+# half of the period would just look like a dry one.
+_MIN_COVERAGE = 0.95
+# A missing value counts as final when the data has moved on this far, and as
+# "not there yet" (null, tried again by the next run) before.
+_FINAL_AFTER_S = 30 * 86400
+# Temperatures inside VPD and weather codes are corrected to the observation's
+# elevation in steps of this many °C, one series per step.
+_ELEVATION_STEP = 0.5
 
-    Returns a table with columns:
-        taxon_path, row_idx, chunk_num, lat_idx, lon_idx, time_idx
-    """
-    times = occ_table.column("timestamp").to_numpy()
-    lats = occ_table.column("latitude").to_numpy()
-    lons = occ_table.column("longitude").to_numpy()
-    row_idx = occ_table.column("row_idx").to_numpy()
-    taxon_path_col = occ_table.column("taxon_path")
+FileKey = tuple[str, str, int]  # variable, source, chunk_num
+
+
+@dataclass
+class Located:
+    """Observations on the weather grid, sorted by latitude, block and hour."""
+    row: np.ndarray
+    lat: np.ndarray
+    lon: np.ndarray
+    hour: np.ndarray        # nearest hour since 1970, for instantaneous values
+    hour_accum: np.ndarray  # the hour whose accumulated value covers the time
+    elevation: np.ndarray
+    time: np.ndarray
+
+    def __len__(self) -> int:
+        return len(self.row)
+
+    def take(self, which: slice | np.ndarray) -> Located:
+        return Located(*(getattr(self, f)[which] for f in self.__dataclass_fields__))
+
+
+@dataclass
+class Units:
+    """Runs [start, end) of a Located that share one series [first, last]."""
+    start: np.ndarray
+    end: np.ndarray
+    lat: np.ndarray
+    block: np.ndarray
+    first: np.ndarray
+    last: np.ndarray
+
+    def __len__(self) -> int:
+        return len(self.start)
+
+
+@dataclass
+class FileNeed:
+    variable: str
+    entry: ChunkRange
+    cells: set[Cell] | None  # None: enough of them to download the whole file
+
+    @property
+    def key(self) -> FileKey:
+        return self.variable, self.entry.source, self.entry.chunk_num
+
+
+def layer_variables(layer: TemporalLayer) -> list[str]:
+    return list(layer.sources) or [layer.id]
+
+
+def layer_indices(layer: TemporalLayer, min_date: str | None = None) -> dict[str, ChunkIndex]:
+    return {var: build_chunk_index(layer.model, var, min_date=min_date) for var in layer_variables(layer)}
+
+
+def locate(occ_table: pa.Table, layer: TemporalLayer, resolution: float) -> Located:
+    lats, lons, times = (occ_table[c].to_numpy() for c in ("latitude", "longitude", "timestamp"))
+    ny, nx = int(round(180.0 / layer.grid_step)) + 1, int(round(360.0 / layer.grid_step))
+    lat, lon = _grid_indices_batch(lats, lons, ny, nx, layer.grid_mode, layer.grid_step)
+    hours = times / resolution
+    hour = np.floor(hours + 0.5).astype(np.int64)
     elevation = (
-        occ_table.column("elevation").to_numpy()
-        if "elevation" in occ_table.schema.names
-        else np.full(len(times), np.nan, dtype=np.float64)
+        occ_table["elevation"].to_numpy() if "elevation" in occ_table.schema.names else np.full(len(times), np.nan)
+    )
+    order = np.lexsort((times, lon // _BLOCK, lat))
+    return Located(
+        row=occ_table["row_idx"].to_numpy(), lat=lat, lon=lon, hour=hour,
+        hour_accum=np.ceil(hours).astype(np.int64), elevation=elevation, time=times,
+    ).take(order)
+
+
+def split_units(obs: Located, reach: int) -> Units:
+    """`reach`: hours in the longest window."""
+    block = obs.lon // _BLOCK
+    if not len(obs):
+        return Units(*(np.empty(0, dtype=np.int64) for _ in range(6)))
+    new = np.ones(len(obs), dtype=bool)
+    new[1:] = (obs.lat[1:] != obs.lat[:-1]) | (block[1:] != block[:-1]) | (np.diff(obs.hour) > reach)
+    start = np.flatnonzero(new)
+    end = np.append(start[1:], len(obs))
+    return Units(
+        start, end, obs.lat[start], block[start],
+        first=obs.hour[start] - (reach - 1),
+        last=np.maximum(obs.hour[end - 1], obs.hour_accum[end - 1]),
     )
 
-    if times.size == 0:
-        return pa.table({
-            "taxon_path": pa.array([], type=pa.string()),
-            "row_idx": pa.array([], type=pa.int64()),
-            "chunk_num": pa.array([], type=pa.int32()),
-            "lat_idx": pa.array([], type=pa.int32()),
-            "lon_idx": pa.array([], type=pa.int32()),
-            "time_idx": pa.array([], type=pa.int32()),
-            "time_idx_accum": pa.array([], type=pa.int32()),
-            "elevation": pa.array([], type=pa.float64()),
-        })
 
-    # Pick ny, nx, step from a sample range (latest) to check bounds
-    # grid dimensions are validated per-chunk when reading the .om file;
-    # here we just store raw indices (clamping happens per-chunk)
-    # Derive loose upper bounds from the grid step so non-0.25° grids
-    # (e.g. ERA5-Land at 0.1°) are not prematurely clipped here.
-    max_ny = int(round(180.0 / step)) + 1
-    max_nx = int(round(360.0 / step)) + 1
-
-    lat_idx, lon_idx = _grid_indices_batch(lats, lons, max_ny, max_nx, grid_mode, step)
-
-    # Map timestamps → chunk_num and per-chunk time index
-    asc_starts = np.array([r.start for r in chunk_index.ranges], dtype=np.float64)
-    asc_ends   = np.array([r.end   for r in chunk_index.ranges], dtype=np.float64)
-    asc_chunk_nums = np.array([r.chunk_num for r in chunk_index.ranges], dtype=np.int32)
-    asc_time_lens = np.array([r.time_len for r in chunk_index.ranges], dtype=np.int32)
-    asc_file_offsets = np.array([r.file_offset for r in chunk_index.ranges], dtype=np.int32)
-
-    chunk_lookup = np.searchsorted(asc_starts, times, side="right") - 1
-    chunk_lookup = np.clip(chunk_lookup, 0, len(asc_starts) - 1)
-
-    chunk_nums = asc_chunk_nums[chunk_lookup]
-    chunk_starts = asc_starts[chunk_lookup]
-    chunk_ends = asc_ends[chunk_lookup]
-    chunk_time_lens = asc_time_lens[chunk_lookup]
-    chunk_file_offsets = asc_file_offsets[chunk_lookup]
-
-    # Drop observations whose timestamp falls past their assigned chunk's end —
-    # these are in a gap between chunks (missing S3 files) and should remain
-    # null rather than getting a stale value clamped from the wrong chunk.
-    in_range = times <= chunk_ends
-
-    # Round to nearest hour (instantaneous vars) or ceil to end-of-period hour
-    # (accumulated vars: precip, snowfall, shortwave — value at T covers [T-1h, T]).
-    # Always compute both so derived layers can use per-source correct snapping.
-    raw_offsets = (times - chunk_starts) / chunk_index.resolution
-    instant_indices = np.round(raw_offsets).astype(np.int32) + chunk_file_offsets
-    accum_indices = np.ceil(raw_offsets).astype(np.int32) + chunk_file_offsets
-    lo_bound = chunk_file_offsets
-    hi_bound = chunk_file_offsets + chunk_time_lens - 1
-    instant_indices = np.clip(instant_indices, lo_bound, hi_bound)
-    accum_indices = np.clip(accum_indices, lo_bound, hi_bound)
-    time_indices = accum_indices if accumulated else instant_indices
-
-    return pa.table({
-        "taxon_path": taxon_path_col.filter(in_range),
-        "row_idx": row_idx[in_range],
-        "chunk_num": chunk_nums[in_range],
-        "lat_idx": lat_idx[in_range],
-        "lon_idx": lon_idx[in_range],
-        "time_idx": time_indices[in_range],
-        "time_idx_accum": accum_indices[in_range],
-        "elevation": elevation[in_range],
-    })
+def _valid_hours(entry: ChunkRange, resolution: float) -> tuple[int, int]:
+    first = int(round(entry.start / resolution))
+    return first, first + entry.time_len - 1
 
 
-# ---------------------------------------------------------------------------
-# Chunk processing
-# ---------------------------------------------------------------------------
+def plan_files(
+    indices: dict[str, ChunkIndex], batches: Iterable[tuple[Located, Units]], max_requests: float,
+) -> list[FileNeed]:
+    """Every file the units read, in time order. Files that at most
+    `max_requests` blocks need (for a year; less for shorter files) come with
+    the grid cells to request."""
+    cells, spans = [], []  # (lat, lon) and (block id, first, last) of every cell of every unit
+    for obs, units in batches:
+        unit = np.repeat(np.arange(len(units)), units.end - units.start)
+        pairs = np.unique(unit * 10_000 + obs.lon)
+        unit, lon = pairs // 10_000, pairs % 10_000
+        cells.append(np.column_stack([units.lat[unit], lon]))
+        spans.append(np.column_stack([units.lat[unit] * 10_000 + units.block[unit], units.first[unit], units.last[unit]]))
+    if not cells:
+        return []
+    cell, span = np.concatenate(cells), np.concatenate(spans)
+    needs = []
+    for var, index in indices.items():
+        for entry in index.ranges:
+            first, last = _valid_hours(entry, index.resolution)
+            used = (span[:, 1] <= last) & (span[:, 2] >= first)
+            requests = len(np.unique(span[used, 0]))
+            if not requests:
+                continue
+            sparse = requests <= max_requests * min(1.0, (entry.file_offset + entry.time_len) / 8760)
+            needs.append(FileNeed(var, entry, {(la, lo) for la, lo in np.unique(cell[used], axis=0).tolist()} if sparse else None))
+    return needs
 
-# TailBuffer: {(lat_idx, lon_idx): last max_window_steps of series}
-TailBuffer = dict[tuple[int, int], np.ndarray]
+
+def fetch_file(need: FileNeed, model: str, cache_dir: str, memory: dict | None = None) -> None:
+    if need.cells is None:
+        _download_chunk(need.entry, model, need.variable, cache_dir)
+    else:
+        fetch_source_cells(need.entry, model, need.variable, need.cells, CellStore(cache_dir, memory))
 
 
-def process_chunk(
-    chunk_entry: ChunkRange,
-    worklist_slice: pa.Table,
-    tail_buffer: TailBuffer,
-    model: str,
-    variable: str,
-    steps: dict[int, int],
-    agg_mode: str,
-    cache_dir: str,
-    range_request: bool = False,
-    raw_cache: dict | None = None,
-) -> tuple[dict[str, dict[str, list[tuple[np.ndarray, np.ndarray]]]], TailBuffer]:
-    """Download, process, and delete one .om chunk.
+class CellUnavailableError(Exception):
+    """A grid cell couldn't be read; its observations stay null."""
 
-    For each active grid cell:
-      1. Read the cell's full time series from the .om file.
-      2. If the cell has a tail from the previous chunk, prepend it so
-         windows spanning the chunk boundary are computed correctly.
-      3. Run window_stats_batch to get sums and counts.
-      4. Save the last max_window_steps values to new_tail for the next chunk.
-      5. Delete the downloaded file on exit.
 
-    Args:
-        chunk_entry:    Metadata for the chunk to process.
-        worklist_slice: Observations assigned to this chunk (from map_to_worklist).
-        tail_buffer:    {(lat_idx, lon_idx): tail_array} from the previous chunk.
-        model, variable: Identifies the ERA5 dataset.
-        steps:          {window_hours: window_steps} from window_steps().
-        agg_mode:       "sum" or "avg".
-        cache_dir:      Directory for temporary .om downloads.
+class SeriesReader:
+    """Continuous hourly series over all files of a layer's variables, once
+    fetch_file has been through the plan."""
 
-    Returns:
-        (updates, new_tail_buffer)
-        updates: {taxon_path: {column: [(row_ids, values)]}}
-        new_tail_buffer: tails from this chunk (pass to the next call).
-    """
-    max_window_steps = max(steps.values()) if steps else 0
+    def __init__(
+        self, indices: dict[str, ChunkIndex], needs: Iterable[FileNeed], model: str, cache_dir: str,
+        memory: dict | None = None,
+    ) -> None:
+        self._model, self._store, self._cache_dir = model, CellStore(cache_dir, memory), cache_dir
+        self._whole = {need.key: need.cells is None for need in needs}
+        self._files = {
+            var: [(entry, *_valid_hours(entry, index.resolution)) for entry in index.ranges]
+            for var, index in indices.items()
+        }
+        self._open: dict[FileKey, Any] = {}
 
-    sources = _Sources(
-        [SourceFile(variable, chunk_entry)],
-        model, cache_dir, zip(worklist_slice["lat_idx"].to_pylist(), worklist_slice["lon_idx"].to_pylist()),
-        range_request, raw_cache,
-    )
-    ny, nx, _ = sources.shape
+    def _source(self, var: str, entry: ChunkRange):
+        key = (var, entry.source, entry.chunk_num)
+        source = self._open.get(key)
+        if source is None:
+            if self._whole.get(key):
+                source = OmFileReader(str(_download_chunk(entry, self._model, var, self._cache_dir)))
+            else:
+                source = self._store.load(cell_file_name(entry, self._model, var))[1]
+            self._open[key] = source
+        return source
 
-    data = worklist_slice.to_pydict()
-    lat = np.asarray(data["lat_idx"], dtype=np.int32)
-    lon = np.asarray(data["lon_idx"], dtype=np.int32)
-    time_idx = np.asarray(data["time_idx"], dtype=np.int32)
-    taxon_path = np.asarray(data["taxon_path"])
-    row_idx = np.asarray(data["row_idx"], dtype=np.int64)
-    obs_elev = np.asarray(
-        data.get("elevation", np.full(len(lat), np.nan)), dtype=np.float64
-    )
+    def read(self, var: str, lat: int, lons: np.ndarray, first: int, last: int) -> np.ndarray:
+        """(lons, hours) from `first` to `last` hour, NaN where there is no data."""
+        out = np.full((len(lons), last - first + 1), np.nan, dtype=np.float32)
+        for entry, file_first, file_last in self._files[var]:
+            a, b = max(first, file_first), min(last, file_last)
+            if a > b:
+                continue
+            source = self._source(var, entry)
+            steps = slice(a - file_first + entry.file_offset, b - file_first + entry.file_offset + 1)
+            to = slice(a - first, b - first + 1)
+            if isinstance(source, dict):
+                for i, lon in enumerate(lons.tolist()):
+                    series = source.get((lat, lon))
+                    if series is None:
+                        raise CellUnavailableError(f"{var} {entry.source}_{entry.chunk_num} cell {lat},{lon}")
+                    out[i, to] = series[steps]
+            else:
+                base = int(lons[0])
+                out[:, to] = np.asarray(source[lat, base:int(lons[-1]) + 1, steps]).reshape(-1, b - a + 1)[lons - base]
+        return out
 
-    # Re-clamp grid indices to actual file dimensions
-    lat = np.clip(lat, 0, ny - 1)
-    lon = np.clip(lon, 0, nx - 1)
 
-    # Elevation correction: compute per-observation offset upfront.
-    # No-op when obs_elev is all-NaN (e.g. upload path).
-    do_elev = variable in ELEVATION_CORRECTABLE_VARS
-    elev_correction: np.ndarray | None = None
-    if do_elev and np.isfinite(obs_elev).any():
-        model_elev = _read_model_elevation(model, lat, lon)
-        raw_corr = (model_elev - obs_elev) * _LAPSE_RATE
-        elev_correction = np.where(np.isfinite(raw_corr), raw_corr, 0.0)
+def _elevation_offsets(layer: TemporalLayer, obs: Located) -> np.ndarray:
+    """°C to add to the grid's temperature for each observation; 0 where unknown."""
+    if not np.isfinite(obs.elevation).any():
+        return np.zeros(len(obs))
+    offset = (_read_model_elevation(layer.model, obs.lat, obs.lon) - obs.elevation) * _LAPSE_RATE
+    return np.where(np.isfinite(offset), offset, 0.0)
 
-    # Sort by (lat, lon) to process one grid cell at a time
-    order = np.lexsort((lon, lat))
-    lat = lat[order]
-    lon = lon[order]
-    time_idx = time_idx[order]
-    taxon_path = taxon_path[order]
-    row_idx = row_idx[order]
-    if elev_correction is not None:
-        elev_correction = elev_correction[order]
 
-    change = np.empty(len(lat), dtype=bool)
-    change[0] = True
-    change[1:] = (lat[1:] != lat[:-1]) | (lon[1:] != lon[:-1])
-    group_starts = np.flatnonzero(change)
-    group_ends = np.append(group_starts[1:], len(lat))
+def _means(series: np.ndarray, at: np.ndarray, steps: dict[int, int], total: bool = False) -> np.ndarray:
+    """(observations, windows) mean or total, NaN where too many hours are missing."""
+    sums, counts = window_stats_batch(series, at, steps)
+    out = np.full((len(at), len(steps)), np.nan)
+    for w, (hours, length) in enumerate(steps.items()):
+        enough = counts[hours] >= length * _MIN_COVERAGE
+        out[enough, w] = sums[hours][enough] / (1 if total else counts[hours][enough])
+    return out
 
-    updates: dict[str, dict[str, list[tuple[np.ndarray, np.ndarray]]]] = {}
-    new_tail: TailBuffer = {}
 
-    for s, e in zip(group_starts, group_ends):
-        li = int(lat[s])
-        lo = int(lon[s])
+def _cell_values(
+    layer: TemporalLayer, series: dict[str, np.ndarray], at: np.ndarray, at_accum: np.ndarray,
+    offset: np.ndarray, steps: dict[int, int], resolution: float,
+) -> np.ndarray:
+    """Values of one grid cell's observations. at: their positions in the series."""
+    if layer.id in ("wind_speed_10m", "wind_direction_10m"):
+        u, v = (series[var] for var in layer.sources)
+        if layer.id == "wind_speed_10m":
+            return _means(np.hypot(u, v), at, steps)
+        gap = np.isnan(u) | np.isnan(v)
+        u, v = (_means(np.where(gap, np.nan, x), at, steps) for x in (u, v))
+        return np.degrees(np.arctan2(-u, -v)) % 360.0
 
-        series_by_var = sources.read(li, lo)
-        if series_by_var is None:
+    if not layer.sources:
+        accumulated = layer.accumulated
+        out = _means(series[layer.id], at_accum if accumulated else at, steps, total=layer.agg == "sum")
+        return out + offset[:, None] if layer.id in ELEVATION_CORRECTABLE_VARS else out
+
+    # Not linear in temperature, so one series per elevation step
+    out = np.full((len(at), len(steps)), np.nan)
+    offset = np.round(offset / _ELEVATION_STEP) * _ELEVATION_STEP
+    reach = max(steps.values())
+    for step in np.unique(offset):
+        which = np.flatnonzero(offset == step)
+        lo = max(0, int(at[which].min()) - reach + 1)
+        hi = int(max(at[which].max(), at_accum[which].max())) + 1
+        part = {var: s[lo:hi] for var, s in series.items()}
+        now, now_accum = at[which] - lo, at_accum[which] - lo
+        temperature = part["temperature_2m"] + step
+        if layer.id == "vapor_pressure_deficit":
+            out[which] = _means(vpd_kpa(temperature, part["dew_point_2m"] + step), now, steps)
             continue
-        series = series_by_var[0]
-
-        # Save tail from current chunk for next chunk's boundary handling
-        if max_window_steps > 0:
-            new_tail[(li, lo)] = series[-max_window_steps:].copy()
-
-        # Prepend previous chunk's tail if observations near chunk start
-        time_slice = time_idx[s:e]
-        prev_tail = tail_buffer.get((li, lo))
-        prev_len = 0
-
-        if prev_tail is not None and max_window_steps > 1:
-            min_t = int(time_slice.min())
-            need = (max_window_steps - 1) - min_t
-            if need > 0:
-                prev_len = min(int(need), len(prev_tail))
-                series = np.concatenate([prev_tail[-prev_len:], series])
-
-        # Narrow the series slice to only what the windows need
-        min_t = int(time_slice.min())
-        max_t = int(time_slice.max())
-        slice_start = max(0, (min_t + prev_len) - (max_window_steps - 1))
-        slice_end = min(series.size - 1, max_t + prev_len)
-        series_slice = series[slice_start : slice_end + 1]
-        local_time = np.clip(
-            (time_slice + prev_len) - slice_start, 0, series_slice.size - 1
-        )
-
-        # Observations past the last valid timestep are in the ERA5 lag zone.
-        # Leave them null so the next enrich run picks them up once ERA5 catches up.
-        lag_keep: np.ndarray | None = None
-        if series_slice.size > 0 and not np.isfinite(series_slice[-1]):
-            finite_in_slice = np.flatnonzero(np.isfinite(series_slice))
-            if finite_in_slice.size == 0:
-                continue
-            last_valid = int(finite_in_slice[-1])
-            raw_local = (time_slice + prev_len) - slice_start
-            lag_keep = np.flatnonzero(raw_local <= last_valid)
-            if lag_keep.size == 0:
-                continue
-            local_time = local_time[lag_keep]
-
-        window_sums, window_counts = window_stats_batch(series_slice, local_time, steps)
-
-        paths_slice = taxon_path[s:e]
-        rows_slice = row_idx[s:e]
-        corr_slice = elev_correction[s:e] if elev_correction is not None else None
-        if lag_keep is not None:
-            paths_slice = paths_slice[lag_keep]
-            rows_slice = rows_slice[lag_keep]
-            if corr_slice is not None:
-                corr_slice = corr_slice[lag_keep]
-        pre_era5 = chunk_entry.start < _ERA5_MIN_TS
-        for tpath in np.unique(paths_slice):
-            mask = paths_slice == tpath
-            row_ids = rows_slice[mask]
-            for hours, sums in window_sums.items():
-                cnts = window_counts[hours]
-                if agg_mode == "sum":
-                    values = np.where(cnts > 0, sums, np.nan)
-                else:
-                    values = np.full_like(sums, np.nan, dtype=np.float64)
-                    np.divide(sums, cnts, out=values, where=cnts > 0)
-                    if corr_slice is not None:
-                        values = values + corr_slice
-                v = values[mask]
-                r = row_ids
-                if not pre_era5:
-                    # For modern data, NaN means no coverage yet (e.g. S3 gap).
-                    # Leave null so the row is retried when data becomes available.
-                    finite = np.isfinite(v)
-                    if not finite.any():
-                        continue
-                    r, v = r[finite], v[finite]
-                col = f"{variable}_{agg_mode}_{hours}h"
-                updates.setdefault(str(tpath), {}).setdefault(col, []).append((r, v))
-
-    return updates, new_tail
+        cloud, precip, snow = (part[v] for v in ("cloud_cover", "precipitation", "snowfall_water_equivalent"))
+        codes = weather_code_array(cloud, precip, snow, resolution, temp=temperature)
+        # In the last hour, use the accumulated values that cover the time.
+        latest = weather_code_array(cloud[now], precip[now_accum], snow[now_accum], resolution, temp=temperature[now])
+        out[which] = _modes(codes, now, latest, steps)
+    return out
 
 
-def process_chunk_mode(
-    chunk_entry: ChunkRange,
-    worklist_slice: pa.Table,
-    tail_buffer: TailBuffer,
-    model: str,
-    source_variables: list[str],
-    col_prefix: str,
-    steps: dict[int, int],
-    resolution: float,
-    cache_dir: str,
-    secondary_indices: dict[str, ChunkIndex] | None = None,
-    range_request: bool = False,
-    raw_cache: dict | None = None,
-    source_accumulated: list[bool] | None = None,
-) -> tuple[dict[str, dict[str, list[tuple[np.ndarray, np.ndarray]]]], TailBuffer]:
-    """Download multiple .om files, derive a per-timestep series, apply sliding-window mode.
+def _modes(codes: np.ndarray, at: np.ndarray, latest: np.ndarray, steps: dict[int, int]) -> np.ndarray:
+    """Most frequent code per window (the lowest of equals), with `latest` in
+    place of the last hour's."""
+    known = np.unique(np.concatenate([codes[np.isfinite(codes)], latest[np.isfinite(latest)]]))
+    out = np.full((len(at), len(steps)), np.nan)
+    if not len(known):
+        return out
+    counts = np.empty((len(steps), len(at), len(known)), dtype=np.int32)
+    for k, code in enumerate(known):
+        upto = np.concatenate([[0], np.cumsum(codes == code, dtype=np.int32)])
+        for w, length in enumerate(steps.values()):
+            counts[w, :, k] = upto[at] - upto[np.maximum(at - length + 1, 0)] + (latest == code)
+    for w, length in enumerate(steps.values()):
+        enough = counts[w].sum(axis=1) >= length * _MIN_COVERAGE
+        out[enough, w] = known[counts[w].argmax(axis=1)][enough]
+    return out
 
-    Downloads one chunk file per source variable, computes weather_code_array
-    per timestep, then applies _window_mode_batch for each window size.
-    Columns are written as {col_prefix}_mode_{W}h.
-    """
-    max_window_steps = max(steps.values()) if steps else 0
 
-    _sv = source_variables
-    _cloud_idx  = _sv.index("cloud_cover")
-    _precip_idx = _sv.index("precipitation")
-    _snow_idx   = _sv.index("snowfall_water_equivalent")
-
-    sources = _Sources(
-        source_files(chunk_entry, source_variables, secondary_indices, resolution),
-        model, cache_dir, zip(worklist_slice["lat_idx"].to_pylist(), worklist_slice["lon_idx"].to_pylist()),
-        range_request, raw_cache,
-    )
-    ny, nx, _ = sources.shape
-
-    data = worklist_slice.to_pydict()
-    lat = np.asarray(data["lat_idx"], dtype=np.int32)
-    lon = np.asarray(data["lon_idx"], dtype=np.int32)
-    time_idx = np.asarray(data["time_idx"], dtype=np.int32)
-    time_idx_accum = np.asarray(data["time_idx_accum"], dtype=np.int32)
-    taxon_path = np.asarray(data["taxon_path"])
-    row_idx = np.asarray(data["row_idx"], dtype=np.int64)
-    obs_elev = np.asarray(
-        data.get("elevation", np.full(len(lat), np.nan)), dtype=np.float64
-    )
-
-    lat = np.clip(lat, 0, ny - 1)
-    lon = np.clip(lon, 0, nx - 1)
-
-    # Per-observation temperature correction (no-op until DEM pipeline populates elevation).
-    temp_var_idx = next(
-        (i for i, v in enumerate(source_variables) if v in ELEVATION_CORRECTABLE_VARS), None
-    )
-    elev_correction: np.ndarray | None = None
-    if temp_var_idx is not None and np.isfinite(obs_elev).any():
-        model_elev = _read_model_elevation(model, lat, lon)
-        raw_corr = (model_elev - obs_elev) * _LAPSE_RATE
-        elev_correction = np.where(np.isfinite(raw_corr), raw_corr, 0.0)
-
-    order = np.lexsort((lon, lat))
-    lat, lon = lat[order], lon[order]
-    time_idx = time_idx[order]
-    time_idx_accum = time_idx_accum[order]
-    taxon_path, row_idx = taxon_path[order], row_idx[order]
-    if elev_correction is not None:
-        elev_correction = elev_correction[order]
-
-    change = np.empty(len(lat), dtype=bool)
-    change[0] = True
-    change[1:] = (lat[1:] != lat[:-1]) | (lon[1:] != lon[:-1])
-    group_starts = np.flatnonzero(change)
-    group_ends = np.append(group_starts[1:], len(lat))
-
-    updates: dict[str, dict[str, list[tuple[np.ndarray, np.ndarray]]]] = {}
-    new_tail: TailBuffer = {}
-
-    for s, e in zip(group_starts, group_ends):
-        li, lo = int(lat[s]), int(lon[s])
-
-        raw = sources.read(li, lo)
-        if raw is None:
+def window_values(
+    layer: TemporalLayer, obs: Located, units: Units, reader: SeriesReader,
+    steps: dict[int, int], resolution: float, latest_end: float,
+) -> dict[str, list[tuple[np.ndarray, np.ndarray]]]:
+    """{column: [(rows, values)]}, NaN where there is no data. Rows that should
+    be tried again later are left out."""
+    values = np.full((len(obs), len(steps)), np.nan)
+    done = np.zeros(len(obs), dtype=bool)
+    offsets = _elevation_offsets(layer, obs)
+    unread, error = 0, None
+    for start, end, lat, first, last in zip(*(getattr(units, f).tolist() for f in ("start", "end", "lat", "first", "last"))):
+        lons, cell = np.unique(obs.lon[start:end], return_inverse=True)
+        try:
+            series = {var: reader.read(var, lat, lons, first, last) for var in layer_variables(layer)}
+        except CellUnavailableError as exc:
+            unread, error = unread + end - start, exc
             continue
-        primary_len = len(raw[0])
-
-        # Pass temperature to weather_code_array, applying the median
-        # elevation correction for the cell.  Median is used because
-        # observations within a 0.25° cell may span different elevations.
-        temp_arr: np.ndarray | None = raw[temp_var_idx] if temp_var_idx is not None else None
-        if temp_arr is not None and elev_correction is not None:
-            cell_offset = float(np.median(elev_correction[s:e]))
-            temp_arr = temp_arr + cell_offset
-
-        derived = weather_code_array(raw[_cloud_idx], raw[_precip_idx], raw[_snow_idx], resolution, temp=temp_arr)
-
-        if max_window_steps > 0:
-            new_tail[(li, lo)] = derived[-max_window_steps:].copy()
-
-        time_slice = time_idx[s:e]
-        time_slice_accum = time_idx_accum[s:e]
-        prev_tail = tail_buffer.get((li, lo))
-        prev_len = 0
-        if prev_tail is not None and max_window_steps > 1:
-            min_t = int(time_slice.min())
-            need = (max_window_steps - 1) - min_t
-            if need > 0:
-                prev_len = min(int(need), len(prev_tail))
-                derived = np.concatenate([prev_tail[-prev_len:], derived])
-
-        min_t = int(time_slice.min())
-        max_t = int(time_slice.max())
-        slice_start = max(0, (min_t + prev_len) - (max_window_steps - 1))
-        slice_end = min(derived.size - 1, max_t + prev_len)
-        series_slice = derived[slice_start : slice_end + 1]
-        local_time = np.clip(
-            (time_slice + prev_len) - slice_start, 0, series_slice.size - 1
-        )
-
-        # For observations where instant and accumulated snaps disagree, patch the
-        # center code in series_slice to use per-source correct indices: round for
-        # instantaneous sources (cloud, temp), ceil for accumulated (precip, snow).
-        if source_accumulated and any(source_accumulated):
-            snap_diff = time_slice != time_slice_accum
-            if snap_diff.any():
-                series_slice = series_slice.copy()
-                seen_inst_t: set[int] = set()
-                for obs_i in np.flatnonzero(snap_diff):
-                    inst_t = int(time_slice[obs_i])
-                    if inst_t in seen_inst_t:
-                        continue
-                    seen_inst_t.add(inst_t)
-                    accum_t = int(time_slice_accum[obs_i])
-                    pos = (inst_t + prev_len) - slice_start
-                    if not (0 <= pos < len(series_slice)):
-                        continue
-                    corrected = [
-                        raw[r_i][min(accum_t if is_acc else inst_t, primary_len - 1)]
-                        for r_i, is_acc in enumerate(source_accumulated)
-                    ]
-                    ct = (
-                        temp_arr[min(inst_t, primary_len - 1)]
-                        if temp_arr is not None else None
-                    )
-                    series_slice[pos] = weather_code_simple(
-                        corrected[_cloud_idx],
-                        corrected[_precip_idx],
-                        corrected[_snow_idx],
-                        resolution,
-                        temperature_2m=ct,
-                    )
-
-        if series_slice.size > 0 and not np.isfinite(series_slice[-1]):
-            finite_in_slice = np.flatnonzero(np.isfinite(series_slice))
-            if finite_in_slice.size == 0:
-                continue
-            last_valid = int(finite_in_slice[-1])
-            local_time = np.minimum(local_time, last_valid)
-
-        window_modes = _window_mode_batch(series_slice, local_time, steps)
-
-        paths_slice = taxon_path[s:e]
-        rows_slice = row_idx[s:e]
-        for tpath in np.unique(paths_slice):
-            mask = paths_slice == tpath
-            rids = rows_slice[mask]
-            for hours, modes in window_modes.items():
-                col = f"{col_prefix}_mode_{hours}h"
-                updates.setdefault(str(tpath), {}).setdefault(col, []).append(
-                    (rids, modes[mask])
-                )
-
-    return updates, new_tail
+        done[start:end] = True
+        for i in range(len(lons)):
+            which = start + np.flatnonzero(cell == i)
+            values[which] = _cell_values(
+                layer, {var: s[i] for var, s in series.items()},
+                obs.hour[which] - first, obs.hour_accum[which] - first, offsets[which], steps, resolution,
+            )
+    if unread:
+        print(f"[cells] {layer.id}: {unread} observations left for the next run, e.g. {error}")
+    # Recent hours that have no data yet also make the longer windows premature.
+    recent = obs.time > latest_end - _FINAL_AFTER_S
+    waiting = recent & np.isnan(values[:, int(np.argmin(list(steps.values())))])
+    out: dict[str, list[tuple[np.ndarray, np.ndarray]]] = {}
+    for w, hours in enumerate(steps):
+        keep = done & ~waiting & ~(recent & np.isnan(values[:, w]))
+        if keep.any():
+            out[f"{layer.id}_{layer.agg}_{hours}h"] = [(obs.row[keep], values[keep, w].astype(np.float32))]
+    return out
 
 
-def process_chunk_vpd(
-    chunk_entry: ChunkRange,
-    worklist_slice: pa.Table,
-    tail_buffer: TailBuffer,
-    model: str,
-    source_variables: list[str],
-    col_prefix: str,
-    steps: dict[int, int],
-    resolution: float,
-    cache_dir: str,
-    secondary_indices: dict[str, ChunkIndex] | None = None,
-    range_request: bool = False,
-    raw_cache: dict | None = None,
-) -> tuple[dict[str, dict[str, list[tuple[np.ndarray, np.ndarray]]]], TailBuffer]:
-    """Derive VPD per-timestep from temperature_2m and dew_point_2m, then avg over windows.
+# Reading and computing keep one CPU busy, and threads would only wait for each
+# other (the .om reader holds Python's lock), so enrich_temporal spreads a layer
+# over processes.
+_worker: dict[str, Any] = {}
 
-    source_variables must be ['temperature_2m', 'dew_point_2m'] (in that order).
-    Secondary sources use time-range lookup via secondary_indices, same as process_chunk_mode.
-    """
-    max_window_steps = max(steps.values()) if steps else 0
 
-    sources = _Sources(
-        source_files(chunk_entry, source_variables, secondary_indices, resolution),
-        model, cache_dir, zip(worklist_slice["lat_idx"].to_pylist(), worklist_slice["lon_idx"].to_pylist()),
-        range_request, raw_cache,
-    )
-    ny, nx, _ = sources.shape
-
-    data = worklist_slice.to_pydict()
-    lat = np.asarray(data["lat_idx"], dtype=np.int32)
-    lon = np.asarray(data["lon_idx"], dtype=np.int32)
-    time_idx = np.asarray(data["time_idx"], dtype=np.int32)
-    taxon_path = np.asarray(data["taxon_path"])
-    row_idx = np.asarray(data["row_idx"], dtype=np.int64)
-    obs_elev = np.asarray(
-        data.get("elevation", np.full(len(lat), np.nan)), dtype=np.float64
+def start_worker(layer: TemporalLayer, indices: dict[str, ChunkIndex], needs: list[FileNeed], cache_dir: str) -> None:
+    index = indices[layer_variables(layer)[0]]
+    _worker.update(
+        layer=layer, resolution=index.resolution, latest_end=index.latest_end_time,
+        steps=window_steps(index.resolution, tuple(layer.windows)),
+        reader=SeriesReader(indices, needs, layer.model, cache_dir),
     )
 
-    lat = np.clip(lat, 0, ny - 1)
-    lon = np.clip(lon, 0, nx - 1)
 
-    elev_correction: np.ndarray | None = None
-    if np.isfinite(obs_elev).any():
-        model_elev = _read_model_elevation(model, lat, lon)
-        raw_corr = (model_elev - obs_elev) * _LAPSE_RATE
-        elev_correction = np.where(np.isfinite(raw_corr), raw_corr, 0.0)
-
-    order = np.lexsort((lon, lat))
-    lat, lon = lat[order], lon[order]
-    time_idx = time_idx[order]
-    taxon_path, row_idx = taxon_path[order], row_idx[order]
-    if elev_correction is not None:
-        elev_correction = elev_correction[order]
-
-    change = np.empty(len(lat), dtype=bool)
-    change[0] = True
-    change[1:] = (lat[1:] != lat[:-1]) | (lon[1:] != lon[:-1])
-    group_starts = np.flatnonzero(change)
-    group_ends = np.append(group_starts[1:], len(lat))
-
-    updates: dict[str, dict[str, list[tuple[np.ndarray, np.ndarray]]]] = {}
-    new_tail: TailBuffer = {}
-
-    for s, e in zip(group_starts, group_ends):
-        li, lo = int(lat[s]), int(lon[s])
-
-        raw = sources.read(li, lo)
-        if raw is None:
-            continue
-
-        temp_arr = raw[0].copy()
-        dew_arr = raw[1].copy() if len(raw) > 1 else np.full(len(temp_arr), np.nan)
-        if elev_correction is not None:
-            cell_offset = float(np.median(elev_correction[s:e]))
-            temp_arr += cell_offset
-            dew_arr += cell_offset
-
-        derived = vpd_kpa(temp_arr, dew_arr)
-
-        if max_window_steps > 0:
-            new_tail[(li, lo)] = derived[-max_window_steps:].copy()
-
-        time_slice = time_idx[s:e]
-        prev_tail = tail_buffer.get((li, lo))
-        prev_len = 0
-        if prev_tail is not None and max_window_steps > 1:
-            min_t = int(time_slice.min())
-            need = (max_window_steps - 1) - min_t
-            if need > 0:
-                prev_len = min(int(need), len(prev_tail))
-                derived = np.concatenate([prev_tail[-prev_len:], derived])
-
-        min_t = int(time_slice.min())
-        max_t = int(time_slice.max())
-        slice_start = max(0, (min_t + prev_len) - (max_window_steps - 1))
-        slice_end = min(derived.size - 1, max_t + prev_len)
-        series_slice = derived[slice_start : slice_end + 1]
-        local_time = np.clip(
-            (time_slice + prev_len) - slice_start, 0, series_slice.size - 1
-        )
-
-        lag_keep_vpd: np.ndarray | None = None
-        if series_slice.size > 0 and not np.isfinite(series_slice[-1]):
-            finite_in_slice = np.flatnonzero(np.isfinite(series_slice))
-            if finite_in_slice.size == 0:
-                continue
-            last_valid = int(finite_in_slice[-1])
-            raw_local = (time_slice + prev_len) - slice_start
-            lag_keep_vpd = np.flatnonzero(raw_local <= last_valid)
-            if lag_keep_vpd.size == 0:
-                continue
-            local_time = local_time[lag_keep_vpd]
-
-        window_sums, window_counts = window_stats_batch(series_slice, local_time, steps)
-
-        paths_slice = taxon_path[s:e]
-        rows_slice = row_idx[s:e]
-        if lag_keep_vpd is not None:
-            paths_slice = paths_slice[lag_keep_vpd]
-            rows_slice = rows_slice[lag_keep_vpd]
-        for tpath in np.unique(paths_slice):
-            mask = paths_slice == tpath
-            rids = rows_slice[mask]
-            for hours, sums in window_sums.items():
-                cnts = window_counts[hours]
-                values = np.where(cnts > 0, sums / np.where(cnts > 0, cnts, 1), np.nan)
-                col = f"{col_prefix}_avg_{hours}h"
-                updates.setdefault(str(tpath), {}).setdefault(col, []).append(
-                    (rids, values[mask])
-                )
-
-    return updates, new_tail
-
-
-def process_chunk_wind(
-    chunk_entry: ChunkRange,
-    worklist_slice: pa.Table,
-    tail_buffer: TailBuffer,
-    model: str,
-    source_variables: list[str],
-    col_prefix: str,
-    steps: dict[int, int],
-    resolution: float,
-    cache_dir: str,
-    secondary_indices: dict[str, ChunkIndex] | None = None,
-    range_request: bool = False,
-    raw_cache: dict | None = None,
-) -> tuple[dict[str, dict[str, list[tuple[np.ndarray, np.ndarray]]]], TailBuffer]:
-    """Derive wind speed or direction per-timestep from u/v components, then avg over windows.
-
-    source_variables must be ['wind_u_component_10m', 'wind_v_component_10m'].
-    col_prefix == 'wind_speed_10m'    → sqrt(u²+v²) averaged over each window.
-    col_prefix == 'wind_direction_10m' → vector-mean direction via atan2(-u_sum, -v_sum).
-    """
-    max_window_steps = max(steps.values()) if steps else 0
-    is_direction = col_prefix == "wind_direction_10m"
-
-    sources = _Sources(
-        source_files(chunk_entry, source_variables, secondary_indices, resolution),
-        model, cache_dir, zip(worklist_slice["lat_idx"].to_pylist(), worklist_slice["lon_idx"].to_pylist()),
-        range_request, raw_cache,
-    )
-    ny, nx, _ = sources.shape
-
-    data = worklist_slice.to_pydict()
-    lat = np.asarray(data["lat_idx"], dtype=np.int32)
-    lon = np.asarray(data["lon_idx"], dtype=np.int32)
-    time_idx = np.asarray(data["time_idx"], dtype=np.int32)
-    taxon_path = np.asarray(data["taxon_path"])
-    row_idx = np.asarray(data["row_idx"], dtype=np.int64)
-
-    lat = np.clip(lat, 0, ny - 1)
-    lon = np.clip(lon, 0, nx - 1)
-
-    order = np.lexsort((lon, lat))
-    lat, lon = lat[order], lon[order]
-    time_idx = time_idx[order]
-    taxon_path, row_idx = taxon_path[order], row_idx[order]
-
-    change = np.empty(len(lat), dtype=bool)
-    change[0] = True
-    change[1:] = (lat[1:] != lat[:-1]) | (lon[1:] != lon[:-1])
-    group_starts = np.flatnonzero(change)
-    group_ends = np.append(group_starts[1:], len(lat))
-
-    updates: dict[str, dict[str, list[tuple[np.ndarray, np.ndarray]]]] = {}
-    new_tail: TailBuffer = {}
-
-    for s, e in zip(group_starts, group_ends):
-        li, lo = int(lat[s]), int(lon[s])
-
-        raw = sources.read(li, lo)
-        if raw is None:
-            continue
-        u_arr, v_arr = raw
-
-        if is_direction:
-            derived_u = u_arr
-            derived_v = v_arr
-            tail_u = derived_u[-max_window_steps:].copy() if max_window_steps > 0 else np.empty(0)
-            tail_v = derived_v[-max_window_steps:].copy() if max_window_steps > 0 else np.empty(0)
-            new_tail[(li, lo)] = np.stack([tail_u, tail_v])
-        else:
-            derived = np.sqrt(u_arr ** 2 + v_arr ** 2)
-            if max_window_steps > 0:
-                new_tail[(li, lo)] = derived[-max_window_steps:].copy()
-
-        time_slice = time_idx[s:e]
-        prev_tail = tail_buffer.get((li, lo))
-        prev_len = 0
-
-        if is_direction:
-            if prev_tail is not None and max_window_steps > 1:
-                min_t = int(time_slice.min())
-                need = (max_window_steps - 1) - min_t
-                if need > 0:
-                    prev_len = min(int(need), prev_tail.shape[1] if prev_tail.ndim == 2 else 0)
-                    if prev_len > 0:
-                        derived_u = np.concatenate([prev_tail[0, -prev_len:], derived_u])
-                        derived_v = np.concatenate([prev_tail[1, -prev_len:], derived_v])
-
-            min_t = int(time_slice.min())
-            max_t = int(time_slice.max())
-            slice_start = max(0, (min_t + prev_len) - (max_window_steps - 1))
-            slice_end = min(derived_u.size - 1, max_t + prev_len)
-            u_slice = derived_u[slice_start:slice_end + 1]
-            v_slice = derived_v[slice_start:slice_end + 1]
-            local_time = np.clip((time_slice + prev_len) - slice_start, 0, u_slice.size - 1)
-
-            u_sums, u_counts = window_stats_batch(u_slice, local_time, steps)
-            v_sums, _ = window_stats_batch(v_slice, local_time, steps)
-
-            for tpath in np.unique(taxon_path[s:e]):
-                mask = taxon_path[s:e] == tpath
-                rids = row_idx[s:e][mask]
-                for hours in steps:
-                    cnts = u_counts[hours]
-                    valid = cnts > 0
-                    u_mean = np.where(valid, u_sums[hours] / np.where(valid, cnts, 1), np.nan)
-                    v_mean = np.where(valid, v_sums[hours] / np.where(valid, cnts, 1), np.nan)
-                    direction = np.degrees(np.arctan2(-u_mean, -v_mean)) % 360.0
-                    values = np.where(valid, direction, np.nan)
-                    col = f"{col_prefix}_avg_{hours}h"
-                    updates.setdefault(str(tpath), {}).setdefault(col, []).append(
-                        (rids, values[mask])
-                    )
-        else:
-            if prev_tail is not None and max_window_steps > 1:
-                min_t = int(time_slice.min())
-                need = (max_window_steps - 1) - min_t
-                if need > 0:
-                    prev_len = min(int(need), len(prev_tail))
-                    derived = np.concatenate([prev_tail[-prev_len:], derived])
-
-            min_t = int(time_slice.min())
-            max_t = int(time_slice.max())
-            slice_start = max(0, (min_t + prev_len) - (max_window_steps - 1))
-            slice_end = min(derived.size - 1, max_t + prev_len)
-            series_slice = derived[slice_start:slice_end + 1]
-            local_time = np.clip((time_slice + prev_len) - slice_start, 0, series_slice.size - 1)
-
-            window_sums, window_counts = window_stats_batch(series_slice, local_time, steps)
-
-            for tpath in np.unique(taxon_path[s:e]):
-                mask = taxon_path[s:e] == tpath
-                rids = row_idx[s:e][mask]
-                for hours, sums in window_sums.items():
-                    cnts = window_counts[hours]
-                    values = np.where(cnts > 0, sums / np.where(cnts > 0, cnts, 1), np.nan)
-                    col = f"{col_prefix}_avg_{hours}h"
-                    updates.setdefault(str(tpath), {}).setdefault(col, []).append(
-                        (rids, values[mask])
-                    )
-
-    return updates, new_tail
+def run_worker(obs: Located) -> dict[str, list[tuple[np.ndarray, np.ndarray]]]:
+    units = split_units(obs, max(_worker["steps"].values()))
+    return window_values(units=units, obs=obs, **_worker)
 
 
 # ---------------------------------------------------------------------------
@@ -2282,7 +1744,7 @@ def stage_updates(updates: Updates) -> None:
         rows = np.unique(np.concatenate(pairs)).astype(np.int64)
         table = {_ROW_COL: pa.array(rows)}
         for column, pairs in columns.items():
-            values, computed = np.zeros(len(rows)), np.zeros(len(rows), dtype=bool)
+            values, computed = np.zeros(len(rows), dtype=np.float32), np.zeros(len(rows), dtype=bool)
             for ids, vals in pairs:
                 at = np.searchsorted(rows, ids)
                 values[at], computed[at] = vals, True
@@ -2326,15 +1788,16 @@ class _StagedBatch:
 
 def _patch_table(table: pa.Table, start: int, columns: list[str], updates: list[pa.RecordBatch]) -> pa.Table:
     """`table`, whose first row is at position `start`, with the updates applied
-    in order. Every one of `columns` is in the result, null where unknown."""
+    in order. Every one of `columns` is in the result, null where unknown, in the
+    4-byte precision of the weather data."""
     for column in columns:
         at = table.schema.get_field_index(column)
         if at >= 0:
             current = table.column(at)
-            values = np.array(current.to_numpy(), dtype=np.float64)
+            values = np.array(current.to_numpy(), dtype=np.float32)
             known = np.array(current.is_valid().to_numpy())
         else:
-            values, known = np.zeros(len(table)), np.zeros(len(table), dtype=bool)
+            values, known = np.zeros(len(table), dtype=np.float32), np.zeros(len(table), dtype=bool)
         for update in updates:
             if column not in update.schema.names:
                 continue
@@ -2490,6 +1953,32 @@ RASTER_WC_CODES: tuple[int, ...] = (0, 1, 2, 3, 51, 53, 55, 61, 63, 65, 71, 73, 
 _WC_CODE_TO_IDX: dict[int, int] = {c: i for i, c in enumerate(RASTER_WC_CODES)}
 
 
+# Not in the weather files, but summed hour by hour from what is: the average
+# speed is not the length of the average wind vector, in which opposite winds
+# cancel out.
+RASTER_WIND_SPEED = "wind_speed_10m"
+WIND_COMPONENTS = ("wind_u_component_10m", "wind_v_component_10m")
+
+
+def _read_hours(
+    index: ChunkIndex, model: str, variable: str, start_ts: float, n: int, shape: tuple[int, int],
+) -> np.ndarray:
+    """(ny, nx, n) from start_ts on, over as many files as it takes; NaN where
+    there is no data."""
+    out = np.full((*shape, n), np.nan)
+    first = int(round(start_ts / index.resolution))
+    for entry in index.ranges:
+        file_first, file_last = _valid_hours(entry, index.resolution)
+        a, b = max(first, file_first), min(first + n - 1, file_last)
+        if a > b:
+            continue
+        t0 = a - file_first + entry.file_offset
+        reader = _open_chunk(entry, model, variable, n_steps=b - a + 1)
+        data = _read_array_cached(reader, *shape, t0, t0 + b - a + 1)
+        out[:, :, a - first:a - first + data.shape[2]] = data
+    return out
+
+
 def accumulate_raster(
     model: str,
     variable: str,
@@ -2524,8 +2013,9 @@ def accumulate_raster(
         if t1 <= t0:
             continue
 
-        reader = _open_chunk(entry, model, variable, n_steps=t1 - t0)
-        ny, nx, _ = reader.shape
+        parts = WIND_COMPONENTS if variable == RASTER_WIND_SPEED else (variable,)
+        readers = [_open_chunk(entry, model, part, n_steps=t1 - t0) for part in parts]
+        ny, nx, _ = readers[0].shape
 
         if total_sum is None:
             total_sum = np.zeros((ny, nx), dtype=np.float64)
@@ -2533,7 +2023,9 @@ def accumulate_raster(
         sub = 24
         for ts in range(t0, t1, sub):
             te = min(ts + sub, t1)
-            chunk_data = _read_array_cached(reader, ny, nx, ts, te)
+            chunk_data = _read_array_cached(readers[0], ny, nx, ts, te)
+            if len(readers) > 1:
+                chunk_data = np.hypot(chunk_data, _read_array_cached(readers[1], ny, nx, ts, te))
             total_sum += np.nansum(chunk_data, axis=2)
 
         n_steps += t1 - t0
@@ -2631,11 +2123,13 @@ def accumulate_vpd_raster_gfs(
     t_cidx: ChunkIndex,
     rh_cidx: ChunkIndex,
     dst_model: str,
+    dew_point: bool = False,
 ) -> tuple[np.ndarray, int]:
     """Accumulate sum of vpd_kpa(T[t], derive_td(T[t], RH[t])) per GFS timestep.
 
     Derives dew_point from GFS temperature + relative_humidity per timestep, then
-    computes VPD. Result is reprojected to dst_model native grid.
+    computes VPD, or keeps the dew point itself if `dew_point`. Neither can be had
+    from means of its parts: such sums don't add up. Result is reprojected to dst_model native grid.
 
     Returns (vpd_sum reprojected to dst_model: float64 (ny, nx), n_steps: int).
     """
@@ -2683,7 +2177,7 @@ def accumulate_vpd_raster_gfs(
                 t_data = t_data[:, :, :rh_data.shape[2]]
 
             td_batch = _rh_to_dew_point(t_data, rh_data)
-            vpd_batch = vpd_kpa(t_data, td_batch)
+            vpd_batch = td_batch if dew_point else vpd_kpa(t_data, td_batch)
             total_sum_gfs += np.nansum(vpd_batch, axis=2)
 
         n_steps += t1 - t0
@@ -2711,7 +2205,7 @@ def accumulate_raster_mode(
     cloud_index: ChunkIndex,
     precip_index: ChunkIndex,
     swe_index: ChunkIndex,
-    temp_grid_025: np.ndarray | None = None,
+    temp_index: ChunkIndex | None = None,
 ) -> dict[int, np.ndarray]:
     """Accumulate per-code timestep counts across the full native ERA5 0.25° grid.
 
@@ -2719,9 +2213,8 @@ def accumulate_raster_mode(
     cloud/precip/snow, then increments the count grid for the resulting code.
 
     Args:
-        temp_grid_025: Optional temperature grid already on the ERA5 0.25° grid
-                       (reprojected from ERA5-land 0.1°). Passed to weather_code_array
-                       for the snow/rain temperature cutoff.
+        temp_index: Temperature, to tell snow from rain hour by hour as for
+                    observations.
 
     Returns:
         {wc_code: count_array (ny, nx)} for each code in RASTER_WC_CODES.
@@ -2755,40 +2248,25 @@ def accumulate_raster_mode(
 
         # Read in batches of 24 (matching accumulate_raster) so _read_array_cached
         # LRU entries are shared with concurrent standalone cloud/precip/snow builds.
-        _pr_readers: dict[int, object] = {}
-        _sw_readers: dict[int, object] = {}
         _sub = 24
 
         for ts in range(t0, t1, _sub):
             te = min(ts + _sub, t1)
-            bs = te - ts
             batch_start_ts = cc_entry.start + (ts - cc_entry.file_offset) * resolution
-
             cc_batch = _read_array_cached(cc_reader, ny, nx, ts, te)
-
-            pr_batch = np.zeros((ny, nx, bs), dtype=np.float64)
-            pr_entry, pr_idx = _chunk_entry_for_time(precip_index, batch_start_ts)
-            if pr_entry is not None:
-                if pr_entry.chunk_num not in _pr_readers:
-                    _pr_readers[pr_entry.chunk_num] = _open_chunk(pr_entry, model, "precipitation", n_steps=t1 - t0)
-                pr_data = _read_array_cached(_pr_readers[pr_entry.chunk_num], ny, nx, pr_idx, pr_idx + bs)
-                pr_batch[:, :, :pr_data.shape[2]] = pr_data[:, :, :bs]
-
-            sw_batch = np.zeros((ny, nx, bs), dtype=np.float64)
-            sw_entry, sw_idx = _chunk_entry_for_time(swe_index, batch_start_ts)
-            if sw_entry is not None:
-                if sw_entry.chunk_num not in _sw_readers:
-                    _sw_readers[sw_entry.chunk_num] = _open_chunk(sw_entry, model, "snowfall_water_equivalent", n_steps=t1 - t0)
-                sw_data = _read_array_cached(_sw_readers[sw_entry.chunk_num], ny, nx, sw_idx, sw_idx + bs)
-                sw_batch[:, :, :sw_data.shape[2]] = sw_data[:, :, :bs]
-
-            for j in range(bs):
+            pr_batch, sw_batch, t_batch = (
+                None if index is None else _read_hours(index, model, var, batch_start_ts, te - ts, (ny, nx))
+                for index, var in (
+                    (precip_index, "precipitation"), (swe_index, "snowfall_water_equivalent"), (temp_index, "temperature_2m"),
+                )
+            )
+            for j in range(te - ts):
                 codes = weather_code_array(
                     cc_batch[:, :, j], pr_batch[:, :, j], sw_batch[:, :, j],
-                    resolution, temp=temp_grid_025,
+                    resolution, temp=None if t_batch is None else t_batch[:, :, j],
                 )
                 for c in RASTER_WC_CODES:
-                    counts[c] += (np.round(codes) == c).astype(np.int32)
+                    counts[c] += (codes == c).astype(np.int32)
 
     # Initialise to zero arrays if no data was found
     g = RASTER_GRIDS[model]
@@ -2891,8 +2369,8 @@ def compute_raster_final(
             return ((era5_val * n_era5 + gfs_val * n_gfs) / n_total).astype(np.float32)
         return era5_val.astype(np.float32)
 
-    if var_id in ("wind_speed_10m", "wind_direction_10m"):
-        # Keep u and v separate throughout accumulation; derive speed/direction only here.
+    if var_id == "wind_direction_10m":
+        # Keep u and v separate throughout accumulation; derive the direction only here.
         u_sum = (sums.get("era5_wind_u_component_10m", zero)
                  + sums.get("gfs_wind_u_component_10m", zero)
                  + sums.get("gfs_forecast_wind_u_component_10m", zero))
@@ -2901,8 +2379,6 @@ def compute_raster_final(
                  + sums.get("gfs_forecast_wind_v_component_10m", zero))
         mean_u = u_sum / n_total
         mean_v = v_sum / n_total
-        if var_id == "wind_speed_10m":
-            return np.sqrt(mean_u ** 2 + mean_v ** 2).astype(np.float32)
         # wind_direction_10m: meteorological convention — direction wind comes FROM.
         # atan2(-u, -v): eastward wind (u>0) → 270° (westerly), northward (v>0) → 180° (southerly).
         direction = np.degrees(np.arctan2(-mean_u, -mean_v)) % 360.0

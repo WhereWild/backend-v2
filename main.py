@@ -488,6 +488,7 @@ async def _cleanup_old_jobs() -> None:
 @asynccontextmanager
 async def _lifespan(app: FastAPI):
     psutil.cpu_percent(interval=None)  # prime the delta tracker — see _status_server
+    asyncio.create_task(run_in_threadpool(occurrence_tiles.preload))
     asyncio.create_task(_upload_consumer())
     asyncio.create_task(_cleanup_old_jobs())
     yield

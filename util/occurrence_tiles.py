@@ -249,7 +249,8 @@ def _columns(mtime_ns: int) -> frozenset[str]:
 
 
 def available_columns() -> frozenset[str]:
-    return _columns(OCCURRENCE_TILES_FILE.stat().st_mtime_ns)
+    with _load_lock:
+        return _columns(OCCURRENCE_TILES_FILE.stat().st_mtime_ns)
 
 
 def _source() -> str:
@@ -259,6 +260,9 @@ def _source() -> str:
 _local = threading.local()
 _database: duckdb.DuckDBPyConnection | None = None
 _database_lock = threading.Lock()
+# A map asks for dozens of tiles at once: the first ones must not all load the
+# index and the footer, each with a copy of its own.
+_load_lock = threading.RLock()
 
 
 def _connection() -> duckdb.DuckDBPyConnection:
@@ -428,9 +432,18 @@ _open_index = lru_cache(maxsize=1)(OccurrenceIndex)
 def _index() -> OccurrenceIndex | None:
     """None if there is no (complete) index of the file."""
     try:
-        return _open_index(_index_directory(OCCURRENCE_TILES_FILE.stat().st_mtime_ns))
+        with _load_lock:
+            return _open_index(_index_directory(OCCURRENCE_TILES_FILE.stat().st_mtime_ns))
     except FileNotFoundError:
         return None
+
+
+def preload() -> None:
+    """Get what the first map would otherwise wait for."""
+    if is_available():
+        available_columns()
+        if (index := _index()) is not None:
+            index._metadata()
 
 
 def _taxon_scope(taxon: TaxonRecord) -> tuple[str, str]:

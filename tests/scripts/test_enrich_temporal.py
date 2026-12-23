@@ -9,7 +9,9 @@ import builtins
 import threading
 from pathlib import Path
 
+import numpy as np
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 import scripts.enrich_temporal as et
@@ -216,10 +218,11 @@ class TestRunLayer:
                             _mock_batches(pa.table({})))
         monkeypatch.setattr("scripts.enrich_temporal.map_to_worklist",
                             lambda *a, **kw: _occ_table_with_chunk())
-        monkeypatch.setattr("scripts.enrich_temporal._download_layer_chunk", lambda *a, **kw: None)
+        monkeypatch.setattr("scripts.enrich_temporal._fetch_file", lambda *a, **kw: None)
+        monkeypatch.setattr("scripts.enrich_temporal._free_gb", lambda _: 1e6)
         monkeypatch.setattr("scripts.enrich_temporal.process_chunk",
                             lambda *a, **kw: ({}, {}))
-        monkeypatch.setattr("scripts.enrich_temporal.write_back", lambda *a, **kw: None)
+        monkeypatch.setattr("scripts.enrich_temporal.stage_updates", lambda *a, **kw: None)
 
         et._run_layer(_make_layer(), _DUMMY_OCC_PATH, _MockCfg())
         out = capsys.readouterr().out
@@ -238,10 +241,11 @@ class TestRunLayer:
         monkeypatch.setattr("scripts.enrich_temporal.map_to_worklist",
                             lambda *a, **kw: _occ_table_with_chunk())
         mode_called = []
-        monkeypatch.setattr("scripts.enrich_temporal._download_layer_chunk", lambda *a, **kw: None)
+        monkeypatch.setattr("scripts.enrich_temporal._fetch_file", lambda *a, **kw: None)
+        monkeypatch.setattr("scripts.enrich_temporal._free_gb", lambda _: 1e6)
         monkeypatch.setattr("scripts.enrich_temporal.process_chunk_mode",
                             lambda *a, **kw: (mode_called.append(1), ({}, {}))[-1])
-        monkeypatch.setattr("scripts.enrich_temporal.write_back", lambda *a, **kw: None)
+        monkeypatch.setattr("scripts.enrich_temporal.stage_updates", lambda *a, **kw: None)
         et._run_layer(mode_layer, _DUMMY_OCC_PATH, _MockCfg())
         assert mode_called
 
@@ -252,7 +256,8 @@ class TestRunLayer:
                             _mock_batches(pa.table({})))
         monkeypatch.setattr("scripts.enrich_temporal.map_to_worklist",
                             lambda *a, **kw: _occ_table_with_chunk())
-        monkeypatch.setattr("scripts.enrich_temporal._download_layer_chunk", lambda *a, **kw: None)
+        monkeypatch.setattr("scripts.enrich_temporal._fetch_file", lambda *a, **kw: None)
+        monkeypatch.setattr("scripts.enrich_temporal._free_gb", lambda _: 1e6)
 
         def _raise(*a, **kw):
             raise RuntimeError("chunk failed")
@@ -341,6 +346,29 @@ class TestMain:
             et.main()
         assert cleaned == []
 
+    def test_an_interrupted_run_is_picked_up_by_the_next(self, monkeypatch, tmp_path: Path) -> None:
+        self._patch_base(monkeypatch, tmp_path, _make_occ_table())
+        occ = tmp_path / "taxonomy" / "occurrence.parquet"
+        occ.parent.mkdir()
+        pq.write_table(pa.table({"catalogNumber": ["a", "b"]}), occ)
+
+        def _run(layer, *a):
+            if layer.id == "vapor_pressure_deficit":
+                raise KeyboardInterrupt
+            et.stage_updates({str(occ): {layer.id: [(np.array([1]), np.array([2.0]))]}})
+
+        monkeypatch.setattr("scripts.enrich_temporal._run_layer", _run)
+        with pytest.raises(KeyboardInterrupt):
+            et.main()
+        assert pq.read_schema(occ).names == ["catalogNumber"]
+
+        columns_at_scan = []
+        monkeypatch.setattr("scripts.enrich_temporal.build_per_layer_occ_indices",
+                            lambda *a, **kw: columns_at_scan.extend(pq.read_schema(occ).names) or {})
+        et.main()
+        assert columns_at_scan == ["catalogNumber", "precipitation"]
+        assert pq.read_table(occ)["precipitation"].to_pylist() == [None, 2.0]
+
     def test_clear_cache_true_calls_cleanup(self, monkeypatch, tmp_path: Path) -> None:
         monkeypatch.setattr(et, "CLEAR_CACHE", True)
         self._patch_base(monkeypatch, tmp_path, _make_occ_table(0))
@@ -371,42 +399,40 @@ def _prefetch_chunk_index() -> ChunkIndex:
     return ChunkIndex(latest_end_time=7199.0, resolution=3600.0, ranges=ranges)
 
 
-class TestPlanLayerDownloads:
-    def test_yields_dense_skips_sparse(self, monkeypatch) -> None:
-        monkeypatch.setattr(et, "_RANGE_REQUEST_THRESHOLD", 2)
-        monkeypatch.setattr("scripts.enrich_temporal.build_chunk_index",
-                            lambda *a, **kw: _prefetch_chunk_index())
-        monkeypatch.setattr("scripts.enrich_temporal.iter_occ_index_batches",
-                            _mock_batches(pa.table({"x": pa.array([1])})))
-        # chunk 10 -> 3 rows (dense), chunk 11 -> 1 row (sparse)
-        worklist = pa.table({"chunk_num": pa.array([10, 10, 10, 11], type=pa.int32())})
-        monkeypatch.setattr("scripts.enrich_temporal.map_to_worklist",
-                            lambda *a, **kw: worklist)
-        out = list(et._plan_layer_downloads(_make_layer(), _DUMMY_OCC_PATH, _MockCfg()))
-        assert out == [
-            (_prefetch_chunk_index().ranges[0], "copernicus_era5", ["precipitation"]),
-        ]
+def _worklist(chunk_nums: list[int], cells: list[tuple[int, int]] | None = None) -> pa.Table:
+    cells = cells or [(1, 2)] * len(chunk_nums)
+    return pa.table({
+        "chunk_num": pa.array(chunk_nums, type=pa.int32()),
+        "lat_idx": pa.array([c[0] for c in cells], type=pa.int32()),
+        "lon_idx": pa.array([c[1] for c in cells], type=pa.int32()),
+    })
 
-    def test_dedups_across_batches(self, monkeypatch) -> None:
+
+class TestPlanLayerDownloads:
+    def _plan(self, monkeypatch, worklists: list[pa.Table], layer=None) -> list:
+        monkeypatch.setattr("scripts.enrich_temporal.build_chunk_index", lambda *a, **kw: _prefetch_chunk_index())
+        monkeypatch.setattr("scripts.enrich_temporal.iter_occ_index_batches", lambda *a, **kw: worklists)
+        monkeypatch.setattr("scripts.enrich_temporal.map_to_worklist", lambda batch, *a, **kw: batch)
+        plan = et._plan_layer_downloads(layer or _make_layer(), _DUMMY_OCC_PATH, _MockCfg())
+        return [(e.chunk_num, var, cells) for e, _, var, cells in plan]
+
+    def test_whole_file_when_dense_and_cells_when_sparse(self, monkeypatch) -> None:
+        monkeypatch.setattr(et, "_RANGE_REQUEST_THRESHOLD", 2)
+        out = self._plan(monkeypatch, [_worklist([10, 10, 10, 11, 11], [(1, 2)] * 3 + [(3, 4), (3, 4)])])
+        assert out == [(10, "precipitation", None), (11, "precipitation", {(3, 4)})]
+
+    def test_every_source_variable(self, monkeypatch) -> None:
+        layer = _all_layers()[1]
+        out = self._plan(monkeypatch, [_worklist([11])], layer)
+        assert out == [(11, "temperature_2m", {(1, 2)}), (11, "dew_point_2m", {(1, 2)})]
+
+    def test_downloads_once_over_all_batches(self, monkeypatch) -> None:
         monkeypatch.setattr(et, "_RANGE_REQUEST_THRESHOLD", 0)
-        monkeypatch.setattr("scripts.enrich_temporal.build_chunk_index",
-                            lambda *a, **kw: _prefetch_chunk_index())
-        monkeypatch.setattr("scripts.enrich_temporal.iter_occ_index_batches",
-                            lambda *a, **kw: [pa.table({"x": [1]}), pa.table({"x": [2]})])
-        worklist = pa.table({"chunk_num": pa.array([10, 11], type=pa.int32())})
-        monkeypatch.setattr("scripts.enrich_temporal.map_to_worklist",
-                            lambda *a, **kw: worklist)
-        out = list(et._plan_layer_downloads(_make_layer(), _DUMMY_OCC_PATH, _MockCfg()))
-        assert [e.chunk_num for e, _, _ in out] == [10, 11]
+        out = self._plan(monkeypatch, [_worklist([10, 11]), _worklist([10, 11])])
+        assert [num for num, _, _ in out] == [10, 11]
 
     def test_empty_worklist_yields_nothing(self, monkeypatch) -> None:
-        monkeypatch.setattr("scripts.enrich_temporal.build_chunk_index",
-                            lambda *a, **kw: _prefetch_chunk_index())
-        monkeypatch.setattr("scripts.enrich_temporal.iter_occ_index_batches",
-                            _mock_batches(pa.table({"x": pa.array([1])})))
-        monkeypatch.setattr("scripts.enrich_temporal.map_to_worklist",
-                            lambda *a, **kw: pa.table({"chunk_num": pa.array([], type=pa.int32())}))
-        assert list(et._plan_layer_downloads(_make_layer(), _DUMMY_OCC_PATH, _MockCfg())) == []
+        assert self._plan(monkeypatch, [_worklist([])]) == []
 
 
 class TestStartPrefetcher:
@@ -416,7 +442,7 @@ class TestStartPrefetcher:
         layer = _make_layer()
         entry = ChunkRange(chunk_num=10, start=0.0, end=1.0, time_len=1, source="chunk")
         monkeypatch.setattr("scripts.enrich_temporal._plan_layer_downloads",
-                            lambda *a, **kw: iter([(entry, "copernicus_era5", ["precipitation"])]))
+                            lambda *a, **kw: iter([(entry, "copernicus_era5", "precipitation", None)]))
         got: list = []
         monkeypatch.setattr("scripts.enrich_temporal._download_layer_chunk",
                             lambda e, m, v, d: got.append((e.chunk_num, m, tuple(v))))
@@ -495,7 +521,7 @@ class TestDiskBounds:
         idx.write_bytes(b"x")
         entry = ChunkRange(chunk_num=10, start=0.0, end=1.0, time_len=1, source="chunk")
         monkeypatch.setattr("scripts.enrich_temporal._plan_layer_downloads",
-                            lambda *a, **kw: iter([(entry, "copernicus_era5", ["precipitation"])]))
+                            lambda *a, **kw: iter([(entry, "copernicus_era5", "precipitation", None)]))
         got: list = []
         monkeypatch.setattr("scripts.enrich_temporal._download_layer_chunk",
                             lambda *a: got.append(a))

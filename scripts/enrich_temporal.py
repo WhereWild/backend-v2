@@ -27,6 +27,10 @@ TEMPORAL_HARD_MIN_FREE_GB rather than filling the disk. A rebuild that has to
 re-enrich most of the tree needs hundreds of GB per variable, so an unbounded
 cache filled the 3.6 TB disk on 2026-12-21.
 
+Values are saved batch by batch and go into occurrences.parquet in one rewrite
+at the end, or at the start of the next run if this one doesn't get there (see
+util.temporal.apply_staged_updates).
+
 Whatever is left after a clean run is cleared at the end. If the run is
 interrupted the remaining chunks stay as a warm cache for the rerun; stale .tmp
 partials from an interrupted download are removed on startup.
@@ -49,12 +53,19 @@ from config.config import load_config
 from util.disk import DISK_EMERGENCY_USED_PCT, free_gb, start_disk_watchdog
 from util.temporal import (
     _PREFETCH_WORKERS,
+    READ_TIMES,
+    CellStore,
+    ChunkIndex,
+    ChunkRange,
     TailBuffer,
     TemporalLayer,
-    _chunk_entry_for_time,
     _download_layer_chunk,
+    apply_staged_updates,
     build_chunk_index,
     build_per_layer_occ_indices,
+    clear_cells,
+    drop_cells,
+    fetch_source_cells,
     iter_occ_index_batches,
     load_temporal_layers,
     map_to_worklist,
@@ -62,8 +73,9 @@ from util.temporal import (
     process_chunk_mode,
     process_chunk_vpd,
     process_chunk_wind,
+    source_files,
+    stage_updates,
     window_steps,
-    write_back,
 )
 
 # Chunks with this many observations or fewer are read via HTTP range requests
@@ -208,6 +220,61 @@ def _filter_layers(all_layers: list[TemporalLayer], vars_to_enrich: list[str] | 
 
 
 # ---------------------------------------------------------------------------
+# Which files a layer needs
+# ---------------------------------------------------------------------------
+
+def _secondary_indices(layer: TemporalLayer, cfg) -> dict[str, ChunkIndex]:
+    indices = {}
+    for var in layer.sources[1:]:
+        try:
+            indices[var] = build_chunk_index(layer.model, var, min_date=cfg.temporal_min_date)
+        except Exception as exc:
+            print(f"[warn] {layer.id}: could not build chunk index for {var} — {exc}")
+    return indices
+
+
+def _split_by_chunk(layer: TemporalLayer, chunk_index: ChunkIndex, occ_batch: pa.Table) -> list[tuple[ChunkRange, pa.Table]]:
+    """The batch's observations per weather file of the layer's first variable, in time order."""
+    worklist = map_to_worklist(occ_batch, chunk_index, layer.grid_mode, layer.grid_step, accumulated=layer.accumulated)
+    if worklist.num_rows == 0:
+        return []
+    slices = [(e, worklist.filter(pc.equal(worklist["chunk_num"], e.chunk_num))) for e in chunk_index.ranges]
+    return [(e, sl) for e, sl in slices if sl.num_rows > 0]
+
+
+def _is_sparse(worklist: pa.Table) -> bool:
+    return worklist.num_rows <= _RANGE_REQUEST_THRESHOLD
+
+
+def _files_needed(
+    layer: TemporalLayer, chunk_index: ChunkIndex, secondary: dict[str, ChunkIndex],
+    chunks: list[tuple[ChunkRange, pa.Table]],
+) -> list[tuple[ChunkRange, str, set | None]]:
+    """(file, variable, grid cells) for everything process_chunk* will read;
+    None instead of cells where the whole file is downloaded."""
+    needed: dict[tuple, tuple[ChunkRange, str, set | None]] = {}
+    for chunk_entry, worklist in chunks:
+        cells = (
+            set(zip(worklist["lat_idx"].to_pylist(), worklist["lon_idx"].to_pylist())) if _is_sparse(worklist) else None
+        )
+        for f in source_files(chunk_entry, layer.sources or [layer.id], secondary, chunk_index.resolution):
+            for entry in f.entries():
+                key = (entry.source, entry.chunk_num, f.variable, cells is None)
+                if key not in needed:
+                    needed[key] = (entry, f.variable, None if cells is None else set(cells))
+                elif cells is not None:
+                    needed[key][2].update(cells)
+    return list(needed.values())
+
+
+def _fetch_file(entry: ChunkRange, model: str, var: str, cells: set | None, cache_dir: str) -> None:
+    if cells is None:
+        _download_layer_chunk(entry, model, [var], cache_dir)
+    else:
+        fetch_source_cells(entry, model, var, cells, CellStore(cache_dir))
+
+
+# ---------------------------------------------------------------------------
 # Per-layer processing
 # ---------------------------------------------------------------------------
 
@@ -235,20 +302,8 @@ def _run_layer(
         f"resolution={chunk_index.resolution:.0f}s"
     )
 
-    primary_var = layer.sources[0] if layer.sources else layer.id
     steps = window_steps(chunk_index.resolution, tuple(layer.windows))
-
-    chunks_eligible = list(chunk_index.ranges)
-
-    # Build secondary source chunk indices for time-range lookup inside process_chunk_*.
-    secondary_indices: dict[str, object] = {}
-    for src_var in layer.sources[1:]:
-        try:
-            secondary_indices[src_var] = build_chunk_index(
-                layer.model, src_var, min_date=cfg.temporal_min_date
-            )
-        except Exception as exc:
-            print(f"[warn] {layer.id}: could not build chunk index for {src_var} — {exc}")
+    secondary_indices = _secondary_indices(layer, cfg)
 
     t_start = time.monotonic()
     total_rows_done = 0
@@ -257,75 +312,49 @@ def _run_layer(
     for occ_batch in iter_occ_index_batches(occ_index_path, _BATCH_ROWS):
         batch_num += 1
 
-        worklist = map_to_worklist(occ_batch, chunk_index, layer.grid_mode, layer.grid_step, accumulated=layer.accumulated)
-        if worklist.num_rows == 0:
+        chunks = _split_by_chunk(layer, chunk_index, occ_batch)
+        if not chunks:
             continue
 
-        batch_chunk_worklists: dict[int, object] = {}
-        for entry in chunks_eligible:
-            sl = worklist.filter(pc.equal(worklist["chunk_num"], entry.chunk_num))
-            if sl.num_rows > 0:
-                batch_chunk_worklists[entry.chunk_num] = sl
-
-        if not batch_chunk_worklists:
-            continue
-
-        chunks_this_batch = [e for e in chunks_eligible if e.chunk_num in batch_chunk_worklists]
-
-        # Split chunks by observation density. Sparse chunks use HTTP range
-        # requests to read only the needed grid cells; dense chunks are downloaded
-        # in full first since the per-cell overhead would dominate otherwise.
-        sparse_set = {
-            e.chunk_num for e in chunks_this_batch
-            if batch_chunk_worklists[e.chunk_num].num_rows <= _RANGE_REQUEST_THRESHOLD
-        }
-        dense_chunks = [e for e in chunks_this_batch if e.chunk_num not in sparse_set]
-
+        # Weather files that few observations need are read cell by cell over
+        # the network (range-req), the others are downloaded in full first.
+        n_sparse = sum(_is_sparse(sl) for _, sl in chunks)
         print(
             f"[prefetch] {layer.id} batch={batch_num}: "
-            f"{len(dense_chunks)} download + {len(sparse_set)} range-req "
-            f"({sum(batch_chunk_worklists[e.chunk_num].num_rows for e in dense_chunks)} dense obs, "
-            f"{sum(batch_chunk_worklists[e.chunk_num].num_rows for e in chunks_this_batch if e.chunk_num in sparse_set)} sparse obs)"
+            f"{len(chunks) - n_sparse} download + {n_sparse} range-req "
+            f"({sum(sl.num_rows for _, sl in chunks if not _is_sparse(sl))} dense obs, "
+            f"{sum(sl.num_rows for _, sl in chunks if _is_sparse(sl))} sparse obs)"
         )
-
-        # Prefetch primary + secondary sources for dense chunks in parallel.
-        # Secondary vars (e.g. cloud_cover for weather_code_simple) have different
-        # chunk boundaries, so we compute their correct chunk entries here using the
-        # same _chunk_entry_for_time logic process_chunk_mode uses — not the primary
-        # chunk entry, which would download the wrong file.
-        if dense_chunks:
+        files = _files_needed(layer, chunk_index, secondary_indices, chunks)
+        for kind, todo in (
+            ("downloads", [f for f in files if f[2] is None]),
+            ("range requests", [f for f in files if f[2] is not None]),
+        ):
+            if not todo:
+                continue
             _require_free_disk(cfg.temporal_cache_dir, f"{layer.id} batch={batch_num}")
             t_dl = time.monotonic()
-            prefetch_tasks: list[tuple[object, str]] = []
-            for e in dense_chunks:
-                prefetch_tasks.append((e, primary_var))
-                if secondary_indices:
-                    pfs_ts = e.start - e.file_offset * chunk_index.resolution
-                    for var in layer.sources[1:]:
-                        if var in secondary_indices:
-                            sec_entry, _ = _chunk_entry_for_time(secondary_indices[var], pfs_ts)
-                            if sec_entry is not None:
-                                prefetch_tasks.append((sec_entry, var))
-            seen: set[tuple[int, str]] = set()
-            unique_tasks = []
-            for e, v in prefetch_tasks:
-                key = (e.chunk_num, v)
-                if key not in seen:
-                    seen.add(key)
-                    unique_tasks.append((e, v))
-            with ThreadPoolExecutor(max_workers=_PREFETCH_WORKERS) as dl_pool:
-                futs = [dl_pool.submit(_download_layer_chunk, e, layer.model, [v], cfg.temporal_cache_dir) for e, v in unique_tasks]
+            with ThreadPoolExecutor(max_workers=_PREFETCH_WORKERS) as pool:
+                futs = [pool.submit(_fetch_file, e, layer.model, v, cells, cfg.temporal_cache_dir) for e, v, cells in todo]
                 for fut in futs:
                     fut.result()
-            print(f"[prefetch] {layer.id} batch={batch_num}: downloads done ({time.monotonic() - t_dl:.1f}s)")
+            n_cells = sum(len(f[2]) for f in todo if f[2] is not None)
+            print(
+                f"[prefetch] {layer.id} batch={batch_num}: {kind} done — {len(todo)} files"
+                f"{f', {n_cells} cells' if n_cells else ''} ({time.monotonic() - t_dl:.1f}s)"
+            )
 
         batch_rows_done = 0
         tail_buffer: TailBuffer = {}
         batch_updates: dict[str, dict[str, list]] = {}
 
-        for chunk_entry in chunks_this_batch:
-            chunk_worklist = batch_chunk_worklists[chunk_entry.chunk_num]
-            use_range = chunk_entry.chunk_num in sparse_set
+        # Seconds per mode: fetching/opening files, reading series, the rest
+        spent = {mode: dict.fromkeys(("fetch", "read", "compute"), 0.0) for mode in ("download", "range-req")}
+
+        for chunk_entry, chunk_worklist in chunks:
+            use_range = _is_sparse(chunk_worklist)
+            t_chunk = time.perf_counter()
+            READ_TIMES.update(fetch=0.0, read=0.0)
             print(
                 f"[chunk] {layer.id} chunk={chunk_entry.chunk_num} "
                 f"obs={chunk_worklist.num_rows} mode={'range-req' if use_range else 'download'}"
@@ -372,6 +401,10 @@ def _run_layer(
                 raise
 
             batch_rows_done += chunk_worklist.num_rows
+            times = spent["range-req" if use_range else "download"]
+            for part, seconds in READ_TIMES.items():
+                times[part] += seconds
+            times["compute"] += time.perf_counter() - t_chunk - sum(READ_TIMES.values())
 
         total_rows_done += batch_rows_done
         rss = _rss_mb()
@@ -381,8 +414,12 @@ def _run_layer(
             f"rows={total_rows_done}{rss_str} elapsed={time.monotonic() - t_start:.0f}s"
         )
 
+        for mode, times in spent.items():
+            if any(times.values()):
+                print(f"[time] {layer.id} batch={batch_num} {mode}: " + "  ".join(f"{k}={v:.0f}s" for k, v in times.items()))
+
         if batch_updates:
-            write_back(batch_updates)
+            stage_updates(batch_updates)
 
         gc.collect()
         pa.default_memory_pool().release_unused()
@@ -403,63 +440,29 @@ def _run_layer(
 #
 # The prefetcher below runs on its own thread from the moment the occurrence
 # indices are built. It walks the layers in processing order, works out which
-# chunks each one will pull in full (mirroring the per-batch logic in
-# _run_layer), and downloads them ahead of time. Downloads land atomically via
+# files each one needs (_files_needed, as in _run_layer), and gets them ahead of
+# time: whole files or, where few observations need one, only their grid cells
+# (kept on disk by CellStore). Downloads land atomically via
 # _download_chunk's .tmp+rename, and per-file locks stop the main thread and the
 # prefetcher racing on the same file, so by the time _run_layer asks for a chunk
 # it is usually already on disk and its own prefetch call returns immediately.
-# Sparse chunks (HTTP range requests) never touch the cache dir and are skipped
-# here.
 
 
 def _plan_layer_downloads(layer: TemporalLayer, occ_index_path: Path, cfg):
-    """Yield (chunk_entry, model, [var]) for every dense chunk `layer` will need.
-
-    Scans the whole occurrence index for the layer up front. Mirrors the dense
-    vs. sparse split and secondary-source chunk resolution in _run_layer.
-    """
-    chunk_var = layer.sources[0] if layer.sources else layer.id
-    chunk_index = build_chunk_index(layer.model, chunk_var, min_date=cfg.temporal_min_date)
-    chunks_eligible = list(chunk_index.ranges)
-
-    secondary_indices: dict[str, object] = {}
-    for src_var in layer.sources[1:]:
-        try:
-            secondary_indices[src_var] = build_chunk_index(
-                layer.model, src_var, min_date=cfg.temporal_min_date
-            )
-        except Exception:
-            pass
-
-    seen: set[tuple[int, str]] = set()
+    """Yield (chunk_entry, model, variable, cells) for every file `layer` will
+    need, batch by batch as in _run_layer; see _files_needed for cells."""
+    chunk_index = build_chunk_index(layer.model, layer.sources[0] if layer.sources else layer.id, min_date=cfg.temporal_min_date)
+    secondary = _secondary_indices(layer, cfg)
+    downloads: set[tuple] = set()
     for occ_batch in iter_occ_index_batches(occ_index_path, _BATCH_ROWS):
-        worklist = map_to_worklist(
-            occ_batch, chunk_index, layer.grid_mode, layer.grid_step,
-            accumulated=layer.accumulated,
-        )
-        if worklist.num_rows == 0:
-            continue
-        for entry in chunks_eligible:
-            sl = worklist.filter(pc.equal(worklist["chunk_num"], entry.chunk_num))
-            if sl.num_rows <= _RANGE_REQUEST_THRESHOLD:
-                continue  # sparse (or absent) — served by range requests
-            key = (entry.chunk_num, chunk_var)
-            if key not in seen:
-                seen.add(key)
-                yield entry, layer.model, [chunk_var]
-            if secondary_indices:
-                pfs_ts = entry.start - entry.file_offset * chunk_index.resolution
-                for var in layer.sources[1:]:
-                    sec_idx = secondary_indices.get(var)
-                    if sec_idx is None:
-                        continue
-                    sec_entry, _ = _chunk_entry_for_time(sec_idx, pfs_ts)
-                    if sec_entry is None:
-                        continue
-                    sec_key = (sec_entry.chunk_num, var)
-                    if sec_key not in seen:
-                        seen.add(sec_key)
-                        yield sec_entry, layer.model, [var]
+        chunks = _split_by_chunk(layer, chunk_index, occ_batch)
+        for entry, var, cells in _files_needed(layer, chunk_index, secondary, chunks):
+            if cells is None:
+                key = (entry.source, entry.chunk_num, var)
+                if key in downloads:
+                    continue
+                downloads.add(key)
+            yield entry, layer.model, var, cells
 
 
 class _LayerGate:
@@ -497,7 +500,7 @@ def _start_prefetcher(
     Without a gate, nothing is held back (tests only).
     """
 
-    def _fetch(layer_idx: int, entry, model: str, dl_vars: list[str]):
+    def _fetch(layer_idx: int, entry, model: str, var: str, cells: set | None):
         # Skip work for a layer the main thread has already finished: its chunks
         # were (or are about to be) dropped and must not be re-downloaded.
         if gate is not None and gate.current > layer_idx:
@@ -508,7 +511,7 @@ def _start_prefetcher(
             time.sleep(15)
         if prefetch_stop.is_set():
             return None
-        return _download_layer_chunk(entry, model, dl_vars, cfg.temporal_cache_dir)
+        return _fetch_file(entry, model, var, cells, cfg.temporal_cache_dir)
 
     def _run() -> None:
         submitted = 0
@@ -527,10 +530,10 @@ def _start_prefetcher(
                     if gate is not None and not gate.wait_until(layer_idx - 1, prefetch_stop):
                         break
                     try:
-                        for entry, model, dl_vars in _plan_layer_downloads(layer, idx_path, cfg):
+                        for entry, model, var, cells in _plan_layer_downloads(layer, idx_path, cfg):
                             if prefetch_stop.is_set():
                                 break
-                            futs.append(pool.submit(_fetch, layer_idx, entry, model, dl_vars))
+                            futs.append(pool.submit(_fetch, layer_idx, entry, model, var, cells))
                             submitted += 1
                     except Exception as exc:
                         print(f"[prefetch-bg] {layer.id}: planning failed — {exc}")
@@ -544,7 +547,7 @@ def _start_prefetcher(
                         print(f"[prefetch-bg] download failed — {exc}")
                 if prefetch_stop.is_set():
                     pool.shutdown(wait=False, cancel_futures=True)
-            print(f"[prefetch-bg] done: {submitted} chunk files, {failures} failures")
+            print(f"[prefetch-bg] done: {submitted} files, {failures} failures")
         except Exception:
             traceback.print_exc()
 
@@ -559,13 +562,19 @@ def _start_prefetcher(
 
 def main() -> None:
     # No custom signal handling: Ctrl-C / SIGTERM propagate as usual and the
-    # process exits immediately. Carry-forward means almost every value is
-    # already enriched on a rerun, so there's nothing worth stopping cleanly for.
+    # process exits immediately. Finished batches are on disk and the next
+    # run picks them up, so there's nothing worth stopping cleanly for.
     cfg = load_config("global")
 
     Path(cfg.temporal_cache_dir).mkdir(parents=True, exist_ok=True)
     cache_dir = Path(cfg.temporal_cache_dir)
     _remove_tmp_partials(cfg.temporal_cache_dir)
+    clear_cells(cfg.temporal_cache_dir)  # the latest files are rewritten daily, so not from an earlier run
+
+    # Left behind by a run that didn't finish: with these in, the scan below
+    # finds only what is still missing.
+    occ_path = Path(cfg.data_root) / "taxonomy" / cfg.occurrence_parquet_filename
+    apply_staged_updates(occ_path)
 
     all_layers = load_temporal_layers(CATALOG_PATH)
     active_layers = _filter_layers(all_layers, VARS_TO_ENRICH)
@@ -618,7 +627,10 @@ def main() -> None:
                 # Drop before advancing: the prefetcher may only start on the
                 # layer after next once nothing is deleting under it.
                 _drop_var_chunks(cfg.temporal_cache_dir, layer.model, _layer_vars(layer) - next_vars)
+                later = {v for nxt in active_layers[layer_idx + 1:] if counts.get(nxt.id, 0) > 0 for v in _layer_vars(nxt)}
+                drop_cells(cfg.temporal_cache_dir, layer.model, _layer_vars(layer) - later)
                 gate.advance(layer_idx + 1)
+            apply_staged_updates(occ_path)
     except KeyboardInterrupt:
         if disk_tripped.is_set():
             raise DiskEmergencyError(

@@ -6,7 +6,7 @@
 Enrich the consolidated occurrences.parquet with GIS layer values.
 
 Layers are sampled one after another. Each reads only the raster tiles that
-hold a point, once, with several threads (util/raster_points.py).
+hold a point, once, with several threads (util.gis.read_pixels).
 
 A layer without a local file can be read from another machine
 (WW_REMOTE_LAYERS, see util/remote_layers.py).
@@ -51,15 +51,17 @@ from config.config import ZERO_NODATA_LAYERS, load_config
 from util.gis import (
     DERIVED_FROM_ELEVATION,
     DERIVED_FROM_SOIL,
+    read_pixels,
+    rowcol,
     sample_vector_batch,
     soil_texture_array,
     terrain_arrays,
 )
 from util.isolation import run_isolated
 from util.memory import DUCKDB_MEMORY_LIMIT
-from util.raster_points import read_pixels, rowcol
 from util.remote_layers import retry_reads, serve_remote_layers
 from util.taxa import load_catalog
+from util.temporal import apply_staged_updates, has_staged_updates
 from util.tiles import resolve_layer_path
 
 CONFIG = load_config("global")
@@ -706,6 +708,9 @@ def main() -> None:
     # of finalize's own 28GB DuckDB limit — OOM-killed (parent at 38.5GB
     # RSS+swap, child at 26.5GB) once occurrences.parquet grew past ~67M rows.
     shutil.rmtree(STAGING_DIR, ignore_errors=True)
+    # Refer to rows by position, and finalize reorders them.
+    if has_staged_updates(OCCURRENCES_FILE):
+        run_isolated(apply_staged_updates, OCCURRENCES_FILE)
     with serve_remote_layers():
         run_isolated(_sample_batches, layers, STAGING_DIR)
 

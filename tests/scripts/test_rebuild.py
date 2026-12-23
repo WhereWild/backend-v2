@@ -648,7 +648,7 @@ def test_push_never_deletes_gis_layers(tmp_path, monkeypatch):
     monkeypatch.setattr(rebuild, "STATUS_PUSH_URL", "")
     monkeypatch.setenv("WW_SYNC_DEST", "prod:/data")
     run = MagicMock(return_value=MagicMock(returncode=1))
-    with patch.object(rebuild.subprocess, "run", run), pytest.raises(RuntimeError, match="sync failed"):
+    with patch.object(rebuild.subprocess, "run", run), pytest.raises(RuntimeError, match="rclone sync of"):
         rebuild._push_stage()
     run.side_effect = [MagicMock(returncode=1), MagicMock(returncode=0), MagicMock(returncode=0)]
     run.reset_mock()
@@ -656,7 +656,23 @@ def test_push_never_deletes_gis_layers(tmp_path, monkeypatch):
         rebuild._push_stage()
     _, sync, copy = (c.args[0] for c in run.call_args_list)
     assert sync[:2] == ["rclone", "sync"]
-    assert "gis/layers/**" in sync
+    assert "gis/**" in sync  # only sync deletes
+    assert "--delete-excluded" not in sync
     assert copy[:2] == ["rclone", "copy"]
-    assert copy[3] == "prod:/data/gis/layers"
-    assert {"elevation.tif", "twi.tif", "direct_sun.tif"} <= set(copy)
+    assert copy[3] == "prod:/data/gis"
+    assert {"layers/elevation.tif", "layers/twi.tif", "layers/direct_sun.tif"} <= set(copy)
+
+
+def test_main_applies_leftover_weather_updates_before_preserving_the_old_tree(tmp_path, monkeypatch):
+    monkeypatch.setattr("sys.argv", ["rebuild", "--force"])
+    monkeypatch.setattr(rebuild, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(rebuild, "STAGES", [])
+    monkeypatch.setattr(rebuild, "_start_rebuild_disk_watchdog", lambda *a: None)
+    order = []
+    monkeypatch.setattr(rebuild, "has_staged_updates", lambda path: path == tmp_path / "taxonomy" / "occurrences.parquet")
+    monkeypatch.setattr(rebuild, "run_isolated", lambda fn, path: order.append((fn, path.name)))
+    monkeypatch.setattr(rebuild, "_preserve_old_tree", lambda: order.append("preserve"))
+    monkeypatch.setattr(rebuild, "wipe_data_dir", lambda: order.append("wipe"))
+    with patch("scripts.rebuild.notify"):
+        rebuild.main()
+    assert order == [(rebuild.apply_staged_updates, "occurrences.parquet"), "preserve", "wipe"]

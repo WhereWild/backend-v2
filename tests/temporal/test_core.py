@@ -464,21 +464,26 @@ class TestWeatherCodeSimple:
     def test_heavy_rain(self) -> None:
         assert weather_code_simple(80.0, 10.0, 0.0, 3600) == 65
 
-    def test_slight_snow(self) -> None:
-        # snowfall_water_equivalent = 1mm → 0.1cm → rate 0.1cm/h → code 71
-        assert weather_code_simple(80.0, 0.0, 1.0, 3600) == 71
+    @pytest.mark.parametrize(("swe_mm", "code"), [
+        # 1 mm of water is 0.7 cm of snow; steps at 0.01, 0.2 and 0.8 cm/h
+        (0.01, 3), (0.1, 71), (0.28, 71), (0.3, 73), (1.0, 73), (1.2, 75), (5.0, 75),
+    ])
+    def test_snow_rates(self, swe_mm: float, code: int) -> None:
+        assert weather_code_simple(80.0, 0.0, swe_mm, 3600) == code
+        assert weather_code_array(np.array([80.0]), np.zeros(1), np.array([swe_mm]), 3600.0)[0] == code
 
-    def test_moderate_snow(self) -> None:
-        # 5mm WE → 0.5cm → rate 0.5cm/h → code 73
-        assert weather_code_simple(80.0, 0.0, 5.0, 3600) == 73
-
-    def test_heavy_snow(self) -> None:
-        # 10mm WE → 1.0cm → rate 1.0cm/h → code 75
-        assert weather_code_simple(80.0, 0.0, 10.0, 3600) == 75
+    @pytest.mark.parametrize(("temp", "code"), [(2.0, 55), (0.0, 55), (-1.0, 75), (np.nan, 75), (None, 75)])
+    def test_no_snow_above_freezing(self, temp: float | None, code: int) -> None:
+        # 1.2 mm of precipitation, all of it snow: dense drizzle when warm, not heavy rain
+        assert weather_code_simple(90.0, 1.2, 1.2, 3600, temperature_2m=temp) == code
+        got = weather_code_array(
+            np.array([90.0]), np.array([1.2]), np.array([1.2]), 3600.0, temp=None if temp is None else np.array([temp]),
+        )
+        assert got[0] == code
 
     def test_snow_takes_priority_over_rain(self) -> None:
         # Both precip and snow present: snow check runs first
-        assert weather_code_simple(80.0, 5.0, 5.0, 3600) == 73
+        assert weather_code_simple(80.0, 5.0, 1.0, 3600) == 73
 
     def test_none_on_null_inputs(self) -> None:
         assert weather_code_simple(None, 0.0, 0.0, 3600) is None
@@ -496,16 +501,6 @@ class TestWeatherCodeSimple:
         # Exactly 0.0 precip and 0.0 snow → use cloud cover
         assert weather_code_simple(10.0, 0.0, 0.0, 3600) == 0
 
-    def test_temp_correction_snow_to_rain_when_warm(self) -> None:
-        # 5mm WE → moderate snow (73), but temp=2°C → moderate rain (63)
-        assert weather_code_simple(80.0, 0.0, 5.0, 3600, temperature_2m=2.0) == 63
-
-    def test_temp_correction_heavy_snow_to_rain_when_warm(self) -> None:
-        assert weather_code_simple(80.0, 0.0, 10.0, 3600, temperature_2m=0.5) == 65
-
-    def test_temp_correction_slight_snow_to_rain_when_warm(self) -> None:
-        assert weather_code_simple(80.0, 0.0, 1.0, 3600, temperature_2m=1.0) == 61
-
     def test_temp_correction_rain_to_snow_when_cold(self) -> None:
         # 5mm precip → moderate rain (63), but temp=-2°C → moderate snow (73)
         assert weather_code_simple(80.0, 5.0, 0.0, 3600, temperature_2m=-2.0) == 73
@@ -522,10 +517,10 @@ class TestWeatherCodeSimple:
 
     def test_temp_none_no_correction(self) -> None:
         # Without temperature, snow code is returned as-is
-        assert weather_code_simple(80.0, 0.0, 5.0, 3600) == 73
+        assert weather_code_simple(80.0, 0.0, 1.0, 3600) == 73
 
     def test_temp_nan_no_correction(self) -> None:
-        assert weather_code_simple(80.0, 0.0, 5.0, 3600, temperature_2m=np.nan) == 73
+        assert weather_code_simple(80.0, 0.0, 1.0, 3600, temperature_2m=np.nan) == 73
 
 
 # ---------------------------------------------------------------------------
@@ -575,16 +570,9 @@ class TestWeatherCodeArray:
 
     def test_snow_priority_over_rain(self) -> None:
         result = weather_code_array(
-            np.array([80.0]), np.array([5.0]), np.array([5.0]), 3600.0
+            np.array([80.0]), np.array([5.0]), np.array([1.0]), 3600.0
         )
         assert result[0] == pytest.approx(73.0)
-
-    def test_temp_snow_to_rain_when_warm(self) -> None:
-        result = weather_code_array(
-            np.array([90.0]), np.array([0.0]), np.array([10.0]), 3600.0,
-            temp=np.array([2.0]),
-        )
-        assert result[0] == pytest.approx(65.0)
 
     def test_temp_rain_to_snow_when_cold(self) -> None:
         result = weather_code_array(
@@ -615,7 +603,7 @@ class TestWeatherCodeArray:
 
     def test_temp_vectorized_mixed_corrections(self) -> None:
         cloud = np.array([90.0, 90.0, 90.0])
-        precip = np.array([0.0, 10.0, 0.0])
+        precip = np.array([10.0, 10.0, 10.0])
         snow = np.array([10.0, 0.0, 10.0])
         t = np.array([2.0, -2.0, -2.0])  # warm, cold, cold
         result = weather_code_array(cloud, precip, snow, 3600.0, temp=t)

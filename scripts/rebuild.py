@@ -58,6 +58,7 @@ from config.config import load_config
 from util.atomic import write_json_atomic
 from util.disk import start_disk_watchdog
 from util.isolation import run_isolated
+from util.temporal import apply_staged_updates, has_staged_updates
 
 DATA_DIR = Path("data")
 SYNC_STATE_PATH = Path("data/sync_state.json")
@@ -199,91 +200,69 @@ def _push_stage() -> None:
         print(f"  Removing local {tmp_dir} (scratch/spill space — never meant to be pushed)")
         shutil.rmtree(tmp_dir)
 
-    transfers = os.environ.get("WW_RCLONE_TRANSFERS", "16")
-    flags = [
-        "--exclude", "taxonomy/cache/**",
-        "--exclude", "gis/temporal/**",
-        # Copied separately below: sync deletes what isn't here, and a layer
-        # missing here may well exist only on prod (WW_REMOTE_LAYERS).
-        "--exclude", "gis/layers/**",
-        # Source data and crops of other projects that share data/gis; the API
-        # reads none of it.
-        "--exclude", "gis/layers_utah/**",
-        "--exclude", "gis/utah_*",
-        "--exclude", "gis/utah_lidar/**",
-        "--exclude", "gis/slco_lidar/**",
-        "--exclude", "gis/elevation_slc.tif",
-        "--exclude", "gis/macrostrat_*/**",
-        # The whole basemap tile tree (basemap.pmtiles, styles/, fonts/,
-        # _src/, _test/) is pushed by scripts/gis/build_basemap_tiles.py's
-        # own _push_basemap_files, on its own cron — entirely separate from
-        # this pipeline (see that module's docstring for why). Excluded
-        # here so a taxonomy rebuild's push never touches it — deliberately
-        # NOT paired with --delete-excluded below, since that would delete
-        # the basemap pipeline's already-pushed files from the remote on
-        # every taxonomy push instead of just leaving them alone.
-        "--exclude", "gis/tiles/**",
-        "--exclude", "tmp/**",
-        # download_geomorphons' working tiles (tens of GB, kept locally only
-        # so --force can rebuild the COG without days of recompute) — prod
-        # only needs the final gis/layers/geomorphons.tif.
-        "--exclude", "gis/geomorphons_equi7_tiles/**",
-        "--exclude", "gis/geomorphons_1deg_tiles/**",
-        "--exclude", "gis/geomorphons_scratch/**",
-        # download_dem's raw downloads and fill_twi_gaps' working files.
-        "--exclude", "gis/dem_raw/**",
-        "--exclude", "gis/twi_fill/**",
-        "--exclude", "gis/terrain_light_equi7_tiles/**",
-        "--exclude", "gis/terrain_light_1deg_tiles/**",
-        "--exclude", "gis/terrain_light_scratch/**",
-        # pipeline_state.json/temporal_state.json/basemap_state.json are
-        # each already kept current on prod via their own dedicated HTTP
-        # push endpoints (_push_pipeline_state here, plus main.py's
-        # /internal/temporal-state and /internal/basemap-state) — those
-        # run *inside* the prod api container, which runs as root, so any
-        # copy they write lands root-owned on the host. Syncing the local
-        # copies here too meant this rclone sync (running as the deploy's
-        # own unprivileged SFTP user, not root) would then fail outright
-        # trying to overwrite a file it doesn't own — real incident, not
-        # theoretical. /status's
-        # _status_pipeline() already prefers the push-populated file over
-        # a synced one anyway, so excluding these from the sync loses
-        # nothing.
-        "--exclude", "pipeline_state.json",
-        "--exclude", "temporal_state.json",
-        "--exclude", "basemap_state.json",
-    ]
     common = [
-        "--transfers", transfers,
+        "--transfers", os.environ.get("WW_RCLONE_TRANSFERS", "16"),
         # rclone logs --stats at INFO by default, below its own default
         # NOTICE level, so without this the push printed no progress at all.
         "--stats-log-level", "NOTICE",
         "--stats-one-line", "--stats", "1m",
     ]
-    print(f"  rclone sync {DATA_DIR} → {dest}")
-    r = subprocess.run(["rclone", "sync", str(DATA_DIR), dest, *flags, *common])
-    if r.returncode != 0:
-        raise RuntimeError(f"rclone sync failed with exit code {r.returncode}")
 
-    # GIS layers: new and changed files only, nothing is ever deleted on prod
-    # (a retired layer has to be removed there by hand).
-    layers_dir = DATA_DIR / "gis" / "layers"
-    if layers_dir.is_dir():
-        layers_dest = f"{dest.rstrip('/')}/gis/layers"
-        print(f"  rclone copy {layers_dir} → {layers_dest}")
-        r = subprocess.run([
-            "rclone", "copy", str(layers_dir), layers_dest,
-            # The largest layers live on prod's second disk (served from
-            # WHEREWILD_EXTRA_LAYERS_DIRS), not
-            # on its NVMe — pushed there separately, so they must stay out of
-            # this copy or it would fill the NVMe.
-            "--exclude", "elevation.tif",
-            "--exclude", "twi.tif",
-            "--exclude", "direct_sun.tif",
-            *common,
-        ])
+    def rclone(command: str, source: Path, target: str, excludes: list[str]) -> None:
+        print(f"  rclone {command} {source} → {target}")
+        flags = [arg for pattern in excludes for arg in ("--exclude", pattern)]
+        r = subprocess.run(["rclone", command, str(source), target, *flags, *common])
         if r.returncode != 0:
-            raise RuntimeError(f"rclone copy of the GIS layers failed with exit code {r.returncode}")
+            raise RuntimeError(f"rclone {command} of {source} failed with exit code {r.returncode}")
+
+    # sync also deletes what isn't here, except what is excluded.
+    rclone("sync", DATA_DIR, dest, [
+        "gis/**",
+        "cache/**",
+        "tmp/**",
+        "taxonomy/cache/**",
+        # Each already kept current on prod via its own HTTP push endpoint
+        # (_push_pipeline_state here, plus main.py's /internal/temporal-state
+        # and /internal/basemap-state). Those run inside the prod api container
+        # as root, so the files are root-owned and this sync (the deploy's own
+        # SFTP user) would fail trying to overwrite them.
+        "pipeline_state.json",
+        "temporal_state.json",
+        "basemap_state.json",
+    ])
+
+    # GIS data: new and changed files only, nothing is ever deleted on prod.
+    # What isn't here may well exist only there (WW_REMOTE_LAYERS); a retired
+    # layer has to be removed there by hand.
+    if (DATA_DIR / "gis").is_dir():
+        rclone("copy", DATA_DIR / "gis", f"{dest.rstrip('/')}/gis", [
+            "temporal/**",
+            # Pushed by scripts/gis/build_basemap_tiles.py on its own cron.
+            "tiles/**",
+            # The largest layers live on prod's second disk (served from
+            # WHEREWILD_EXTRA_LAYERS_DIRS), not on its NVMe, which they would
+            # fill — pushed there separately.
+            "layers/elevation.tif",
+            "layers/twi.tif",
+            "layers/direct_sun.tif",
+            # Source data and crops of other projects that share data/gis; the
+            # API reads none of it.
+            "layers_utah/**",
+            "utah_*",
+            "utah_lidar/**",
+            "slco_lidar/**",
+            "elevation_slc.tif",
+            "macrostrat_*/**",
+            # Working files of the layer builds.
+            "geomorphons_equi7_tiles/**",
+            "geomorphons_1deg_tiles/**",
+            "geomorphons_scratch/**",
+            "dem_raw/**",
+            "twi_fill/**",
+            "terrain_light_equi7_tiles/**",
+            "terrain_light_1deg_tiles/**",
+            "terrain_light_scratch/**",
+        ])
 
     if STATUS_PUSH_URL:
         import urllib.request
@@ -521,6 +500,12 @@ def main() -> None:
             "stages": existing.get("stages", {}) if resuming else {},
             "error": None,
         })
+
+        # Weather values an interrupted enrich_temporal had finished: in before
+        # any stage replaces, reorders or reads the file.
+        occurrences = DATA_DIR / "taxonomy" / "occurrences.parquet"
+        if has_staged_updates(occurrences) and not args.re_enrich:
+            run_isolated(apply_staged_updates, occurrences)
 
         if not resuming and not args.stage:
             if args.re_enrich:

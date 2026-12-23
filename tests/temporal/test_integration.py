@@ -9,7 +9,7 @@ Each test:
   - Builds a minimal synthetic occurrence parquet at a known fixture location.
   - Mocks _download_chunk and OmFileReader so process_chunk uses fixture
     time series instead of real S3 .om files.
-  - Runs process_chunk → write_back (or derive_* for derived vars).
+  - Runs process_chunk → stage_updates + apply_staged_updates (or derive_* for derived vars).
   - Asserts output columns match expected_window() — the same ground-truth
     helper used to verify the fixture data itself.
 """
@@ -26,15 +26,15 @@ from tests.temporal.conftest import expected_window
 from util.temporal import (
     ChunkIndex,
     ChunkRange,
-    _apply_updates_arrow,
+    apply_staged_updates,
     derive_vpd,
     map_to_worklist,
     process_chunk,
     process_chunk_mode,
+    stage_updates,
     vpd_kpa,
     weather_code_simple,
     window_steps,
-    write_back,
 )
 
 pytestmark = pytest.mark.usefixtures("require_fixtures")
@@ -61,6 +61,12 @@ class _FakeReader:
 
     def close(self) -> None:
         pass
+
+
+def write_back(updates) -> None:
+    stage_updates(updates)
+    for path in updates:
+        apply_staged_updates(Path(path))
 
 
 def _write_occ(path, lat: float, lon: float, ts: float) -> None:
@@ -524,29 +530,6 @@ class TestProcessChunkEdgeCases:
         # time_idx=5, need=(23-5)=18, prev_len=18
         # combined[0..23] = [2.0]*18 + [1.0]*6 → sum = 42
         assert result["precipitation_sum_24h"][0] == pytest.approx(42.0, abs=1e-3)
-
-
-# ---------------------------------------------------------------------------
-# _apply_updates_arrow — updating an existing column
-# ---------------------------------------------------------------------------
-
-class TestApplyUpdatesArrow:
-    def test_updates_existing_column(self):
-        table = pa.table({
-            "decimalLatitude": pa.array([52.52]),
-            "precipitation_sum_24h": pa.array([-999.0]),
-        })
-        updates = {"precipitation_sum_24h": [(np.array([0]), np.array([42.0]))]}
-        result = _apply_updates_arrow(table, updates)
-        assert result["precipitation_sum_24h"][0].as_py() == pytest.approx(42.0)
-        assert "decimalLatitude" in result.column_names
-
-    def test_existing_column_not_duplicated(self):
-        table = pa.table({"col_a": pa.array([1.0])})
-        updates = {"col_a": [(np.array([0]), np.array([99.0]))]}
-        result = _apply_updates_arrow(table, updates)
-        assert result.column_names.count("col_a") == 1
-        assert result["col_a"][0].as_py() == pytest.approx(99.0)
 
 
 # ---------------------------------------------------------------------------

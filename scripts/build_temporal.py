@@ -404,7 +404,10 @@ def _accumulate_hours(
 class _SharedSums:
     """Sums that several windows of one run need: those that reach further back
     than ERA5 all have the same GFS hours. Whoever comes first adds them up, the
-    others wait for it. The arrays must not be changed."""
+    others wait for it. The arrays must not be changed.
+
+    A key ends with the first and last hour: a forecast further ahead goes on
+    from the sums of the one before, which start at the same hour."""
 
     def __init__(self, max_bytes: int = 4 * 2**30) -> None:
         self._max_bytes = max_bytes
@@ -412,6 +415,14 @@ class _SharedSums:
         self._lock = threading.Lock()
         self._futures: OrderedDict[tuple, Future] = OrderedDict()
         self._sizes: dict[tuple, int] = {}
+
+    def beginning(self, key: tuple) -> tuple[float, tuple[list[np.ndarray], int]] | None:
+        """(last hour, sums) of the longest finished sums that start like the key's."""
+        with self._lock:
+            ends = [k[-1] for k, size in self._sizes.items() if k[:-1] == key[:-1] and k[-1] < key[-1] and size]
+            if not ends:
+                return None
+            return max(ends), self._futures[(*key[:-1], max(ends))].result()
 
     def get(self, key: tuple, compute: Callable[[], tuple[list[np.ndarray], int] | None]) -> tuple[list[np.ndarray], int] | None:
         with self._lock:
@@ -480,6 +491,14 @@ def _build_window(
         with _long_builds if _hour_count(hours, step) >= _LONG_WINDOW_H else nullcontext():
             return _accumulate_hours(var_id, cfg, bucket, hours, era5_cidx if bucket == "era5" else gfs_cidx)
 
+    def go_on(shared: _SharedSums, key: tuple, bucket: str, hours: Hours) -> tuple[list[np.ndarray], int] | None:
+        begun = shared.beginning(key)
+        if begun is None:
+            return add_up(bucket, hours)
+        last, (totals, n) = begun
+        rest = add_up(bucket, (last + step, hours[1]))
+        return None if rest is None else ([a + b for a, b in zip(totals, rest[0])], n + rest[1])
+
     sums: dict[str, np.ndarray] = {}
     counts = {"era5": 0, "stable": 0, "forecast": 0}
     for bucket, hours in new.items():
@@ -503,8 +522,8 @@ def _build_window(
                 got = add_up(bucket, part)
             else:
                 # Both kinds of GFS hours come from the same files
-                source = "era5" if bucket == "era5" else "gfs"
-                got = shared.get((var_id, source, *(round(ts) for ts in part)), partial(add_up, bucket, part))
+                key = (var_id, "era5" if bucket == "era5" else "gfs", *(round(ts) for ts in part))
+                got = shared.get(key, partial(go_on, shared, key, bucket, part))
             if got is None:
                 totals, n = None, 0
                 break

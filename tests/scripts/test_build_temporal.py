@@ -1127,6 +1127,23 @@ def test_shared_sums_are_added_up_once_and_dropped_when_too_many():
     assert calls == [1, 2, 3, 1]
 
 
+def test_a_forecast_goes_on_from_the_one_before(small_world, tmp_path, monkeypatch):
+    cfg, era5, gfs = _slide_world("precipitation")
+    read = []
+    accumulate = bt._accumulate_hours
+    monkeypatch.setattr(bt, "_accumulate_hours", lambda *a: read.append((a[2], bt._hour_count(a[3], 3600))) or accumulate(*a))
+    small_world["cycle"] = 192
+    for name, shared in (("on", bt._SharedSums()), ("alone", None)):
+        read.clear()
+        for ahead in (0, 24, 72):
+            now, era5_end, cycle = (_SLIDE_T0 + h * 3600 for h in (200 + ahead, 180, 192))
+            bt._build_window("precipitation", cfg, 168, "w", now, era5_end, now, era5, gfs, str(tmp_path / f"{name}{ahead}"),
+                             cycle_init_ts=cycle, shared=shared)
+        assert [n for bucket, n in read if bucket == "forecast"] == ([9, 24, 48] if shared else [9, 33, 81])
+    for ahead in (0, 24, 72):
+        _assert_same_state("precipitation", tmp_path / f"on{ahead}", tmp_path / f"alone{ahead}", ahead)
+
+
 def test_shared_sums_pass_errors_on_and_try_again():
     shared = bt._SharedSums()
 

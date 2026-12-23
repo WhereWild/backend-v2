@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import json
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -1089,3 +1091,65 @@ def test_wrongly_moved_state_is_not_built_on(small_world, tmp_path):
         bt._build_window("temperature_2m", cfg, 24, "w", *(t + 3600 * (n != 1) for n, t in enumerate(times)), era5, gfs, str(tmp_path / name),
                          cycle_init_ts=_SLIDE_T0 + 192 * 3600, state=state)
     _assert_same_state("temperature_2m", tmp_path / "bad", tmp_path / "good", "recovered")
+
+
+@pytest.mark.parametrize("var_id", _SLIDE_VARS)
+def test_windows_that_share_sums_equal_windows_that_do_not(var_id, small_world, tmp_path):
+    cfg, era5, gfs = _slide_world(var_id)
+    shared = bt._SharedSums()
+    first, second = _SLIDE_STEPS[4], _SLIDE_STEPS[6]
+    for window_h in (8, 24, 72, 168):
+        for where, sums in (("alone", None), ("shared", shared)):
+            for step in (first, second):
+                small_world["cycle"] = first[2]  # the files stay the same during a run
+                now, era5_end, cycle = (_SLIDE_T0 + h * 3600 for h in step)
+                out = tmp_path / f"{where}{window_h}"
+                bt._build_window(var_id, cfg, window_h, "w", now, era5_end, now, era5, gfs, str(out),
+                                 cycle_init_ts=cycle, state=bt.load_raster_state(str(out), var_id, "w"), shared=sums)
+        _assert_same_state(var_id, tmp_path / f"shared{window_h}", tmp_path / f"alone{window_h}", window_h)
+
+
+def test_shared_sums_are_added_up_once_and_dropped_when_too_many():
+    shared = bt._SharedSums(max_bytes=800)
+    calls = []
+
+    def compute(key):
+        calls.append(key)
+        time.sleep(0.02)
+        return [np.full(50, float(key))], 1
+
+    with ThreadPoolExecutor(8) as pool:
+        got = list(pool.map(lambda _: shared.get((1,), lambda: compute(1)), range(8)))
+    assert calls == [1]
+    assert all(g[0][0][0] == 1 for g in got)
+    for key in (2, 3, 1):  # 400 bytes each: the third pushes out the first
+        shared.get((key,), lambda key=key: compute(key))
+    assert calls == [1, 2, 3, 1]
+
+
+def test_a_forecast_goes_on_from_the_one_before(small_world, tmp_path, monkeypatch):
+    cfg, era5, gfs = _slide_world("precipitation")
+    read = []
+    accumulate = bt._accumulate_hours
+    monkeypatch.setattr(bt, "_accumulate_hours", lambda *a: read.append((a[2], bt._hour_count(a[3], 3600))) or accumulate(*a))
+    small_world["cycle"] = 192
+    for name, shared in (("on", bt._SharedSums()), ("alone", None)):
+        read.clear()
+        for ahead in (0, 24, 72):
+            now, era5_end, cycle = (_SLIDE_T0 + h * 3600 for h in (200 + ahead, 180, 192))
+            bt._build_window("precipitation", cfg, 168, "w", now, era5_end, now, era5, gfs, str(tmp_path / f"{name}{ahead}"),
+                             cycle_init_ts=cycle, shared=shared)
+        assert [n for bucket, n in read if bucket == "forecast"] == ([9, 24, 48] if shared else [9, 33, 81])
+    for ahead in (0, 24, 72):
+        _assert_same_state("precipitation", tmp_path / f"on{ahead}", tmp_path / f"alone{ahead}", ahead)
+
+
+def test_shared_sums_pass_errors_on_and_try_again():
+    shared = bt._SharedSums()
+
+    def fail():
+        raise OSError("no such file")
+
+    with pytest.raises(OSError, match="no such file"):
+        shared.get((1,), fail)
+    assert shared.get((1,), lambda: None) is None

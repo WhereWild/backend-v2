@@ -5,6 +5,9 @@
 """Builds a small real index, then checks tile queries against brute-force answers."""
 
 import shutil
+import time
+from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 
 import numpy as np
 import pandas as pd
@@ -267,3 +270,21 @@ def test_an_index_of_another_file_is_not_used(index, occurrences):
     df = occurrences.iloc[: len(occurrences) // 2]
     df.to_parquet(ot.OCCURRENCE_TILES_FILE)
     assert ot._index() is None
+
+
+def test_many_first_requests_load_the_index_once(index, monkeypatch):
+    index()
+    loads = []
+
+    def slow_open(directory):
+        loads.append(directory)
+        time.sleep(0.05)
+        return ot.OccurrenceIndex(directory)
+
+    monkeypatch.setattr(ot, "_open_index", lru_cache(maxsize=1)(slow_open))
+    had_index = any(ot.OCCURRENCE_INDEX_DIR.glob("*/meta.json"))
+    with ThreadPoolExecutor(16) as pool:
+        frames = list(pool.map(lambda _: ot.query_tile(SPECIES, 0, 0, 0, variable_id="bio1")[0], range(16)))
+    assert all(len(f) == len(frames[0]) > 0 for f in frames)
+    if had_index:
+        assert len(loads) == 1

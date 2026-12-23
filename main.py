@@ -4,6 +4,7 @@
 
 import asyncio
 import csv
+import gzip
 import io
 import json
 import math
@@ -36,7 +37,7 @@ from starlette.concurrency import run_in_threadpool
 import util.rankings as rankings
 from config.config import load_config
 from scripts.build_tree import _is_usable_license, _normalize_license_url
-from util import citations, descriptions, download, gis, taxa, tiles, units, upload
+from util import citations, descriptions, download, gis, occurrence_tiles, taxa, tiles, units, upload
 from util.rankings import POSITION_FILE, RANKINGS_FILE
 from util.stats import (
     CATALOG_NUMBER_INDEX_FILE,
@@ -181,6 +182,8 @@ _RATE_LIMIT_SUBTREE_RAW = "20/minute"
 _RATE_LIMIT_DOWNLOAD = "5/minute"
 _RATE_LIMIT_UPLOAD = "5/minute"
 _RATE_LIMIT_TILES = "1000/minute"
+# One viewport is ~4-12 occurrence tiles, so this has to be sized per pan, not per page.
+_RATE_LIMIT_OCCURRENCE_TILES = "3000/minute"
 _RATE_LIMIT_SATELLITE = "120/minute"
 _RATE_LIMIT_TILE_RANGE = "30/minute"
 
@@ -670,7 +673,7 @@ async def push_basemap_state(body: dict):
 
 
 def _status_pipeline() -> dict | None:
-    # Prefer push-populated file (gambaby); fall back to local sync_state.json (GamBase)
+    # Prefer push-populated file (production); fall back to local sync_state.json (rebuild host)
     path = _PIPELINE_STATE_PATH if _PIPELINE_STATE_PATH.exists() else _SYNC_STATE_PATH
     if not path.exists():
         return None
@@ -853,6 +856,7 @@ def _cached_list_variables(
     deploy_version: str, data_version: str, temporal_version: str,
 ) -> list:
     forecast_suffix = f"__f{forecast_h:03d}h" if forecast_h in _VALID_FORECAST_HOURS and forecast_h > 0 else ""
+    forecast_hours = tiles.forecast_hours_by_layer()
     result = []
     for layer, category in tiles.load_layers_with_category():
         value_type = _VALUE_TYPE_MAP.get(layer.get("value_type", ""), "continuous")
@@ -885,6 +889,7 @@ def _cached_list_variables(
             "group_label": layer.get("group_label") or None,
             "agg": layer.get("agg") or None,
             "version": tiles.get_layer_version(layer, forecast_suffix),
+            "forecast_hours": forecast_hours.get(f"{layer.get('var_id')}_{layer.get('window_label')}", []),
             "composition_group": layer.get("composition_group") or None,
             "composition_axis": layer.get("composition_axis") or None,
             "composition_label": layer.get("composition_label") or None,
@@ -959,8 +964,11 @@ def _lookup_temporal_value_at_timestamp(
     }))
 
     for layer in candidates:
+        window = variable.removeprefix(f"{layer.id}_{layer.agg}_").removesuffix("h")
+        if not window.isdigit() or int(window) not in layer.windows:
+            continue
         try:
-            updates = upload._process_one_layer(layer, occ_table)
+            updates = upload._process_one_layer(layer, occ_table, windows=[int(window)])
         except Exception:
             continue
         pairs = updates.get("__upload__", {}).get(variable)
@@ -1535,6 +1543,9 @@ def _cached_get_taxon(taxon_id: str, unit_system: str | None, data_version: str)
         "description_profile": description_profile,
         "observation_count": observation_count,
         "large_taxon": large_taxon,
+        # Whether the map can show this taxon through /occurrences/tiles even
+        # though the whole-taxon /occurrences endpoint rejects it.
+        "occurrence_tiles": occurrence_tiles.is_available(),
     }
 
 
@@ -2081,6 +2092,19 @@ def _cached_get_species_environment_base(
     }
 
 
+def _sample_large_taxon(
+    taxon: dict, variable_id: str, extra_filters: list[dict], polygon: BaseGeometry | None,
+    layers_by_id: dict[str, dict], filters: occurrence_tiles.OccurrenceFilters,
+) -> tuple[pd.DataFrame, float]:
+    """(rows, total / sampled) for filtered stats on a taxon too large to load whole."""
+    columns = {variable_id, *(f["variable"] for f in extra_filters)}
+    columns.update(composition_group_members(layers_by_id).get(variable_id) or ())
+    df, total = occurrence_tiles.sample_rows(
+        taxon, columns, filters, bounds=polygon.bounds if polygon is not None else None,
+    )
+    return df, (total / len(df) if len(df) else 1.0)
+
+
 @app.get("/species/{taxon_id}/environment/{variable_id}")
 @limiter.limit(_RATE_LIMIT_SUBTREE_RAW)
 def get_species_environment(
@@ -2111,16 +2135,28 @@ def get_species_environment(
         location is not None or phenology_norm is not None or start_ts is not None
         or end_ts is not None or extra_filters or polygon_geom is not None
     ) and layer is not None:
-        _reject_if_large_taxon(taxon)
+        use_sample = _is_expensive_subtree_taxon(taxon) and occurrence_tiles.is_available()
+        if not use_sample:
+            _reject_if_large_taxon(taxon)
         filter_col = _location_filter_col(location) if location is not None else None
         if location is None or filter_col is not None:
             all_layers_by_id = {lyr["id"]: lyr for lyr in tiles.load_layers()}
+            sampled_df, sample_scale = None, 1.0
+            if use_sample:
+                sampled_df, sample_scale = _sample_large_taxon(
+                    taxon, variable_id, extra_filters, polygon_geom, all_layers_by_id,
+                    _occurrence_filters(location, phenology_norm, start_ts, end_ts),
+                )
             result = compute_location_filtered_stats(
                 taxon, variable_id, filter_col, location, layer,
                 phenology=phenology_norm, start_ts=start_ts, end_ts=end_ts,
                 storage=_storage, layer_meta=all_layers_by_id,
-                extra_filters=extra_filters, polygon=polygon_geom,
+                extra_filters=extra_filters, polygon=polygon_geom, df=sampled_df,
             )
+            if result is not None and sample_scale != 1.0:
+                result["observation_count"] = round(result["observation_count"] * sample_scale)
+                if "count" in result.get("stats", {}):
+                    result["stats"]["count"] = result["observation_count"]
             if result is not None:
                 if result["type"] == "continuous":
                     stats = result["stats"]
@@ -2518,6 +2554,156 @@ def get_species_occurrences(
     end_ts: int | None = None,
 ):
     return _cached_get_species_occurrences(taxon_id, location, phenology, start_ts, end_ts, _DATA_VERSION)
+
+
+def _occurrence_filters(
+    location: str | None, phenology: str | None, start_ts: int | None, end_ts: int | None,
+    slices: list[dict] | None = None,
+) -> occurrence_tiles.OccurrenceFilters:
+    phenology_norm = phenology.strip().lower() if phenology else None
+    if phenology_norm is not None and phenology_norm not in _PHENOLOGY_VALUES:
+        raise HTTPException(status_code=400, detail=f"Invalid phenology value: {phenology!r}")
+    return occurrence_tiles.OccurrenceFilters(
+        location_col=_location_filter_col(location) if location is not None else None,
+        location=location, phenology=phenology_norm, start_ts=start_ts, end_ts=end_ts,
+        slices=tuple(slices or ()),
+    )
+
+
+def _occurrence_tile_taxon(taxon_id: str) -> dict:
+    taxon = taxa.get_taxon_by_id(taxon_id) or taxa.get_taxon_by_slug(taxon_id)
+    if taxon is None:
+        raise HTTPException(status_code=404, detail="Taxon not found")
+    if not occurrence_tiles.is_available():
+        raise HTTPException(status_code=503, detail="Occurrence tiles have not been built")
+    if occurrence_tiles.level_for_rank(taxon["rank"]) is None:
+        raise HTTPException(status_code=400, detail="unsupported_rank")
+    return taxon
+
+
+def _optional_strings(df: pd.DataFrame, column: str) -> list[str | None]:
+    if column not in df.columns:
+        return [None] * len(df)
+    return [v if isinstance(v, str) and v else None for v in df[column].tolist()]
+
+
+def _occurrence_tile_payload(df: pd.DataFrame, layer: dict | None, unit_system: str | None) -> dict:
+    """Column-oriented tile body: with thousands of points a tile, repeating every
+    key and species name per point would dominate the response."""
+    catalog = taxa.load_catalog()
+    taxon_codes, taxon_keys = pd.factorize(df["taxon_key"])
+    license_urls = _optional_strings(df, "mediaLicense")
+    licenses = sorted({u for u in license_urls if u})
+    license_index = {url: i for i, url in enumerate(licenses)}
+    payload: dict = {
+        "count": len(df),
+        "catalog_numbers": df["catalogNumber"].astype(str).tolist(),
+        "latitudes": df["decimalLatitude"].tolist(),
+        "longitudes": df["decimalLongitude"].tolist(),
+        "taxa": [
+            {
+                "taxon_id": str(key),
+                "scientific_name": catalog[str(key)]["scientific_name"].replace("_", " "),
+                "common_name": format_common_name(catalog[str(key)].get("common_name") or "") or None,
+            }
+            for key in taxon_keys
+        ],
+        "taxon_index": taxon_codes.tolist(),
+        "media_urls": _optional_strings(df, "mediaUrl"),
+        "media_attributions": _optional_strings(df, "mediaAttribution"),
+        "licenses": [{"url": url, "label": _license_label(url)} for url in licenses],
+        "license_index": [license_index.get(u) for u in license_urls],
+    }
+    if layer is not None and "value" in df.columns:
+        raw = pd.to_numeric(df["value"], errors="coerce").tolist()
+        values = [None if math.isnan(v) else units.convert_value(v, layer, unit_system) for v in raw]
+        payload["values"] = values
+        known = pd.Series([v for v in values if v is not None], dtype=float)
+        if len(known):
+            q_low, q_high = known.quantile([0.001, 0.999]).tolist()
+            payload["value_range"] = {
+                "min": float(known.min()), "max": float(known.max()), "q01": q_low, "q99": q_high,
+            }
+    return payload
+
+
+@lru_cache(maxsize=2048)
+def _cached_occurrence_tile(
+    taxon_id: str, z: int, x: int, y: int,
+    location: str | None, phenology: str | None, start_ts: int | None, end_ts: int | None,
+    variable: str | None, unit_system: str | None, extra: str | None, detail: int, data_version: str,
+) -> bytes:
+    """Gzipped JSON: caching the encoded body keeps repeat views of a tile free."""
+    taxon = _occurrence_tile_taxon(taxon_id)
+    layer = None
+    if variable is not None:
+        variable_id = _resolve_variable_id(variable)
+        layer = next((lyr for lyr in tiles.load_layers() if lyr["id"] == variable_id), None)
+        if layer is None:
+            raise HTTPException(status_code=404, detail=f"Variable '{variable_id}' not found")
+    df, detail_counts = occurrence_tiles.query_tile(
+        taxon, z, x, y,
+        _occurrence_filters(
+            location, phenology, start_ts, end_ts, _parse_extra_variable_filters(extra, unit_system),
+        ),
+        variable_id=layer["id"] if layer is not None else None, detail=detail,
+    )
+    payload = {**_occurrence_tile_payload(df, layer, unit_system), "detail_counts": detail_counts}
+    body = json.dumps(payload, separators=(",", ":"))
+    return gzip.compress(body.encode(), compresslevel=5)
+
+
+@app.get("/species/{taxon_id}/occurrences/tiles/{z}/{x}/{y}")
+@limiter.limit(_RATE_LIMIT_OCCURRENCE_TILES)
+def get_species_occurrence_tile(
+    request: Request, taxon_id: str, z: int, x: int, y: int,
+    location: str | None = None, phenology: str | None = None,
+    start_ts: int | None = None, end_ts: int | None = None,
+    variable: str | None = None, unit_system: str | None = None,
+    extra: str | None = None, detail: int = 0,
+):
+    """Individual observations for one map tile, thinned to what is legible at
+    that zoom (see util/occurrence_tiles.py). Works for a taxon of any size.
+    `detail` asks for denser or sparser; `detail_counts` says what each would give."""
+    if detail not in occurrence_tiles.DETAILS:
+        raise HTTPException(status_code=400, detail=f"detail must be in {list(occurrence_tiles.DETAILS)}")
+    if not 0 <= z <= occurrence_tiles.MAX_TILE_ZOOM:
+        raise HTTPException(status_code=400, detail=f"z must be between 0 and {occurrence_tiles.MAX_TILE_ZOOM}")
+    if not (0 <= x < 2**z and 0 <= y < 2**z):
+        raise HTTPException(status_code=400, detail=f"x and y must be in [0, {2**z})")
+    body = _cached_occurrence_tile(
+        taxon_id, z, x, y, location, phenology, start_ts, end_ts, variable, unit_system, extra, detail, _DATA_VERSION,
+    )
+    headers = {"Cache-Control": "public, max-age=300", "Vary": "Accept-Encoding"}
+    if "gzip" in request.headers.get("accept-encoding", ""):
+        headers["Content-Encoding"] = "gzip"
+    else:
+        body = gzip.decompress(body)
+    return Response(content=body, media_type="application/json", headers=headers)
+
+
+@lru_cache(maxsize=1024)
+def _cached_occurrence_summary(
+    taxon_id: str, location: str | None, phenology: str | None,
+    start_ts: int | None, end_ts: int | None, extra: str | None, unit_system: str | None, data_version: str,
+) -> dict:
+    taxon = _occurrence_tile_taxon(taxon_id)
+    return occurrence_tiles.summarize(taxon, _occurrence_filters(
+        location, phenology, start_ts, end_ts, _parse_extra_variable_filters(extra, unit_system),
+    ))
+
+
+@app.get("/species/{taxon_id}/occurrences/summary")
+@limiter.limit(_RATE_LIMIT_DETAIL)
+def get_species_occurrence_summary(
+    request: Request, taxon_id: str,
+    location: str | None = None, phenology: str | None = None,
+    start_ts: int | None = None, end_ts: int | None = None,
+    extra: str | None = None, unit_system: str | None = None,
+):
+    """The whole-taxon figures a set of tiles can't provide: total count, time
+    range, and phenology counts under the same filters."""
+    return _cached_occurrence_summary(taxon_id, location, phenology, start_ts, end_ts, extra, unit_system, _DATA_VERSION)
 
 
 @lru_cache(maxsize=1)
@@ -3288,6 +3474,8 @@ def _clear_data_versioned_caches() -> None:
     _cached_get_taxon_env_stats.cache_clear()
     _cached_get_species_environment_base.cache_clear()
     _cached_get_species_occurrences.cache_clear()
+    _cached_occurrence_tile.cache_clear()
+    _cached_occurrence_summary.cache_clear()
     _cached_get_species_locations.cache_clear()
     _cached_list_taxa_ranking_options.cache_clear()
     _cached_rank_density.cache_clear()

@@ -91,7 +91,7 @@ LINKE_TL = 3.0
 MINUTE_STEP = 1              # sun path: every day, every minute of solar time
 STRIP_ROWS = 64              # short kernel launches (a desktop GPU's display watchdog)
 
-# download_geomorphons.WARP_THREADS guards GamBase's flaky core; the GPU box can warp on more.
+# download_geomorphons.WARP_THREADS keeps the rebuild host stable; the GPU box can warp on more.
 WARP_THREADS = int(os.environ.get("TERRAIN_LIGHT_WARP_THREADS", geo.WARP_THREADS))
 
 SHADE_SCALE, SHADE_NODATA = 0.001, 65535

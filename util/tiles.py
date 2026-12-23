@@ -18,6 +18,7 @@ import json
 import math
 import os
 import re
+from collections import defaultdict
 from collections.abc import Collection
 from functools import lru_cache
 from pathlib import Path
@@ -33,6 +34,7 @@ from rasterio.windows import Window
 from rasterio.windows import from_bounds as window_from_bounds
 from rasterio.windows import transform as window_transform
 
+from util.remote_layers import remote_layer_path
 from util.storage import ParquetStorageProxy
 
 CATALOG_PATH = Path("config/gis/catalog.json")
@@ -55,7 +57,8 @@ def _extra_layers_dirs() -> list[Path]:
 def resolve_layer_path(base_dir: Path, filename: str) -> Path:
     """Resolve a layer filename to its actual path.
 
-    Checks base_dir first, then each of _extra_layers_dirs() in order.
+    Checks base_dir first, then each of _extra_layers_dirs() in order, then
+    the layers served from another machine, if any (util.remote_layers).
     Falls back to base_dir / filename if not found anywhere, so callers see
     the expected default location in any resulting FileNotFoundError.
     """
@@ -66,7 +69,7 @@ def resolve_layer_path(base_dir: Path, filename: str) -> Path:
         candidate = extra_dir / filename
         if candidate.exists():
             return candidate
-    return primary
+    return remote_layer_path(filename) or primary
 
 
 _storage = ParquetStorageProxy(
@@ -171,7 +174,7 @@ def _catalog() -> dict:
 
 TEMPORAL_RASTERS_DIR = Path(os.environ.get("WHEREWILD_DATA_ROOT", "data")) / "gis" / "temporal" / "rasters"
 
-_WINDOW_LABELS = {1: "1h", 8: "8h", 24: "24h", 72: "3d", 168: "7d", 720: "30d", 2160: "90d"}
+_WINDOW_LABELS = {1: "1h", 8: "8h", 24: "24h", 72: "3d", 168: "7d", 720: "30d", 2160: "90d", 4320: "180d", 6480: "270d", 8760: "365d"}
 
 _MODEL_GRID_PARAMS: dict[str, dict] = {
     "copernicus_era5":      {"ny": 721,  "nx": 1440, "lat_min": -90.0, "lat_max": 90.0, "lon_min": -180.0, "lon_max": 180.0},
@@ -549,6 +552,18 @@ def _load_temporal_meta(var_id: str, window_label: str, suffix: str = "") -> dic
         return {}
     _meta_cache[path] = (mtime, meta)
     return meta
+
+
+def forecast_hours_by_layer() -> dict[str, list[int]]:
+    """Hours ahead that there are forecast rasters for, by "{var_id}_{window_label}".
+    Only looks at the data directory itself: where rasters are fetched one by
+    one from remote storage there is no cheap way to tell."""
+    found: dict[str, list[int]] = defaultdict(list)
+    for path in sorted(TEMPORAL_RASTERS_DIR.glob("*__f???h.npy")):
+        base, _, hours = path.stem.rpartition("__f")
+        if hours[:-1].isdigit():
+            found[base].append(int(hours[:-1]))
+    return found
 
 
 def get_layer_render_range(layer: dict, forecast_suffix: str = "") -> tuple[float | None, float | None]:

@@ -3,12 +3,12 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
 """
-Fixture-grounded correctness tests for _full_build → _incremental_update continuity.
+Fixture-grounded correctness tests for _build_window → _incremental_update continuity.
 
 Each test:
   1. Patches util.temporal._open_chunk to return the fixture series for every cell.
-  2. Calls bt._full_build at t0 with a realistic ERA5/GFS split.
-  3. Calls bt._incremental_update at t1 (a few hours later, fixed ERA5 end → no
+  2. Calls bt._build_window at t0 with a realistic ERA5/GFS split.
+  3. Calls bt._build_window with that state at t1 (a few hours later, fixed ERA5 end → no
      quality swap; or advancing ERA5 end → quality swap fires).
   4. Asserts the raster cell value matches expected_window(fixture, t1_ts, ...).
 
@@ -113,7 +113,7 @@ def _run_full_then_incremental(
     out_dir = str(tmp_path)
 
     # Phase 1 — full build at t0
-    bt._full_build(
+    bt._build_window(
         var_id, cfg, window_h, window_label,
         now_ts=t0_ts,
         era5_end_ts=era5_end_ts_t0,
@@ -124,19 +124,14 @@ def _run_full_then_incremental(
     )
 
     sums, meta = load_raster_state(out_dir, var_id, window_label)
-    assert sums is not None, "_full_build produced no state files"
+    assert sums is not None, "_build_window produced no state files"
 
     # Phase 2 — incremental at t1
-    bt._incremental_update(
+    bt._build_window(
         var_id, cfg, window_h, window_label,
-        sums={k: v.copy() for k, v in sums.items()},
-        old_meta=meta,
-        now_ts=t1_ts,
-        era5_end_ts=era5_end_ts_t1,
-        gfs_end_ts=t1_ts,
-        era5_cidx=era5_cidx_map,
-        gfs_cidx=gfs_cidx_map,
-        out_dir=out_dir,
+        now_ts=t1_ts, era5_end_ts=era5_end_ts_t1, gfs_end_ts=t1_ts,
+        era5_cidx=era5_cidx_map, gfs_cidx=gfs_cidx_map, out_dir=out_dir,
+        state=({k: v.copy() for k, v in sums.items()}, meta),
     )
 
     loc = _LOC[loc_name]
@@ -299,7 +294,7 @@ class TestIncrementalCloudCoverAvg:
         gfs_cidx_map = {"cloud_cover": _cidx(fixture, "ncep_gfs013")}
         out_dir = str(tmp_path)
 
-        bt._full_build(
+        bt._build_window(
             "cloud_cover", _CLOUD_CFG, 24, "24h",
             now_ts=float(times[600]),
             era5_end_ts=float(times[580]),
@@ -310,16 +305,11 @@ class TestIncrementalCloudCoverAvg:
         )
         for step in range(1, 25):
             sums, meta = load_raster_state(out_dir, "cloud_cover", "24h")
-            bt._incremental_update(
+            bt._build_window(
                 "cloud_cover", _CLOUD_CFG, 24, "24h",
-                sums={k: v.copy() for k, v in sums.items()},
-                old_meta=meta,
-                now_ts=float(times[600 + step]),
-                era5_end_ts=float(times[580]),
-                gfs_end_ts=float(times[600 + step]),
-                era5_cidx=cidx_map,
-                gfs_cidx=gfs_cidx_map,
-                out_dir=out_dir,
+                now_ts=float(times[600 + step]), era5_end_ts=float(times[580]), gfs_end_ts=float(times[600 + step]),
+                era5_cidx=cidx_map, gfs_cidx=gfs_cidx_map, out_dir=out_dir,
+                state=({k: v.copy() for k, v in sums.items()}, meta),
             )
 
         loc = _LOC["london"]
@@ -395,7 +385,7 @@ class TestIncrementalQualitySwap:
         cidx_gfs = {"cloud_cover": _cidx(fixture, "ncep_gfs013")}
         out_dir = str(tmp_path)
 
-        bt._full_build(
+        bt._build_window(
             "cloud_cover", _CLOUD_CFG, 168, "7d",
             now_ts=float(times[700]),
             era5_end_ts=float(times[600]),
@@ -406,16 +396,12 @@ class TestIncrementalQualitySwap:
         )
 
         sums, meta = load_raster_state(out_dir, "cloud_cover", "7d")
-        bt._incremental_update(
+        bt._build_window(
             "cloud_cover", _CLOUD_CFG, 168, "7d",
-            sums={k: v.copy() for k, v in sums.items()},
-            old_meta=meta,
-            now_ts=float(times[710]),
-            era5_end_ts=float(times[620]),  # ERA5 advanced 20h → large swap
-            gfs_end_ts=float(times[710]),
-            era5_cidx=cidx_era5,
-            gfs_cidx=cidx_gfs,
-            out_dir=out_dir,
+            # ERA5 advanced 20h → large swap
+            gfs_end_ts=float(times[710]), now_ts=float(times[710]), era5_end_ts=float(times[620]),
+            era5_cidx=cidx_era5, gfs_cidx=cidx_gfs, out_dir=out_dir,
+            state=({k: v.copy() for k, v in sums.items()}, meta),
         )
 
         loc = _LOC["london"]
@@ -452,7 +438,7 @@ class TestIncrementalCumulativeDrift:
         cidx_gfs = {"temperature_2m": _cidx(fixture, "ncep_gfs013")}
         out_dir = str(tmp_path)
 
-        bt._full_build(
+        bt._build_window(
             "temperature_2m", _TEMP_CFG, 24, "24h",
             now_ts=float(times[start_hour]),
             era5_end_ts=era5_end_ts,
@@ -465,16 +451,11 @@ class TestIncrementalCumulativeDrift:
         for step in range(1, n_steps + 1):
             sums, meta = load_raster_state(out_dir, "temperature_2m", "24h")
             assert sums is not None, f"state missing at step {step}"
-            bt._incremental_update(
+            bt._build_window(
                 "temperature_2m", _TEMP_CFG, 24, "24h",
-                sums={k: v.copy() for k, v in sums.items()},
-                old_meta=meta,
-                now_ts=float(times[start_hour + step]),
-                era5_end_ts=era5_end_ts,
-                gfs_end_ts=float(times[start_hour + step]),
-                era5_cidx=cidx_era5,
-                gfs_cidx=cidx_gfs,
-                out_dir=out_dir,
+                now_ts=float(times[start_hour + step]), era5_end_ts=era5_end_ts, gfs_end_ts=float(times[start_hour + step]),
+                era5_cidx=cidx_era5, gfs_cidx=cidx_gfs, out_dir=out_dir,
+                state=({k: v.copy() for k, v in sums.items()}, meta),
             )
 
         final_hour = start_hour + n_steps
@@ -502,7 +483,7 @@ class TestIncrementalCumulativeDrift:
         cidx_gfs = {"cloud_cover": _cidx(fixture, "ncep_gfs013")}
         out_dir = str(tmp_path)
 
-        bt._full_build(
+        bt._build_window(
             "cloud_cover", _CLOUD_CFG, 24, "24h",
             now_ts=float(times[start_hour]),
             era5_end_ts=era5_end_ts,
@@ -515,16 +496,11 @@ class TestIncrementalCumulativeDrift:
         for step in range(1, n_steps + 1):
             sums, meta = load_raster_state(out_dir, "cloud_cover", "24h")
             assert sums is not None
-            bt._incremental_update(
+            bt._build_window(
                 "cloud_cover", _CLOUD_CFG, 24, "24h",
-                sums={k: v.copy() for k, v in sums.items()},
-                old_meta=meta,
-                now_ts=float(times[start_hour + step]),
-                era5_end_ts=era5_end_ts,
-                gfs_end_ts=float(times[start_hour + step]),
-                era5_cidx=cidx_era5,
-                gfs_cidx=cidx_gfs,
-                out_dir=out_dir,
+                now_ts=float(times[start_hour + step]), era5_end_ts=era5_end_ts, gfs_end_ts=float(times[start_hour + step]),
+                era5_cidx=cidx_era5, gfs_cidx=cidx_gfs, out_dir=out_dir,
+                state=({k: v.copy() for k, v in sums.items()}, meta),
             )
 
         final_hour = start_hour + n_steps

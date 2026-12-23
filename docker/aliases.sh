@@ -933,8 +933,14 @@ pdb() {
     return 1
   fi
 
-  PYTHONUNBUFFERED=1 setsid --wait uv run --env-file /workspace/.env python -u -m "$module_dotted" "$@" > "$log_file" 2>&1 &
-  echo "$!" > "$pid_file"
+  # The pid file must hold the new session's leader so pdbs can kill the whole
+  # group. In an interactive shell the background job is a process-group
+  # leader, so setsid forks first and $! is only a wrapper: pdbs then killed
+  # the wrapper and left the script running. The child writes its own pid.
+  rm -f "$pid_file"
+  PYTHONUNBUFFERED=1 setsid bash -c 'echo $$ > "$0"; shift; exec "$@"' "$pid_file" _ \
+    uv run --env-file /workspace/.env python -u -m "$module_dotted" "$@" > "$log_file" 2>&1 &
+  for _ in 1 2 3 4 5 6 7 8 9 10; do [[ -s "$pid_file" ]] && break; sleep 0.1; done
   echo "pdb started: $log_file"
 }
 
@@ -961,7 +967,7 @@ pdbs() {
       echo "pdbs stopped: $log_name"
     else
       local fallback_pids
-      fallback_pids="$(pgrep -f "python -m $module_dotted")"
+      fallback_pids="$(pgrep -f "python (-u )?-m $module_dotted")"
       if [[ -n "$fallback_pids" ]]; then
         kill $fallback_pids
         echo "pdbs stopped: $log_name"
@@ -972,7 +978,7 @@ pdbs() {
     rm -f "$pid_file"
   else
     local fallback_pids
-    fallback_pids="$(pgrep -f "python -m $module_dotted")"
+    fallback_pids="$(pgrep -f "python (-u )?-m $module_dotted")"
     if [[ -n "$fallback_pids" ]]; then
       kill $fallback_pids
       echo "pdbs stopped: $log_name"

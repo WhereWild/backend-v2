@@ -7,31 +7,27 @@ Compute per-taxon summary statistics, density graphs, and relative rankings.
 
 Runs after enrich_tree has populated occurrence.parquets with GIS values.
 
-Pass 1 — Stats (bottom-up, deepest first):
-  Leaves use exact pandas/numpy stats; non-leaves stream descendant occurrence
-  parquets with T-Digest approximations. Writes numerical_stats.parquet,
-  nominal_stats.parquet, density.parquet, and occurrence_index.parquet.
+Pass 1 — Stats (bottom-up, deepest level first):
+  Each taxon combines its own rows with its children's accumulators (see
+  util/stats.py). A level's taxa are independent, so they're split over
+  STATS_WORKERS processes, in the order occurrences.parquet is sorted: every
+  worker reads its own stretch of the file once, front to back. In any other
+  order the same row groups get read and decoded over and over, which is what
+  made earlier attempts at running this in parallel thrash the disk.
 
 Pass 2 — Rankings (top-down, shallowest first):
-  Builds descendant rank catalogs ({rank}.parquet), rank index parquets
-  ({rank}_index.parquet), and distributes position rows to each taxon's
-  relative_ranks_positions.parquet. Pipelined per-ancestor so positions are
-  written as soon as each ancestor's index is complete.
+  Ranks every taxon among each ancestor's descendants of the same rank, for
+  every metric.
 """
 
 from __future__ import annotations
 
 import os
 
-# OpenBLAS/OpenMP/MKL default to sizing their internal thread pool to the
-# core count and spinning it up per call — fine for a few large calls, pure
-# thread-spawn/teardown overhead for the many tiny per-taxon KDE/matrix ops
-# this pipeline does. STATS_WORKERS=1 makes this process deliberately
-# single-process, so there's no real parallelism to gain here, only
-# contention. Must be set before numpy/scipy get imported anywhere in the
-# process (BLAS reads these once at load time) — confirmed via a real
-# 1411-taxon subtree benchmark: 5m00s -> 2m40s wall time (27m42s -> 2m36s
-# CPU time) with these pinned to 1.
+# OpenBLAS/OpenMP/MKL default to one thread per core, started per call. For the
+# many tiny per-taxon operations here that's pure overhead (a 1411-taxon subtree
+# took 5m00s with it, 2m40s without), and the stats pass runs in parallel
+# processes already. Must be set before numpy/scipy are first imported.
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("MKL_NUM_THREADS", "1")
@@ -41,13 +37,15 @@ import argparse
 import shutil
 import time
 from collections import defaultdict, deque
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from multiprocessing import get_context
 from pathlib import Path
 
 import duckdb
 
 from config.config import load_config
 from util.isolation import run_isolated
+from util.memory import DUCKDB_MEMORY_LIMIT
 from util.rankings import (
     POSITION_FILE,
     RANKINGS_FILE,
@@ -65,8 +63,8 @@ from util.stats import (
     ORDINAL_STATS_FILE,
     TREE_ROOT,
     StatsSink,
-    clear_stats_occurrence_cache,
     compute_taxon_stats,
+    delete_acc,
     preload_stats_occurrence_cache,
 )
 from util.taxa import TaxonRecord, get_taxon_by_id, iter_descendants
@@ -74,9 +72,10 @@ from util.tiles import load_layers
 
 CONFIG = load_config("global")
 
-STATS_WORKERS = 1
-RANK_WORKERS = 1
-LOG_INTERVAL = 50
+# Each worker needs roughly 2 GB, more near the root.
+STATS_WORKERS = int(os.environ.get("WW_STATS_WORKERS") or min(8, max(1, (os.cpu_count() or 2) // 2)))
+_STATS_CHUNK_TAXA = 400
+LOG_INTERVAL_S = 10.0
 
 def _load_layers() -> list[dict]:
     return load_layers()
@@ -87,75 +86,42 @@ def _fmt_duration(seconds: float) -> str:
     return f"{m}m{s:02d}s" if m else f"{s}s"
 
 
-def _level_pass(
-    by_depth: dict[int, list[TaxonRecord]],
-    levels: list[int],
-    task_fn,
-    *,
-    max_workers: int,
-    label: str,
-    total: int,
-    should_skip_level=None,
-    on_level_start=None,
-    on_level_end=None,
-) -> tuple[int, int]:
-    """Run task_fn(node) over all taxa level by level, returning (completed, failed).
+class _Progress:
+    """Counts finished taxa and prints a line every LOG_INTERVAL_S."""
 
-    should_skip_level(depth) / on_level_start(depth) / on_level_end(depth) are
-    optional hooks used by run_stats() to checkpoint at the level boundary —
-    skip whole already-finished levels on resume, and open/close a per-level
-    StatsSink around each level's taxa.
-    """
-    completed = 0
-    failed = 0
-    t0 = time.monotonic()
-    window = 500
-    recent: deque[float] = deque(maxlen=window)
+    def __init__(self, label: str, total: int):
+        self.label, self.total = label, total
+        self.done = self.failed = self._shown_done = 0
+        self._t0 = self._shown_at = time.monotonic()
+        self._recent: deque[tuple[float, int]] = deque([(self._t0, 0)], maxlen=12)
 
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        for depth in levels:
-            level_taxa = by_depth[depth]
-            if should_skip_level and should_skip_level(depth):
-                completed += len(level_taxa)
-                print(f"[{label}] level {depth}: already done, skipping ({len(level_taxa)} taxa)  [{time.monotonic()-t0:.1f}s]")
-                continue
-            if on_level_start:
-                on_level_start(depth)
-            futures = {executor.submit(task_fn, node): node for node in level_taxa}
-            for future in as_completed(futures):
-                node = futures[future]
-                try:
-                    future.result()
-                    completed += 1
-                    now = time.monotonic()
-                    recent.append(now)
-                    if completed % LOG_INTERVAL == 0 or completed == total:
-                        elapsed = now - t0
-                        if len(recent) >= 2:
-                            rate = (len(recent) - 1) / (recent[-1] - recent[0])
-                        else:
-                            rate = completed / elapsed if elapsed > 0 else 0
-                        eta = (total - completed) / rate if rate > 0 else 0
-                        print(
-                            f"[{label}] {completed}/{total}"
-                            f"  elapsed={_fmt_duration(elapsed)}"
-                            f"  eta={_fmt_duration(eta)}"
-                            f"  rate={rate:.1f}/s"
-                            f"  ({node['rank']} {node['scientific_name']})"
-                        )
-                except Exception as exc:
-                    failed += 1
-                    elapsed = time.monotonic() - t0
-                    print(
-                        f"[{label}] FAIL [{elapsed:.0f}s]"
-                        f"  {node['rank']} {node['scientific_name']}: {exc}"
-                    )
-            if on_level_end:
-                on_level_end(depth)
+    def add(self, done: int, failures: list[str], at: str) -> None:
+        self.done += done
+        self.failed += len(failures)
+        now = time.monotonic()
+        for failure in failures:
+            print(f"[{self.label}] FAIL [{now - self._t0:.0f}s]  {failure}", flush=True)
+        if now - self._shown_at < LOG_INTERVAL_S:
+            return
+        self._shown_at = now
+        since, before = self._recent[0]
+        self._recent.append((now, self.done))
+        rate = (self.done - before) / (now - since)
+        eta = _fmt_duration((self.total - self.done) / rate) if rate > 0 else "?"
+        print(
+            f"[{self.label}] {self.done}/{self.total}  elapsed={_fmt_duration(now - self._t0)}"
+            f"  eta={eta}  rate={rate:.1f}/s  ({at})", flush=True,
+        )
 
-    elapsed = time.monotonic() - t0
-    print(f"[{label}] done — {completed} ok, {failed} failed, {_fmt_duration(elapsed)} total")
-    return completed, failed
+    def finish(self) -> None:
+        print(
+            f"[{self.label}] done — {self.done - self.failed} ok, {self.failed} failed, "
+            f"{_fmt_duration(time.monotonic() - self._t0)} total", flush=True,
+        )
+
+
+def _describe(node: TaxonRecord) -> str:
+    return f"{node['rank']} {node['scientific_name']}"
 
 
 def _setup() -> tuple[list[dict], dict[str, dict], dict[int, list[TaxonRecord]], list[int], list[int], int]:
@@ -203,7 +169,7 @@ _CONSOLIDATION_ROW_GROUP_SIZE = 50_000
 # than raw occurrences, but applying the same defensive config here is cheap
 # insurance against the same failure mode as this data grows.
 _DUCKDB_SPILL_DIR = Path("data/tmp/duckdb_spill")
-_DUCKDB_MEMORY_LIMIT = "28GB"
+_DUCKDB_MEMORY_LIMIT = DUCKDB_MEMORY_LIMIT
 
 
 def _duckdb_connect() -> duckdb.DuckDBPyConnection:
@@ -341,13 +307,10 @@ def run_consolidation() -> None:
 
 
 def run_stats(resume: bool = False) -> None:
-    """Compute stats bottom-up, streaming each tree-depth level straight into
-    shared per-type staging chunks (see util.stats.StatsSink) instead of one
-    file per taxon directory, then sort those chunks into the final global
-    stats files. Resume checkpoints at the level boundary: a level is skipped
-    if it already has a completion marker from a prior run, otherwise the
-    whole level is (re)computed — cheap, since per-taxon accumulator merging
-    is already fast and only leaf levels are large.
+    """Compute stats bottom-up into staged files per level and chunk (see
+    util.stats.StatsSink), then sort those into the final global stats files.
+    Resume checkpoints at the level boundary: a level with a completion marker
+    from a prior run is skipped, any other is computed from scratch.
 
     The level pass and the final sort each run isolated (see
     util.isolation), so the pass's occurrence cache and leftover heap are
@@ -359,48 +322,69 @@ def run_stats(resume: bool = False) -> None:
     run_isolated(_finalize_stats, staging_dir)
 
 
+def _chunks(taxa: list[TaxonRecord], workers: int) -> list[list[TaxonRecord]]:
+    """Consecutive runs of taxa, small enough that no worker is left with a
+    long tail while the others are done."""
+    size = min(_STATS_CHUNK_TAXA, max(1, len(taxa) // (workers * 4)))
+    return [taxa[i:i + size] for i in range(0, len(taxa), size)]
+
+
+_worker_layers: tuple[list[dict], dict[str, dict]] = ([], {})
+
+
+def _init_stats_worker() -> None:
+    global _worker_layers
+    layers = _load_layers()
+    _worker_layers = (layers, {layer["id"]: layer for layer in layers})
+    preload_stats_occurrence_cache(_worker_layers[1])
+
+
+def _stats_chunk(staging_dir: Path, chunk_id: str, taxa: list[TaxonRecord]) -> list[str]:
+    """Compute one chunk of a level into its own staged files. Returns the failures."""
+    layers, layer_meta = _worker_layers
+    failures = []
+    sink = StatsSink(staging_dir, chunk_id)
+    for node in taxa:
+        try:
+            compute_taxon_stats(node, layers=layers, layer_meta=layer_meta, sink=sink)
+        except Exception as exc:
+            failures.append(f"{_describe(node)}: {exc!r}")
+    sink.close()
+    return failures
+
+
 def _compute_stats(staging_dir: Path, resume: bool) -> None:
-    layers, layer_meta, by_depth, stats_levels, _, total = _setup()
+    _, _, by_depth, stats_levels, _, total = _setup()
     print(f"[process_tree] {total} taxa — stats:{STATS_WORKERS} workers" + (" — RESUME" if resume else ""))
 
     if not resume and staging_dir.exists():
         shutil.rmtree(staging_dir)
-    marker_dir = staging_dir / ".done"
-    marker_dir.mkdir(parents=True, exist_ok=True)
+    (staging_dir / ".done").mkdir(parents=True, exist_ok=True)
 
-    sink_holder: dict[str, StatsSink] = {}
-
-    def _should_skip(depth: int) -> bool:
-        return resume and _level_marker_path(staging_dir, depth).exists()
-
-    def _on_start(depth: int) -> None:
-        sink_holder["sink"] = StatsSink(staging_dir, f"level_{depth:04d}")
-
-    def _on_end(depth: int) -> None:
-        sink_holder.pop("sink").close()
-        _level_marker_path(staging_dir, depth).touch()
-
-    def _task(node: TaxonRecord) -> None:
-        compute_taxon_stats(node, layers=layers, layer_meta=layer_meta, sink=sink_holder["sink"])
-
-    # Every taxon's stats computation reads its own occurrence rows via a
-    # fresh DuckDB query — at full-tree scale (187k+ taxa) each one's fixed
-    # per-query planning/binding overhead (confirmed via EXPLAIN ANALYZE:
-    # ~0.3-1s per call regardless of how little data it actually reads)
-    # dominates completely, measured at ~0.9 taxa/s versus ~15/s on the old
-    # per-taxon-file architecture. One bulk preload, grouped by taxon_key,
-    # turns that into dict lookups. Falls back to the unchanged per-query
-    # path (returns False) when the file is too large to safely hold in
-    # memory this way — see _STATS_CACHE_MAX_ROWS.
-    cached = preload_stats_occurrence_cache(layer_meta)
-    try:
-        _level_pass(
-            by_depth, stats_levels, _task, max_workers=STATS_WORKERS, label="stats", total=total,
-            should_skip_level=_should_skip, on_level_start=_on_start, on_level_end=_on_end,
-        )
-    finally:
-        if cached:
-            clear_stats_occurrence_cache()
+    progress = _Progress("stats", total)
+    with ProcessPoolExecutor(
+        max_workers=STATS_WORKERS, mp_context=get_context("spawn"), initializer=_init_stats_worker,
+    ) as pool:
+        for depth in stats_levels:
+            taxa = sorted(by_depth[depth], key=lambda t: str(t["taxon_key"]))  # file order
+            marker = _level_marker_path(staging_dir, depth)
+            if resume and marker.exists():
+                progress.add(len(taxa), [], f"level {depth} already done")
+                continue
+            # An interrupted run may have split this level differently.
+            for stale in staging_dir.glob(f"*/{marker.name}_*.parquet"):
+                stale.unlink()
+            futures = {
+                pool.submit(_stats_chunk, staging_dir, f"{marker.name}_{i:05d}", chunk): chunk
+                for i, chunk in enumerate(_chunks(taxa, STATS_WORKERS))
+            }
+            for future in as_completed(futures):
+                chunk = futures[future]
+                progress.add(len(chunk), future.result(), _describe(chunk[-1]))
+            marker.touch()
+            for child in by_depth.get(depth + 1, []):
+                delete_acc(child)
+    progress.finish()
 
 
 def run_rankings() -> None:
@@ -425,28 +409,25 @@ def run_rankings() -> None:
 
 def _compute_rankings(staging_dir: Path) -> None:
     layers, _, by_depth, _, rank_levels, total = _setup()
-    print(f"[process_tree] {total} taxa — rankings:{RANK_WORKERS} workers")
+    print(f"[process_tree] {total} taxa — rankings")
     preload_stats_cache(layers)
 
     if staging_dir.exists():
         shutil.rmtree(staging_dir)
     staging_dir.mkdir(parents=True, exist_ok=True)
 
-    sink_holder: dict[str, RankingsSink] = {}
-
-    def _on_start(depth: int) -> None:
-        sink_holder["sink"] = RankingsSink(staging_dir, f"level_{depth:04d}")
-
-    def _on_end(depth: int) -> None:
-        sink_holder.pop("sink").close()
-
-    def _task(node: TaxonRecord) -> None:
-        compute_relative_ranks(node, layers=layers, sink=sink_holder["sink"])
-
-    _level_pass(
-        by_depth, rank_levels, _task, max_workers=RANK_WORKERS, label="rankings", total=total,
-        on_level_start=_on_start, on_level_end=_on_end,
-    )
+    progress = _Progress("rankings", total)
+    for depth in rank_levels:
+        sink = RankingsSink(staging_dir, f"level_{depth:04d}")
+        for node in by_depth[depth]:
+            failures = []
+            try:
+                compute_relative_ranks(node, layers=layers, sink=sink)
+            except Exception as exc:
+                failures.append(f"{_describe(node)}: {exc!r}")
+            progress.add(1, failures, _describe(node))
+        sink.close()
+    progress.finish()
 
 
 def main() -> None:

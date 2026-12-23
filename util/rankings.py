@@ -16,7 +16,6 @@ nominal_stats.parquet). Called from scripts/process_tree.py.
 from __future__ import annotations
 
 import csv
-import gc
 import math
 import os
 import threading
@@ -80,17 +79,20 @@ _RANK_ORDER: tuple[str, ...] = (
 MIN_RANKING_SAMPLES = 10  # taxa with fewer observations for a variable are excluded from rankings
 
 
+# Each block repeats a few names over many rows, so they're written as
+# dictionary codes. Readers see plain strings.
+_WORDS = pa.dictionary(pa.int32(), pa.large_string())
 _POSITION_SCHEMA = pa.schema([
-    pa.field("taxon_key", pa.large_string()),
-    pa.field("variable", pa.large_string()),
-    pa.field("metric", pa.large_string()),
+    pa.field("taxon_key", _WORDS),
+    pa.field("variable", _WORDS),
+    pa.field("metric", _WORDS),
     pa.field("value", pa.float64()),
     pa.field("position", pa.int32()),
     pa.field("count", pa.int32()),
     pa.field("sampleCount", pa.int32()),
-    pa.field("contextTaxonId", pa.large_string()),
-    pa.field("rank", pa.large_string()),
-    pa.field("contextLabel", pa.large_string()),
+    pa.field("contextTaxonId", _WORDS),
+    pa.field("rank", _WORDS),
+    pa.field("contextLabel", _WORDS),
 ])
 
 _STRUCT_FIELDS = [
@@ -241,7 +243,7 @@ def _wide_fill(
     df = df[df["variable"].isin(ids)]
     if df.empty:
         return
-    variable = df["variable"].astype(str).to_numpy()
+    variable_codes, variables = pd.factorize(df["variable"].astype(str))
     row_pos_all = taxon_pos.reindex(df["taxon_key"]).to_numpy()
 
     for m in metric_cols:
@@ -249,27 +251,16 @@ def _wide_fill(
         finite = np.isfinite(col_vals)
         if not finite.any():
             continue
-        if kind == "numerical":
-            # Metrics can in principle differ by variable (e.g. RATIO vs
-            # INTERVAL) — only assign where this metric actually applies to
-            # that row's variable.
-            vars_using_m = np.array(sorted(
-                v for v, metrics in (metrics_by_var or {}).items() if m in metrics
-            ))
-            applies = np.isin(variable[finite], vars_using_m)
-            sel = np.where(finite)[0][applies]
-        else:
-            sel = np.where(finite)[0]
-        if sel.size == 0:
-            continue
-        metric_keys = np.char.add(np.char.add(variable[sel].astype(str), "::"), m)
-        c = metric_pos.reindex(metric_keys).to_numpy()
-        valid = ~np.isnan(c)
-        if not valid.any():
-            continue
-        r = row_pos_all[sel][valid]
-        cc = c[valid].astype(np.int64)
-        values[r, cc] = col_vals[sel][valid]
+        # The metric's column in values for each variable, -1 where it doesn't
+        # apply (RATIO and INTERVAL variables can have different metrics).
+        # Looked up per variable: building a key per row took minutes at 26M rows.
+        columns = np.array([
+            metric_pos.get(f"{v}::{m}", -1)
+            if kind != "numerical" or m in (metrics_by_var or {}).get(v, ()) else -1
+            for v in variables
+        ], dtype=np.int64)[variable_codes]
+        valid = finite & (columns >= 0)
+        values[row_pos_all[valid], columns[valid]] = col_vals[valid]
 
 
 def _tall_seen_counts_and_vocab(
@@ -656,180 +647,137 @@ class RankingsSink:
                 self._writer = None
 
 
+# Upper bound on taxa x metrics looked at in one step of _write_rank_positions
+# (~50 bytes of working memory each).
+_RANK_BLOCK_CELLS = 10_000_000
+
+
+def _metric_columns() -> pd.DataFrame:
+    """Per metric in _metric_vocab: its variable and metric name, whether it's a
+    class_ fraction, and the vocab index of its variable's sample count and
+    total_samples (-1 if none)."""
+    global _metric_columns_cache
+    key = tuple(_metric_vocab)
+    if _metric_columns_cache is None or _metric_columns_cache[0] != key:
+        split = [k.split("::", 1) for k in _metric_vocab]
+        total = [_metric_to_idx.get(f"{v}::total_samples", -1) for v, _ in split]
+        _metric_columns_cache = (key, pd.DataFrame({
+            "variable": [v for v, _ in split],
+            "metric": [m for _, m in split],
+            "is_class": [m.startswith("class_") for _, m in split],
+            "count_idx": [_metric_to_idx.get(f"{v}::count", t) for (v, _), t in zip(split, total)],
+            "total_idx": total,
+        }))
+    return _metric_columns_cache[1]
+
+
+_metric_columns_cache: tuple[tuple[str, ...], pd.DataFrame] | None = None
+
+
+def _rank_block(
+    values: np.ndarray, rankable: np.ndarray, is_class: np.ndarray, population: np.ndarray,
+) -> tuple[np.ndarray, ...]:
+    """Rank every column of values (taxa x metrics) at once, over its rankable cells.
+
+    Returns (metric, taxon, value, position, count) arrays, ordered by metric
+    then value; equal values keep taxon order and share the lowest position.
+    population[m] is how many taxa have any data for metric m's variable.
+    """
+    metric, taxon = np.nonzero(rankable.T)
+    value = values[taxon, metric]
+    order = np.lexsort((value, metric))
+    metric, taxon, value = metric[order], taxon[order], value[order]
+
+    sizes = np.bincount(metric, minlength=values.shape[1])
+    starts = np.cumsum(sizes) - sizes
+    row = np.arange(len(metric))
+    tie_start = np.ones(len(metric), dtype=bool)
+    tie_start[1:] = (metric[1:] != metric[:-1]) | (value[1:] != value[:-1])
+    position = np.maximum.accumulate(np.where(tie_start, row, 0)) - starts[metric]
+
+    # A class_ metric has no cell for a taxon without that class (see
+    # util/stats.py). Those are implicit zeros, below every real value.
+    count = np.where(is_class & (population > 0), population, sizes)
+    position += np.maximum(count - sizes, 0)[metric]
+
+    keep = ~(is_class[metric] & (value == 0.0))
+    return tuple(a[keep] for a in (metric, taxon, value, position, count[metric]))
+
+
+def _dictionary(codes: np.ndarray, words: pa.Array) -> pa.DictionaryArray:
+    return pa.DictionaryArray.from_arrays(pa.array(codes, type=pa.int32()), words)
+
+
 def _write_rank_positions(
     ancestor: TaxonRecord,
     rank: str,
     layers: list[dict],
     sink: RankingsSink,
-    circular_ids: frozenset[str] | None = None,
 ) -> None:
-    """Collect per-taxon metrics for all descendants of rank and stream a
-    per-(ancestor,rank) positions row set into sink — one row per (variable, metric, taxon),
-    already sorted by value with position/percentile-denominator baked in.
+    """Rank all of ancestor's descendants of the given rank by every metric, and
+    stream the result into sink: one row per (variable, metric, taxon), sorted
+    by value, with position and percentile denominator baked in.
 
-    This is always called with _stats_cache populated (preload_stats_cache()
-    runs once before the whole rankings pass in scripts/process_tree.py, the
-    only caller) — there's deliberately no per-taxon-directory disk-read
-    fallback: that used to exist for a cache-miss case, but per-taxon stats
-    files haven't existed since stats got consolidated straight into the
-    global files, so a fallback here would just silently read nothing.
+    Needs preload_stats_cache() to have run; does nothing otherwise.
     """
-    _circular_ids: frozenset[str] = circular_ids if circular_ids is not None else frozenset()
-    descendants = _descendants_for_rank(ancestor, rank)
-    if not descendants or _stats_cache is None:
+    if _stats_cache is None:
+        return
+    found = [
+        (key, entry) for key in (str(t["taxon_key"]) for t in _descendants_for_rank(ancestor, rank))
+        if (entry := _stats_cache.get(key)) is not None
+    ]
+    if not found:
         return
 
-    # Collect lightweight (taxon_key, cached_dict) pairs — just references into _stats_cache,
-    # no data copying. Then process one column at a time so only one Python list of entries
-    # is alive at a time; each is immediately converted to a compact Arrow array (C memory)
-    # and the Python list is discarded. This keeps peak Python heap usage to ~one column's
-    # worth of data regardless of how many descendants or metrics there are.
-    desc_data: list[tuple[str, tuple]] = []
-    for t in descendants:
-        taxon_key = str(t["taxon_key"])
-        entry = _stats_cache.get(taxon_key)
-        if entry is not None:
-            desc_data.append((taxon_key, entry))
+    columns = _metric_columns()
+    taxon_keys = pa.array([key for key, _ in found], type=pa.large_string())
+    sample_counts = np.array([entry[0] for _, entry in found], dtype=np.int32)
+    rows = [entry[1] for _, entry in found]
+    context = pa.array([str(ancestor["taxon_key"])], type=pa.large_string())
+    context_label = pa.array([_resolve_context_label(ancestor)], type=pa.large_string())
+    rank_name = pa.array([rank], type=pa.large_string())
 
-    if not desc_data:
-        return
+    # A variable's metrics are ranked only over taxa with enough samples of it.
+    count_idx = columns["count_idx"].to_numpy()
+    total_idx = columns["total_idx"].to_numpy()
+    needed = np.unique(np.concatenate([count_idx, total_idx]))
+    needed = needed[needed >= 0]
+    slot = np.full(len(columns) + 1, -1)  # last entry: index -1, "no count"
+    slot[needed] = np.arange(len(needed))
+    counts = np.empty((len(rows), len(needed)), dtype=np.float32)
+    for i, r in enumerate(rows):
+        counts[i] = r[needed]
+    enough = np.column_stack([counts >= MIN_RANKING_SAMPLES, np.ones(len(rows), dtype=bool)])
+    has_count = np.column_stack([~np.isnan(counts), np.zeros(len(rows), dtype=bool)])
 
-    all_taxon_keys = [tk for tk, _ in desc_data]
-    all_sample_counts = np.array([e[0] for _, e in desc_data], dtype=np.int64)
-
-    # Single pass using numpy: for each taxon, find non-NaN metric indices and
-    # append (position, value) to per-column lists. No Python float objects created
-    # for cached values — they stay as float32 in the numpy array until appended.
-    col_idx: dict[str, list[int]] = {}
-    col_val: dict[str, list[float]] = {}
-    vocab = _metric_vocab
-    include = _rankings_mask  # None = include all metrics
-    for i, (_, entry) in enumerate(desc_data):
-        values_arr = entry[1]
-        active = ~np.isnan(values_arr)
-        if include is not None:
-            active &= include
-        for metric_idx in np.where(active)[0]:
-            k = vocab[metric_idx]
-            # Check per-variable sample count threshold using {variable}::count
-            # (continuous/circular) or {variable}::total_samples (nominal).
-            variable = k.split("::")[0]
-            count_idx = _metric_to_idx.get(f"{variable}::count")
-            if count_idx is None:
-                count_idx = _metric_to_idx.get(f"{variable}::total_samples")
-            if count_idx is not None:
-                var_count = values_arr[count_idx]
-                if np.isnan(var_count) or int(var_count) < MIN_RANKING_SAMPLES:
-                    continue
-            v = float(values_arr[metric_idx])
-            if k in col_idx:
-                col_idx[k].append(i)
-                col_val[k].append(v)
-            else:
-                col_idx[k] = [i]
-                col_val[k] = [v]
-
-    context_taxon_id = str(ancestor["taxon_key"])
-    context_label = _resolve_context_label(ancestor)
-
-    # Positions accumulators — numpy chunks for ints (no Python int objects),
-    # plain lists for strings (references to existing objects, no copies).
-    pos_tks:  list[str] = []
-    pos_vars: list[str] = []
-    pos_mets: list[str] = []
-    pos_val_chunks: list[np.ndarray] = []
-    pos_pos_chunks: list[np.ndarray] = []
-    pos_cnt_chunks: list[np.ndarray] = []
-    pos_sc_chunks:  list[np.ndarray] = []
-
-    # class_{id} columns only hold taxa with nonzero presence in that
-    # class (see util/stats.py) — the true population for percentile
-    # purposes is {variable}::total_samples, which still has an entry
-    # for every taxon with any data for the variable. Precompute per
-    # variable before the main loop pops entries out of col_idx below.
-    total_samples_len: dict[str, int] = {}
-    for key, vals in col_idx.items():
-        var, metric = key.split("::", 1)
-        if metric == "total_samples":
-            total_samples_len[var] = len(vals)
-
-    for col_key in sorted(col_idx):
-        idx_list = col_idx.pop(col_key)
-        val_list = col_val.pop(col_key)
-        if not idx_list:
+    step = max(1, _RANK_BLOCK_CELLS // len(rows))
+    for start in range(0, len(columns), step):
+        part = columns.iloc[start:start + step]
+        values = np.stack([r[start:start + step] for r in rows])
+        rankable = ~np.isnan(values)
+        if _rankings_mask is not None:
+            rankable &= _rankings_mask[start:start + step]
+        eligible = enough[:, slot[part["count_idx"].to_numpy()]]
+        rankable &= eligible
+        population = (eligible & has_count[:, slot[part["total_idx"].to_numpy()]]).sum(axis=0)
+        metric, taxon, value, position, count = _rank_block(
+            values, rankable, part["is_class"].to_numpy(), population,
+        )
+        if not len(metric):
             continue
-        val_np = np.array(val_list, dtype=np.float64)
-        idx_np = np.array(idx_list, dtype=np.int32)
-        del val_list, idx_list
-        order = np.argsort(val_np, kind="stable")
-        sorted_tks = [all_taxon_keys[i] for i in idx_np[order]]
-        sorted_scs = all_sample_counts[idx_np[order]]
-        sorted_vals = val_np[order]
-        n = len(sorted_tks)
-        if n == 0:
-            continue
-
-        # Vectorised min_rank_pos: tied values share the first position in their group.
-        # (Meaningful as a value-ascending rank for every metric, including circular
-        # bearings — those just get re-sorted live by clockwise distance from a
-        # request-time reference angle, since that can't be precomputed once.)
-        is_new = np.empty(n, dtype=bool)
-        is_new[0] = True
-        if n > 1:
-            is_new[1:] = sorted_vals[1:] != sorted_vals[:-1]
-        group_starts = np.where(is_new)[0]
-        group_ids = np.cumsum(is_new) - 1
-        min_rank_arr = group_starts[group_ids].astype(np.int32)
-
-        variable, metric = col_key.split("::", 1)
-        if metric.startswith("class_"):
-            indices = np.where(sorted_vals != 0.0)[0]
-            # Real entries only occupy the top of the true population
-            # (every taxon missing from this class has an implicit
-            # 0.0, which is always <= any real value here) — offset
-            # position by however many implicit zeros exist, and use
-            # the full population as the percentile denominator.
-            full_n = total_samples_len.get(variable, n)
-            offset = max(full_n - n, 0)
-        else:
-            indices = np.arange(n, dtype=np.int32)
-            full_n = n
-            offset = 0
-
-        if len(indices):
-            pos_tks.extend([sorted_tks[i] for i in indices])
-            pos_vars.extend([variable] * len(indices))
-            pos_mets.extend([metric] * len(indices))
-            pos_val_chunks.append(sorted_vals[indices])
-            pos_pos_chunks.append((min_rank_arr[indices] + offset).astype(np.int32))
-            pos_cnt_chunks.append(np.full(len(indices), full_n, dtype=np.int32))
-            pos_sc_chunks.append(sorted_scs[indices].astype(np.int32))
-
-    # Stream this ancestor/rank's position rows into the level's shared sink.
-    if pos_tks and pos_pos_chunks:
-        all_val = np.concatenate(pos_val_chunks)
-        all_pos = np.concatenate(pos_pos_chunks)
-        all_cnt = np.concatenate(pos_cnt_chunks)
-        all_sc  = np.concatenate(pos_sc_chunks)
-        del pos_val_chunks, pos_pos_chunks, pos_cnt_chunks, pos_sc_chunks
-        n_pos = len(pos_tks)
-        pos_table = pa.table({
-            "taxon_key":     pa.array(pos_tks,  type=pa.large_string()),
-            "variable":      pa.array(pos_vars, type=pa.large_string()),
-            "metric":        pa.array(pos_mets, type=pa.large_string()),
-            "value":         pa.array(all_val, type=pa.float64()),
-            "position":      pa.array(all_pos),
-            "count":         pa.array(all_cnt),
-            "sampleCount":   pa.array(all_sc),
-            "contextTaxonId": pa.array([context_taxon_id] * n_pos, type=pa.large_string()),
-            "rank":           pa.array([rank] * n_pos, type=pa.large_string()),
-            "contextLabel":   pa.array([context_label]    * n_pos, type=pa.large_string()),
-        }, schema=_POSITION_SCHEMA)
-        del pos_tks, pos_vars, pos_mets, all_val, all_pos, all_cnt, all_sc
-        sink.write(pos_table)
-
-    gc.collect()
-    pa.default_memory_pool().release_unused()
+        same = np.zeros(len(metric), dtype=np.int32)
+        sink.write(pa.table({
+            "taxon_key": _dictionary(taxon, taxon_keys),
+            "variable": _dictionary(metric, pa.array(part["variable"], type=pa.large_string())),
+            "metric": _dictionary(metric, pa.array(part["metric"], type=pa.large_string())),
+            "value": pa.array(value, type=pa.float64()),
+            "position": pa.array(position, type=pa.int32()),
+            "count": pa.array(count, type=pa.int32()),
+            "sampleCount": pa.array(sample_counts[taxon]),
+            "contextTaxonId": _dictionary(same, context),
+            "rank": _dictionary(same, rank_name),
+            "contextLabel": _dictionary(same, context_label),
+        }, schema=_POSITION_SCHEMA))
 
 
 def build_rank_indexes(ancestor: TaxonRecord, layers: list[dict], sink: RankingsSink) -> None:
@@ -839,12 +787,8 @@ def build_rank_indexes(ancestor: TaxonRecord, layers: list[dict], sink: Rankings
     if not targets:
         return
 
-    circular_ids: frozenset[str] = frozenset(
-        lay["id"] for lay in layers
-        if lay.get("value_type") == ValueType.CIRCULAR and lay.get("id")
-    )
     for rank in targets:
-        _write_rank_positions(ancestor, rank, layers, sink, circular_ids)
+        _write_rank_positions(ancestor, rank, layers, sink)
 
 
 # ---------------------------------------------------------------------------

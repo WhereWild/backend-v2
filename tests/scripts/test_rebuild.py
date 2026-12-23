@@ -22,6 +22,24 @@ def patch_paths(monkeypatch, tmp_path):
 
 
 @pytest.fixture(autouse=True)
+def run_stages_in_process(monkeypatch):
+    """Stages normally run in spawned children, which wouldn't see the patches below."""
+    def _direct(target, *args):
+        target(*args)
+        return 1024.0
+    monkeypatch.setattr(rebuild, "run_isolated", _direct)
+
+
+_REAL_DISK_WATCHDOG = rebuild._start_rebuild_disk_watchdog
+
+
+@pytest.fixture(autouse=True)
+def no_disk_watchdog(monkeypatch):
+    """The real watchdog kills this process's children if the disk is nearly full."""
+    monkeypatch.setattr(rebuild, "_start_rebuild_disk_watchdog", lambda stop, tripped: None)
+
+
+@pytest.fixture(autouse=True)
 def patch_enrich_tree():
     with patch("scripts.enrich_tree.main"):
         yield
@@ -232,6 +250,7 @@ def test_main_full_pipeline_completes(tmp_path):
          patch("scripts.gis.prop_metadata.main", side_effect=lambda: call_order.append("prop_metadata")), \
          patch("scripts.enrich_tree.main", side_effect=lambda: call_order.append("enrich_tree")), \
          patch("scripts.enrich_temporal.main", side_effect=lambda: call_order.append("enrich_temporal")), \
+         patch("scripts.build_occurrence_tiles.main", side_effect=lambda: call_order.append("occurrence_tiles")), \
          patch("scripts.process_tree.run_stats", side_effect=lambda: call_order.append("process_tree")), \
          patch("scripts.process_tree.run_rankings", side_effect=lambda: call_order.append("process_tree_rankings")), \
          patch("scripts.process_tree.run_consolidation", side_effect=lambda: call_order.append("process_tree_consolidate")), \
@@ -243,6 +262,7 @@ def test_main_full_pipeline_completes(tmp_path):
     assert call_order == [
         "wipe", "tree", "populate", "carry_forward",
         "process_gadm", "download_gis", "build_overviews", "prop_metadata", "enrich_tree", "enrich_temporal",
+        "occurrence_tiles",
         "process_tree", "process_tree_rankings", "process_tree_consolidate",
     ]
     p = _pipeline(tmp_path)
@@ -252,10 +272,12 @@ def test_main_full_pipeline_completes(tmp_path):
         for s in [
             "sync_gbif", "build_tree", "populate_tree", "carry_forward",
             "process_gadm", "download_gis", "build_overviews", "prop_metadata", "enrich_tree", "enrich_temporal",
+        "occurrence_tiles",
             "process_tree", "process_tree_rankings", "process_tree_consolidate",
         ]
     )
     assert p["error"] is None
+    assert p["stages"]["build_tree"]["peak_rss_mb"] == 1024
     mock_notify.assert_called_once()
     event, payload = mock_notify.call_args[0]
     assert event == "completed"
@@ -279,6 +301,7 @@ def test_main_wipe_happens_before_sync_download(tmp_path):
          patch("scripts.gis.prop_metadata.main"), \
          patch("scripts.enrich_tree.main"), \
          patch("scripts.enrich_temporal.main"), \
+         patch("scripts.build_occurrence_tiles.main"), \
          patch("scripts.process_tree.run_stats"), \
          patch("scripts.process_tree.run_rankings"), \
          patch("scripts.process_tree.run_consolidation"), \
@@ -308,6 +331,7 @@ def test_main_stage_in_progress_written_before_run(tmp_path):
          patch("scripts.gis.prop_metadata.main"), \
          patch("scripts.enrich_tree.main"), \
          patch("scripts.enrich_temporal.main"), \
+         patch("scripts.build_occurrence_tiles.main"), \
          patch("scripts.process_tree.run_stats"), \
          patch("scripts.process_tree.run_rankings"), \
          patch("scripts.process_tree.run_consolidation"), \
@@ -356,6 +380,7 @@ def test_main_crash_detected_on_next_run(tmp_path, capsys):
          patch("scripts.gis.prop_metadata.main"), \
          patch("scripts.enrich_tree.main"), \
          patch("scripts.enrich_temporal.main"), \
+         patch("scripts.build_occurrence_tiles.main"), \
          patch("scripts.process_tree.run_stats"), \
          patch("scripts.process_tree.run_rankings"), \
          patch("scripts.process_tree.run_consolidation"), \
@@ -421,6 +446,7 @@ def test_main_inhibitor_released_on_success():
          patch("scripts.gis.prop_metadata.main"), \
          patch("scripts.enrich_tree.main"), \
          patch("scripts.enrich_temporal.main"), \
+         patch("scripts.build_occurrence_tiles.main"), \
          patch("scripts.process_tree.run_stats"), \
          patch("scripts.process_tree.run_rankings"), \
          patch("scripts.process_tree.run_consolidation"), \
@@ -469,6 +495,7 @@ def test_main_force_clears_gbif_crawl_timestamps(tmp_path, monkeypatch):
          patch("scripts.gis.prop_metadata.main"), \
          patch("scripts.enrich_tree.main"), \
          patch("scripts.enrich_temporal.main"), \
+         patch("scripts.build_occurrence_tiles.main"), \
          patch("scripts.process_tree.run_stats"), \
          patch("scripts.process_tree.run_rankings"), \
          patch("scripts.process_tree.run_consolidation"), \
@@ -498,6 +525,7 @@ def test_main_stage_flag_skips_prior_stages(tmp_path, monkeypatch):
          patch("scripts.gis.prop_metadata.main"), \
          patch("scripts.enrich_tree.main", side_effect=lambda: call_order.append("enrich_tree")), \
          patch("scripts.enrich_temporal.main", side_effect=lambda: call_order.append("enrich_temporal")), \
+         patch("scripts.build_occurrence_tiles.main", side_effect=lambda: call_order.append("occurrence_tiles")), \
          patch("scripts.process_tree.run_stats", side_effect=lambda: call_order.append("process_tree")), \
          patch("scripts.process_tree.run_rankings", side_effect=lambda: call_order.append("process_tree_rankings")), \
          patch("scripts.process_tree.run_consolidation", side_effect=lambda: call_order.append("process_tree_consolidate")), \
@@ -542,6 +570,7 @@ def test_main_resume_skips_completed_stages(tmp_path, monkeypatch):
          patch("scripts.gis.prop_metadata.main"), \
          patch("scripts.enrich_tree.main"), \
          patch("scripts.enrich_temporal.main"), \
+         patch("scripts.build_occurrence_tiles.main"), \
          patch("scripts.process_tree.run_stats"), \
          patch("scripts.process_tree.run_rankings"), \
          patch("scripts.process_tree.run_consolidation"), \
@@ -553,3 +582,97 @@ def test_main_resume_skips_completed_stages(tmp_path, monkeypatch):
     assert "sync_gbif" not in call_order
     assert "build_tree" not in call_order
     assert "populate_tree" in call_order
+
+
+def test_main_disk_emergency_names_cause(tmp_path, monkeypatch):
+    def _tripped_watchdog(stop, tripped):
+        tripped.set()
+
+    monkeypatch.setattr(rebuild, "_start_rebuild_disk_watchdog", _tripped_watchdog)
+    check1, check2 = _patch_sync_check()
+    with check1, check2, \
+         patch("scripts.sync_gbif.sync_all"), \
+         patch("scripts.rebuild.wipe_data_dir"), \
+         patch("scripts.build_tree.main",
+               side_effect=RuntimeError("build_tree subprocess killed by signal 9")), \
+         patch("scripts.rebuild._acquire_shutdown_inhibitor", return_value=None), \
+         patch("scripts.rebuild._release_inhibitor"), \
+         patch("scripts.rebuild.notify") as mock_notify, \
+         pytest.raises(rebuild.DiskEmergencyError, match="disk nearly full"):
+        rebuild.main()
+
+    p = _pipeline(tmp_path)
+    assert p["status"] == "errored"
+    assert "--stage build_tree" in p["error"]["message"]
+    mock_notify.assert_called_once()
+
+
+def test_disk_watchdog_kills_children_and_clears_chunks(tmp_path, monkeypatch):
+    import threading
+
+    chunks = tmp_path / "cache" / "chunks"
+    chunks.mkdir(parents=True)
+    (chunks / "x_chunk_1.om").write_bytes(b"x")
+
+    class _Cfg:
+        temporal_cache_dir = str(tmp_path / "cache")
+
+    monkeypatch.setattr(rebuild, "load_config", lambda _: _Cfg())
+    killed = []
+
+    class _Child:
+        def kill(self):
+            killed.append(self)
+
+    class _Me:
+        def children(self, recursive):
+            assert recursive
+            return [_Child(), _Child()]
+
+    monkeypatch.setattr(rebuild.psutil, "Process", _Me)
+    monkeypatch.setattr(rebuild.psutil, "wait_procs", lambda procs, timeout: ([], []))
+    captured = {}
+    monkeypatch.setattr(rebuild, "start_disk_watchdog",
+                        lambda path, on_trip, stop, **kw: captured.setdefault("on_trip", on_trip))
+    stop, tripped = threading.Event(), threading.Event()
+    _REAL_DISK_WATCHDOG(stop, tripped)
+    captured["on_trip"](98.5, 60.0)
+    assert tripped.is_set()
+    assert len(killed) == 2
+    assert not chunks.exists()
+
+
+def test_push_never_deletes_gis_layers(tmp_path, monkeypatch):
+    (tmp_path / "gis" / "layers").mkdir(parents=True)
+    monkeypatch.setattr(rebuild, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(rebuild, "STATUS_PUSH_URL", "")
+    monkeypatch.setenv("WW_SYNC_DEST", "prod:/data")
+    run = MagicMock(return_value=MagicMock(returncode=1))
+    with patch.object(rebuild.subprocess, "run", run), pytest.raises(RuntimeError, match="rclone sync of"):
+        rebuild._push_stage()
+    run.side_effect = [MagicMock(returncode=1), MagicMock(returncode=0), MagicMock(returncode=0)]
+    run.reset_mock()
+    with patch.object(rebuild.subprocess, "run", run):
+        rebuild._push_stage()
+    _, sync, copy = (c.args[0] for c in run.call_args_list)
+    assert sync[:2] == ["rclone", "sync"]
+    assert "gis/**" in sync  # only sync deletes
+    assert "--delete-excluded" not in sync
+    assert copy[:2] == ["rclone", "copy"]
+    assert copy[3] == "prod:/data/gis"
+    assert {"layers/elevation.tif", "layers/twi.tif", "layers/direct_sun.tif"} <= set(copy)
+
+
+def test_main_applies_leftover_weather_updates_before_preserving_the_old_tree(tmp_path, monkeypatch):
+    monkeypatch.setattr("sys.argv", ["rebuild", "--force"])
+    monkeypatch.setattr(rebuild, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(rebuild, "STAGES", [])
+    monkeypatch.setattr(rebuild, "_start_rebuild_disk_watchdog", lambda *a: None)
+    order = []
+    monkeypatch.setattr(rebuild, "has_staged_updates", lambda path: path == tmp_path / "taxonomy" / "occurrences.parquet")
+    monkeypatch.setattr(rebuild, "run_isolated", lambda fn, path: order.append((fn, path.name)))
+    monkeypatch.setattr(rebuild, "_preserve_old_tree", lambda: order.append("preserve"))
+    monkeypatch.setattr(rebuild, "wipe_data_dir", lambda: order.append("wipe"))
+    with patch("scripts.rebuild.notify"):
+        rebuild.main()
+    assert order == [(rebuild.apply_staged_updates, "occurrences.parquet"), "preserve", "wipe"]

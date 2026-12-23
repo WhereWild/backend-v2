@@ -17,7 +17,9 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 import math
+import os
 import re
 import shutil
 import tempfile
@@ -29,7 +31,6 @@ import geopandas as gpd
 import numpy as np
 import pandas as pd
 import pyarrow as pa
-import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import rasterio
 from fastapi import HTTPException
@@ -72,17 +73,23 @@ from util.stats import (
 )
 from util.taxa import get_ancestors, get_taxon_by_id
 from util.temporal import (
-    TailBuffer,
+    SeriesReader,
+    TemporalLayer,
     build_chunk_index,
+    fetch_file,
+    layer_indices,
+    layer_variables,
     load_temporal_layers,
-    map_to_worklist,
-    process_chunk,
-    process_chunk_mode,
-    process_chunk_vpd,
+    locate,
+    plan_files,
+    split_units,
     window_steps,
+    window_values,
 )
 from util.ternary import build_ternary_classification_overlay, composition_group_members
 from util.tiles import LAYERS_DIR, load_layers_with_category, resolve_layer_path
+
+logger = logging.getLogger(__name__)
 
 _LEGEND_DIR = Path("config/gis/legends")
 _GADM_PATH = Path("data/gis/gadm.gpkg")
@@ -902,82 +909,50 @@ def _apply_temporal_updates(
     return result
 
 
+# Requests an upload may make per weather variable, about a minute in all for
+# files of many places. A year back is 18 files per place, so an upload with
+# more places than that allows gets the shorter windows only.
+_UPLOAD_MAX_REQUESTS = int(os.environ.get("UPLOAD_MAX_WEATHER_REQUESTS", "400"))
+_UPLOAD_MIN_WINDOW_H = 168
+_UPLOAD_FILES_AT_ONCE = 4
+
+
+def _affordable_windows(occ_table: pa.Table, layer: TemporalLayer) -> list[int]:
+    """The layer's windows that this many observations can have."""
+    windows = sorted(layer.windows)
+    variable = layer_variables(layer)[0]
+    index = build_chunk_index(layer.model, variable)
+    obs = locate(occ_table, layer, index.resolution)
+    while len(windows) > 1 and windows[-1] > _UPLOAD_MIN_WINDOW_H:
+        reach = max(window_steps(index.resolution, tuple(windows)).values())
+        needs = plan_files({variable: index}, [(obs, split_units(obs, reach))], float("inf"))
+        if sum(len(need.cells) for need in needs) <= _UPLOAD_MAX_REQUESTS:
+            break
+        windows.pop()
+    return windows
+
+
 def _process_one_layer(
-    layer,
+    layer: TemporalLayer,
     occ_table: pa.Table,
     raw_cache: dict | None = None,
+    windows: list[int] | None = None,
 ) -> dict[str, dict[str, list[tuple[np.ndarray, np.ndarray]]]]:
-    """Process all chunks for a single temporal layer and return its updates.
-
-    Runs sequentially within the layer (tail buffer requires chunk ordering).
-    Intended to be called concurrently across layers, which are independent.
-    """
-    updates_out: dict[str, dict[str, list[tuple[np.ndarray, np.ndarray]]]] = {}
-    primary_var = layer.sources[0] if layer.sources else layer.id
-
-    try:
-        chunk_index = build_chunk_index(layer.model, primary_var)
-    except Exception:
-        return updates_out
-
-    worklist = map_to_worklist(occ_table, chunk_index, layer.grid_mode, layer.grid_step)
-    if worklist.num_rows == 0:
-        return updates_out
-
-    chunk_nums_present = set(worklist.column("chunk_num").to_pylist())
-    chunks_to_process = [e for e in chunk_index.ranges if e.chunk_num in chunk_nums_present]
-
-    steps = window_steps(chunk_index.resolution, tuple(layer.windows))
-
-    secondary_indices: dict = {}
-    for src_var in layer.sources[1:]:
-        try:
-            secondary_indices[src_var] = build_chunk_index(layer.model, src_var)
-        except Exception:
-            pass
-
-    tail_buffer: TailBuffer = {}
-
-    for ci, chunk_entry in enumerate(chunks_to_process):
-        chunk_worklist = worklist.filter(
-            pc.equal(worklist.column("chunk_num"), chunk_entry.chunk_num)
-        )
-        if chunk_worklist.num_rows == 0:
-            continue
-        try:
-            if layer.id == "vapor_pressure_deficit":
-                chunk_updates, tail_buffer = process_chunk_vpd(
-                    chunk_entry, chunk_worklist, tail_buffer,
-                    layer.model, layer.sources, layer.id,
-                    steps, chunk_index.resolution, "",
-                    secondary_indices=secondary_indices or None,
-                    range_request=True,
-                    raw_cache=raw_cache,
-                )
-            elif layer.sources:
-                chunk_updates, tail_buffer = process_chunk_mode(
-                    chunk_entry, chunk_worklist, tail_buffer,
-                    layer.model, layer.sources, layer.id,
-                    steps, chunk_index.resolution, "",
-                    secondary_indices=secondary_indices or None,
-                    range_request=True,
-                    raw_cache=raw_cache,
-                )
-            else:
-                chunk_updates, tail_buffer = process_chunk(
-                    chunk_entry, chunk_worklist, tail_buffer,
-                    layer.model, layer.id, steps, layer.agg, "",
-                    range_request=True,
-                    raw_cache=raw_cache,
-                )
-            for tpath, col_map in chunk_updates.items():
-                updates_out.setdefault(tpath, {})
-                for col, pairs in col_map.items():
-                    updates_out[tpath].setdefault(col, []).extend(pairs)
-        except Exception:
-            continue
-
-    return updates_out
+    """The updates of a single temporal layer, only reading the grid cells it
+    needs. Layers are independent and run at the same time; raw_cache holds
+    what they have read, by file."""
+    memory = {} if raw_cache is None else raw_cache
+    indices = layer_indices(layer)
+    index = next(iter(indices.values()))
+    steps = window_steps(index.resolution, tuple(windows or layer.windows))
+    obs = locate(occ_table, layer, index.resolution)
+    units = split_units(obs, max(steps.values()))
+    needs = plan_files(indices, [(obs, units)], float("inf"))
+    with ThreadPoolExecutor(max_workers=_UPLOAD_FILES_AT_ONCE) as pool:
+        for future in [pool.submit(fetch_file, need, layer.model, "", memory) for need in needs]:
+            future.result()
+    reader = SeriesReader(indices, needs, layer.model, "", memory)
+    return {"__upload__": window_values(layer, obs, units, reader, steps, index.resolution, index.latest_end_time)}
 
 
 # One worker per layer — each hits a distinct S3 prefix so there's no shared
@@ -1007,11 +982,17 @@ def enrich_with_temporal(df: pd.DataFrame) -> pd.DataFrame:
     if occ_table.num_rows == 0:
         return df
 
-    # Shared raw cell data cache: (model, variable, chunk_num, lat_idx, lon_idx) -> array.
+    # Shared raw cell data cache, by weather file.
     # Base layers populate it; composite layers (weather_code, VPD) reuse it to avoid
     # re-fetching variables they share with base layers. Upload-only — never passed in the
     # batch enrich_temporal script where it would grow unbounded.
     raw_cell_cache: dict = {}
+
+    try:
+        windows = _affordable_windows(occ_table, active_layers[0])
+    except Exception:
+        logger.exception("upload: no weather index")
+        return df
 
     all_updates: dict[str, dict[str, list[tuple[np.ndarray, np.ndarray]]]] = {}
 
@@ -1020,6 +1001,7 @@ def enrich_with_temporal(df: pd.DataFrame) -> pd.DataFrame:
             try:
                 layer_updates = future.result()
             except Exception:
+                logger.exception("upload: no values for weather layer %s", futures[future].id)
                 continue
             for tpath, col_map in layer_updates.items():
                 all_updates.setdefault(tpath, {})
@@ -1028,14 +1010,14 @@ def enrich_with_temporal(df: pd.DataFrame) -> pd.DataFrame:
 
     with ThreadPoolExecutor(max_workers=min(_UPLOAD_TEMPORAL_WORKERS, len(base_layers) or 1)) as pool:
         _collect({
-            pool.submit(_process_one_layer, layer, occ_table, raw_cell_cache): layer
+            pool.submit(_process_one_layer, layer, occ_table, raw_cell_cache, windows): layer
             for layer in base_layers
         })
 
     if composite_layers:
         with ThreadPoolExecutor(max_workers=min(_UPLOAD_TEMPORAL_WORKERS, len(composite_layers))) as pool:
             _collect({
-                pool.submit(_process_one_layer, layer, occ_table, raw_cell_cache): layer
+                pool.submit(_process_one_layer, layer, occ_table, raw_cell_cache, windows): layer
                 for layer in composite_layers
             })
 
@@ -1073,11 +1055,6 @@ def _build_temporal_var_meta(df: pd.DataFrame) -> list[dict]:
         imperial_unit = raw.get("imperial_unit") or None
         value_type = raw.get("value_type") or "interval"
         domain = "discrete" if value_type in ("nominal", "ordinal") else "continuous"
-        # process_chunk_mode hardcodes "mode" in column name regardless of layer.agg
-        if layer.sources and layer.id != "vapor_pressure_deficit":
-            col_agg = "mode"
-        else:
-            col_agg = layer.agg
         # For nominal/ordinal layers (e.g. weather_code), load legend from the base layer id.
         legend_json: str | None = None
         if value_type in ("nominal", "ordinal"):
@@ -1092,7 +1069,7 @@ def _build_temporal_var_meta(df: pd.DataFrame) -> list[dict]:
                     for cls in raw_classes
                 ])
         for w in layer.windows:
-            col = f"{layer.id}_{col_agg}_{w}h"
+            col = f"{layer.id}_{layer.agg}_{w}h"
             if col not in df.columns:
                 continue
             rows.append({

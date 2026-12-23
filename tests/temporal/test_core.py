@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 
 from util.temporal import (
-    _window_mode_batch,
+    _modes,
     grid_indices,
     vpd_kpa,
     weather_code_array,
@@ -253,114 +253,6 @@ class TestWindowStatsBatch:
 
 
 # ---------------------------------------------------------------------------
-# Chunk boundary via tail buffer
-# ---------------------------------------------------------------------------
-
-class TestChunkBoundary:
-    """
-    The tail buffer pattern: after processing chunk N, retain the last
-    max_window_steps timesteps. For chunk N+1, prepend the tail so that
-    window_stats_batch sees a continuous series.
-
-    Tests here verify that window_stats_batch produces correct values when
-    operating on [tail | chunk] concatenated data.
-    """
-
-    def test_cross_chunk_sum(self) -> None:
-        # Chunk N: 24 hours of 2.0mm precipitation
-        # Chunk N+1: 24 hours of 1.0mm precipitation
-        # Observation at chunk_n1 index 5, 24h window:
-        #   combined index = 24+5 = 29; start_idx = 29-23 = 6
-        #   combined[6..23] = 2.0 (18 values), combined[24..29] = 1.0 (6 values)
-        chunk_n = np.full(24, 2.0, dtype=np.float32)
-        chunk_n1 = np.full(24, 1.0, dtype=np.float32)
-        tail_size = 24  # keep entire chunk N as tail (≥ window size)
-
-        tail = chunk_n[-tail_size:]
-        combined = np.concatenate([tail, chunk_n1])
-
-        # Observation at chunk_n1 index 5 → combined index = tail_size + 5 = 29
-        time_idx = np.array([tail_size + 5])
-        steps = {24: 24}
-        sums, counts = window_stats_batch(combined, time_idx, steps)
-
-        expected = 18 * 2.0 + 6 * 1.0  # 18 from tail, 6 from chunk_n1
-        assert counts[24][0] == 24
-        assert sums[24][0] == pytest.approx(expected)
-
-    def test_cross_chunk_2160h_window(self) -> None:
-        # Minimal smoke test: 2160h window spanning two chunks.
-        # Chunk N: 2160 steps of 1.0; tail = last 2160 steps
-        # Chunk N+1: 100 steps of 3.0; obs at step 50 needs tail(2110) + 50+1 = 2161... clip to 2160
-        max_win = 2160
-        chunk_n = np.ones(max_win, dtype=np.float32)
-        chunk_n1 = np.full(200, 3.0, dtype=np.float32)
-        tail = chunk_n[-max_win:]
-        combined = np.concatenate([tail, chunk_n1])
-
-        # Observation at chunk_n1 index 99 → combined index = 2160 + 99 = 2259
-        time_idx = np.array([max_win + 99])
-        steps = {max_win: max_win}
-        sums, counts = window_stats_batch(combined, time_idx, steps)
-
-        # Window [100..2259]: 2160 = 2060 from tail + 100 from chunk_n1
-        assert counts[max_win][0] == max_win
-        expected = 2060 * 1.0 + 100 * 3.0
-        assert sums[max_win][0] == pytest.approx(expected)
-
-
-# ---------------------------------------------------------------------------
-# Trailing-NaN capping (ERA5 processing-lag zone)
-# ---------------------------------------------------------------------------
-
-class TestTrailingNanCap:
-    """
-    When the last N timesteps of a series are NaN (ERA5 hasn't processed them
-    yet), observations that land in that zone should receive the last valid
-    value's window rather than returning NaN.
-
-    process_chunk / process_chunk_mode implement this by capping local_time
-    to the index of the last finite value in series_slice before calling
-    window_stats_batch.  These tests verify the capping logic directly via
-    window_stats_batch to confirm that capped indices yield non-NaN output.
-    """
-
-    def test_capped_index_gives_non_nan(self) -> None:
-        # Series: 10 valid values then 5 NaN (57% of 15-step series)
-        series = np.array([1.0] * 10 + [np.nan] * 5, dtype=np.float32)
-        # Observation at position 13 (in NaN zone); cap to last valid = 9
-        capped_time = np.array([9])
-        steps = {5: 5}
-        sums, counts = window_stats_batch(series, capped_time, steps)
-        assert counts[5][0] == 5
-        assert sums[5][0] == pytest.approx(5.0)
-
-    def test_uncapped_nan_zone_produces_nan(self) -> None:
-        # Without capping, observation deep in NaN zone → count=0 → NaN
-        # series: valid[0..9], NaN[10..14]; window=3 ending at 12 → [10,11,12] all NaN
-        series = np.array([1.0] * 10 + [np.nan] * 5, dtype=np.float32)
-        uncapped_time = np.array([12])
-        steps = {3: 3}
-        sums, counts = window_stats_batch(series, uncapped_time, steps)
-        assert counts[3][0] == 0
-
-    def test_all_valid_series_unaffected(self) -> None:
-        # No trailing NaN — capping does nothing, normal output
-        series = np.full(20, 2.0, dtype=np.float32)
-        time_idx = np.array([15])
-        steps = {5: 5}
-        sums, counts = window_stats_batch(series, time_idx, steps)
-        assert counts[5][0] == 5
-        assert sums[5][0] == pytest.approx(10.0)
-
-    def test_last_valid_index_detection(self) -> None:
-        # Helper: np.flatnonzero(np.isfinite(series))[-1] should find the right boundary
-        series = np.array([3.0, np.nan, 5.0, np.nan, np.nan], dtype=np.float32)
-        finite_idx = np.flatnonzero(np.isfinite(series))
-        assert int(finite_idx[-1]) == 2
-
-
-# ---------------------------------------------------------------------------
 # vpd_kpa
 # ---------------------------------------------------------------------------
 
@@ -464,21 +356,26 @@ class TestWeatherCodeSimple:
     def test_heavy_rain(self) -> None:
         assert weather_code_simple(80.0, 10.0, 0.0, 3600) == 65
 
-    def test_slight_snow(self) -> None:
-        # snowfall_water_equivalent = 1mm → 0.1cm → rate 0.1cm/h → code 71
-        assert weather_code_simple(80.0, 0.0, 1.0, 3600) == 71
+    @pytest.mark.parametrize(("swe_mm", "code"), [
+        # 1 mm of water is 0.7 cm of snow; steps at 0.01, 0.2 and 0.8 cm/h
+        (0.01, 3), (0.1, 71), (0.28, 71), (0.3, 73), (1.0, 73), (1.2, 75), (5.0, 75),
+    ])
+    def test_snow_rates(self, swe_mm: float, code: int) -> None:
+        assert weather_code_simple(80.0, 0.0, swe_mm, 3600) == code
+        assert weather_code_array(np.array([80.0]), np.zeros(1), np.array([swe_mm]), 3600.0)[0] == code
 
-    def test_moderate_snow(self) -> None:
-        # 5mm WE → 0.5cm → rate 0.5cm/h → code 73
-        assert weather_code_simple(80.0, 0.0, 5.0, 3600) == 73
-
-    def test_heavy_snow(self) -> None:
-        # 10mm WE → 1.0cm → rate 1.0cm/h → code 75
-        assert weather_code_simple(80.0, 0.0, 10.0, 3600) == 75
+    @pytest.mark.parametrize(("temp", "code"), [(2.0, 55), (0.0, 55), (-1.0, 75), (np.nan, 75), (None, 75)])
+    def test_no_snow_above_freezing(self, temp: float | None, code: int) -> None:
+        # 1.2 mm of precipitation, all of it snow: dense drizzle when warm, not heavy rain
+        assert weather_code_simple(90.0, 1.2, 1.2, 3600, temperature_2m=temp) == code
+        got = weather_code_array(
+            np.array([90.0]), np.array([1.2]), np.array([1.2]), 3600.0, temp=None if temp is None else np.array([temp]),
+        )
+        assert got[0] == code
 
     def test_snow_takes_priority_over_rain(self) -> None:
         # Both precip and snow present: snow check runs first
-        assert weather_code_simple(80.0, 5.0, 5.0, 3600) == 73
+        assert weather_code_simple(80.0, 5.0, 1.0, 3600) == 73
 
     def test_none_on_null_inputs(self) -> None:
         assert weather_code_simple(None, 0.0, 0.0, 3600) is None
@@ -496,16 +393,6 @@ class TestWeatherCodeSimple:
         # Exactly 0.0 precip and 0.0 snow → use cloud cover
         assert weather_code_simple(10.0, 0.0, 0.0, 3600) == 0
 
-    def test_temp_correction_snow_to_rain_when_warm(self) -> None:
-        # 5mm WE → moderate snow (73), but temp=2°C → moderate rain (63)
-        assert weather_code_simple(80.0, 0.0, 5.0, 3600, temperature_2m=2.0) == 63
-
-    def test_temp_correction_heavy_snow_to_rain_when_warm(self) -> None:
-        assert weather_code_simple(80.0, 0.0, 10.0, 3600, temperature_2m=0.5) == 65
-
-    def test_temp_correction_slight_snow_to_rain_when_warm(self) -> None:
-        assert weather_code_simple(80.0, 0.0, 1.0, 3600, temperature_2m=1.0) == 61
-
     def test_temp_correction_rain_to_snow_when_cold(self) -> None:
         # 5mm precip → moderate rain (63), but temp=-2°C → moderate snow (73)
         assert weather_code_simple(80.0, 5.0, 0.0, 3600, temperature_2m=-2.0) == 73
@@ -522,10 +409,10 @@ class TestWeatherCodeSimple:
 
     def test_temp_none_no_correction(self) -> None:
         # Without temperature, snow code is returned as-is
-        assert weather_code_simple(80.0, 0.0, 5.0, 3600) == 73
+        assert weather_code_simple(80.0, 0.0, 1.0, 3600) == 73
 
     def test_temp_nan_no_correction(self) -> None:
-        assert weather_code_simple(80.0, 0.0, 5.0, 3600, temperature_2m=np.nan) == 73
+        assert weather_code_simple(80.0, 0.0, 1.0, 3600, temperature_2m=np.nan) == 73
 
 
 # ---------------------------------------------------------------------------
@@ -575,16 +462,9 @@ class TestWeatherCodeArray:
 
     def test_snow_priority_over_rain(self) -> None:
         result = weather_code_array(
-            np.array([80.0]), np.array([5.0]), np.array([5.0]), 3600.0
+            np.array([80.0]), np.array([5.0]), np.array([1.0]), 3600.0
         )
         assert result[0] == pytest.approx(73.0)
-
-    def test_temp_snow_to_rain_when_warm(self) -> None:
-        result = weather_code_array(
-            np.array([90.0]), np.array([0.0]), np.array([10.0]), 3600.0,
-            temp=np.array([2.0]),
-        )
-        assert result[0] == pytest.approx(65.0)
 
     def test_temp_rain_to_snow_when_cold(self) -> None:
         result = weather_code_array(
@@ -615,7 +495,7 @@ class TestWeatherCodeArray:
 
     def test_temp_vectorized_mixed_corrections(self) -> None:
         cloud = np.array([90.0, 90.0, 90.0])
-        precip = np.array([0.0, 10.0, 0.0])
+        precip = np.array([10.0, 10.0, 10.0])
         snow = np.array([10.0, 0.0, 10.0])
         t = np.array([2.0, -2.0, -2.0])  # warm, cold, cold
         result = weather_code_array(cloud, precip, snow, 3600.0, temp=t)
@@ -625,48 +505,33 @@ class TestWeatherCodeArray:
 
 
 # ---------------------------------------------------------------------------
-# _window_mode_batch
+# _modes
 # ---------------------------------------------------------------------------
 
-class TestWindowModeBatch:
-    def test_single_step_window_returns_value(self) -> None:
-        series = np.array([0.0, 1.0, 2.0, 3.0])
-        result = _window_mode_batch(series, np.array([2]), {1: 1})
-        assert result[1][0] == pytest.approx(2.0)
+class TestModes:
+    def _mode(self, codes: list[float], at: list[int], steps: dict[int, int], latest: list[float] | None = None) -> np.ndarray:
+        codes, at = np.array(codes), np.array(at, dtype=int)
+        return _modes(codes, at, codes[at] if latest is None else np.array(latest), steps)
 
-    def test_mode_of_uniform_window(self) -> None:
-        series = np.array([3.0, 3.0, 3.0, 3.0, 3.0])
-        result = _window_mode_batch(series, np.array([4]), {5: 5})
-        assert result[5][0] == pytest.approx(3.0)
+    def test_picks_majority(self) -> None:
+        assert self._mode([0, 0, 0, 65, 65], [4], {5: 5}).tolist() == [[0.0]]
 
-    def test_mode_picks_majority(self) -> None:
-        # window: [0, 0, 0, 65, 65] → mode = 0
-        series = np.array([0.0, 0.0, 0.0, 65.0, 65.0])
-        result = _window_mode_batch(series, np.array([4]), {5: 5})
-        assert result[5][0] == pytest.approx(0.0)
+    def test_lowest_of_equals(self) -> None:
+        assert self._mode([65, 3, 3, 65], [3], {4: 4}).tolist() == [[3.0]]
 
-    def test_nan_inputs_excluded(self) -> None:
-        series = np.array([np.nan, np.nan, 3.0])
-        result = _window_mode_batch(series, np.array([2]), {3: 3})
-        assert result[3][0] == pytest.approx(3.0)
+    def test_several_windows_and_observations(self) -> None:
+        assert self._mode([0, 0, 0, 65, 65, 65], [3, 5], {1: 1, 4: 4}).tolist() == [[65.0, 0.0], [65.0, 65.0]]
 
-    def test_all_nan_returns_nan(self) -> None:
-        series = np.array([np.nan, np.nan, np.nan])
-        result = _window_mode_batch(series, np.array([2]), {3: 3})
-        assert np.isnan(result[3][0])
+    def test_latest_replaces_only_the_observations_own_hour(self) -> None:
+        got = self._mode([1, 2, 2, 1], [3, 3], {1: 1, 3: 3}, latest=[1, 65])
+        assert got.tolist() == [[1.0, 2.0], [65.0, 2.0]]
+        assert self._mode([1, 1, 2, 2], [3], {4: 4}, latest=[1]).tolist() == [[1.0]]
 
-    def test_empty_time_indices(self) -> None:
-        series = np.array([1.0, 2.0, 3.0])
-        result = _window_mode_batch(series, np.array([], dtype=int), {3: 3})
-        assert result[3].size == 0
+    def test_nothing_without_enough_hours(self) -> None:
+        got = self._mode([np.nan, np.nan, 3], [2], {1: 1, 3: 3})
+        assert got[0, 0] == 3
+        assert np.isnan(got[0, 1])
+        assert np.isnan(self._mode([np.nan] * 3, [2], {3: 3})).all()
 
-    def test_window_len_zero_returns_nan(self) -> None:
-        series = np.array([1.0, 2.0])
-        result = _window_mode_batch(series, np.array([1]), {0: 0})
-        assert np.isnan(result[0][0])
-
-    def test_multiple_windows(self) -> None:
-        series = np.array([0.0, 65.0, 65.0, 65.0])
-        result = _window_mode_batch(series, np.array([3]), {1: 1, 4: 4})
-        assert result[1][0] == pytest.approx(65.0)
-        assert result[4][0] == pytest.approx(65.0)
+    def test_no_observations(self) -> None:
+        assert self._mode([1, 2, 3], [], {3: 3}).shape == (0, 1)

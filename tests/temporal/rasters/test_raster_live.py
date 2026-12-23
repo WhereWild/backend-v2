@@ -318,16 +318,15 @@ def test_cloud_cover_24h_incremental_bounds(
     for step in range(2):
         now_ts = obs_ts + (step + 1) * 3600
         loaded_sums, loaded_meta = load_raster_state(out_dir, "cloud_cover", "24h")
-        bt._incremental_update(
+        bt._build_window(
             "cloud_cover", cfg, 24, "24h",
-            sums={k: v.copy() for k, v in loaded_sums.items()},
-            old_meta=loaded_meta,
             now_ts=now_ts,
             era5_end_ts=fake_era5_end,
             gfs_end_ts=obs_ts,   # frozen — drops oldest ERA5, adds no GFS
             era5_cidx=era5_cidx,
             gfs_cidx=gfs_cidx,
             out_dir=out_dir,
+            state=({k: v.copy() for k, v in loaded_sums.items()}, loaded_meta),
         )
 
         result = np.load(tmp_path / "cloud_cover_24h.npy")
@@ -400,16 +399,15 @@ def test_cloud_cover_1h_stale_incremental(
     now_ts = obs_ts + 11 * 3600
     gfs_end_ts = obs_ts + 11 * 3600
     loaded_sums, loaded_meta = load_raster_state(out_dir, "cloud_cover", "1h")
-    bt._incremental_update(
+    bt._build_window(
         "cloud_cover", cfg, 1, "1h",
-        sums={k: v.copy() for k, v in loaded_sums.items()},
-        old_meta=loaded_meta,
         now_ts=now_ts,
         era5_end_ts=obs_ts,       # ERA5 hasn't advanced
         gfs_end_ts=gfs_end_ts,
         era5_cidx=era5_cidx,
         gfs_cidx=gfs_cidx,
         out_dir=out_dir,
+        state=({k: v.copy() for k, v in loaded_sums.items()}, loaded_meta),
     )
 
     _, out_meta = load_raster_state(out_dir, "cloud_cover", "1h")
@@ -435,7 +433,7 @@ def test_gfs_cycle_rederive_discards_stale_forecast(
     live_chunk_cache: str,
     tmp_path: Path,
 ) -> None:
-    """Seed state with corrupt gfs_forecast_cloud_cover, run _gfs_rederive, assert clean output.
+    """Seed state with corrupt gfs_forecast_cloud_cover, build on it with a new cycle, assert clean output.
 
     Simulates the core cycle-rederive scenario:
     - Old cycle init at T-6h (old_cycle_init_ts), new cycle at T (new_cycle_init_ts)
@@ -515,17 +513,16 @@ def test_gfs_cycle_rederive_discards_stale_forecast(
     save_raster_state(out_dir, "cloud_cover", "24h", "avg", sums, meta)
 
     # Run rederive with new_cycle_init_ts
-    bt._gfs_rederive(
+    bt._build_window(
         "cloud_cover", cfg, window_h, "24h",
-        existing_sums=sums,
-        existing_meta=meta,
         now_ts=obs_ts,
         era5_end_ts=obs_ts,
         gfs_end_ts=gfs_end_ts,
         era5_cidx=era5_cidx,
         gfs_cidx=gfs_cidx,
         out_dir=out_dir,
-        new_cycle_init_ts=new_cycle_init_ts,
+        cycle_init_ts=new_cycle_init_ts,
+        state=(sums, meta),
     )
 
     result_sums, result_meta = load_raster_state(out_dir, "cloud_cover", "24h")
@@ -566,7 +563,7 @@ def test_gfs_cycle_rederive_mode_discards_stale_forecast(
     """Mode rederive: corrupt gfs_forecast_wc_* cleared, ERA5 and stable preserved.
 
     Mirrors test_gfs_cycle_rederive_discards_stale_forecast but for weather_code_simple.
-    Validates that _gfs_rederive properly handles the split-key format for mode vars.
+    Validates that _build_window properly handles the split-key format for mode vars.
     """
     obs_ts_raw = live_raster_expected.get("obs_ts")
     if obs_ts_raw is None:
@@ -641,17 +638,16 @@ def test_gfs_cycle_rederive_mode_discards_stale_forecast(
     }
     save_raster_state(out_dir, "weather_code_simple", "24h", "mode", sums, meta)
 
-    bt._gfs_rederive(
+    bt._build_window(
         "weather_code_simple", cfg, window_h, "24h",
-        existing_sums=sums,
-        existing_meta=meta,
         now_ts=obs_ts,
         era5_end_ts=obs_ts,
         gfs_end_ts=gfs_end_ts,
         era5_cidx=era5_cidx,
         gfs_cidx=gfs_cidx,
         out_dir=out_dir,
-        new_cycle_init_ts=new_cycle_init_ts,
+        cycle_init_ts=new_cycle_init_ts,
+        state=(sums, meta),
     )
 
     result_sums, result_meta = load_raster_state(out_dir, "weather_code_simple", "24h")

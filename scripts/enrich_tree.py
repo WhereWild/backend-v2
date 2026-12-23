@@ -5,14 +5,18 @@
 """
 Enrich the consolidated occurrences.parquet with GIS layer values.
 
-Two sampling paths based on raster size:
-- Small rasters (≤ MEMORY_MB_THRESHOLD): loaded fully into RAM on first use,
-  then sampled with vectorized numpy indexing — no GDAL overhead per point.
-- Large rasters (elevation, landcover, soilgrids, etc.): sampled with
-  rasterio ds.sample() on hilbert-sorted coords so GDAL's block cache is
-  effective. GDAL_CACHEMAX is set to 4 GB at startup.
+Layers are sampled one after another. Each reads only the raster tiles that
+hold a point, once, with several threads (util.gis.read_pixels).
 
-Layers are processed in parallel threads.
+A layer without a local file can be read from another machine
+(WW_REMOTE_LAYERS, see util/remote_layers.py).
+
+Missing values: NaN in a layer column means "sampled, no data here" (ocean,
+outside the raster) and is never looked at again, because carry_forward keeps
+it. NULL means "not sampled yet" and is retried by the next run. So a read
+that fails must never give NaN: it raises, the stage stops before anything is
+written to occurrences.parquet, and `rebuild.py --stage enrich_tree` redoes
+it. A layer whose file doesn't exist at all is left NULL.
 
 Rows needing enrichment are streamed directly out of occurrences.parquet via
 one DuckDB query (rather than opened file-by-file per taxon), in row_limit-
@@ -32,9 +36,8 @@ import json
 import os
 import re
 import shutil
-from collections import defaultdict
+import time
 from collections.abc import Iterable
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 import duckdb
@@ -43,24 +46,22 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import rasterio
-import rasterio.transform
 
 from config.config import ZERO_NODATA_LAYERS, load_config
 from util.gis import (
     DERIVED_FROM_ELEVATION,
     DERIVED_FROM_SOIL,
-    sample_aspect_batch,
-    sample_convergence_batch,
-    sample_elevation_terrain_batch,
-    sample_heat_load_batch,
-    sample_plan_curvature_batch,
-    sample_profile_curvature_batch,
-    sample_slope_batch,
-    sample_soil_texture_batch,
+    read_pixels,
+    rowcol,
     sample_vector_batch,
+    soil_texture_array,
+    terrain_arrays,
 )
 from util.isolation import run_isolated
+from util.memory import DUCKDB_MEMORY_LIMIT
+from util.remote_layers import retry_reads, serve_remote_layers
 from util.taxa import load_catalog
+from util.temporal import apply_staged_updates, has_staged_updates
 from util.tiles import resolve_layer_path
 
 CONFIG = load_config("global")
@@ -79,7 +80,7 @@ ROW_LIMIT = 2_500_000
 # default per-thread row-order buffering that isn't needed since the query
 # already has its own explicit ORDER BY.
 _DUCKDB_SPILL_DIR = Path("data/tmp/duckdb_spill")
-_DUCKDB_MEMORY_LIMIT = "28GB"
+_DUCKDB_MEMORY_LIMIT = DUCKDB_MEMORY_LIMIT
 
 
 def _duckdb_connect() -> duckdb.DuckDBPyConnection:
@@ -90,16 +91,6 @@ def _duckdb_connect() -> duckdb.DuckDBPyConnection:
     con.execute("PRAGMA preserve_insertion_order=false")
     con.execute("PRAGMA threads=4")
     return con
-
-_LAYER_WORKERS = int(os.environ.get("ENRICH_LAYER_WORKERS", "1"))
-# Rasters whose uncompressed footprint fits under this limit are loaded fully
-# into RAM and sampled with vectorized numpy indexing. The array is held only
-# for the duration of the sampling call and freed immediately after — no
-# persistent cache, so at most _LAYER_WORKERS rasters live in memory at once.
-# Default 24 GB covers SoilGrids (23 GB each). With _LAYER_WORKERS=1 this means
-# peak RAM for rasters is one SoilGrids array at a time — safe on 64 GB hosts.
-# Raising workers above 1 requires lowering this threshold proportionally.
-_MEMORY_MB_THRESHOLD = int(os.environ.get("ENRICH_MEMORY_MB_THRESHOLD", "24000"))
 
 
 def _rss_mb() -> float:
@@ -229,13 +220,16 @@ def _scope_taxon_keys(root_keys: str | int | Iterable[str | int]) -> list[str] |
     return list(keys) if found_any else None
 
 
-def _iter_worklist_batches(
+def _write_worklist(
     layer_ids: list[str],
     root_keys: str | int | Iterable[str | int],
     *,
     row_limit: int,
-) -> Iterable[pa.Table]:
-    """Stream worklist batches (rows missing >=1 target layer), row_limit rows at a time.
+    worklist_path: Path,
+) -> tuple[list[str], list[str]] | None:
+    """Write the worklist (rows missing >=1 target layer) to worklist_path, sorted
+    by hilbertIdx in row groups of row_limit rows. Returns (present, absent)
+    layer ids, or None when there's nothing in scope.
 
     Runs a single DuckDB scan over occurrences.parquet instead of opening one
     file per leaf taxon. Layers with no column yet in the file are treated as
@@ -244,10 +238,10 @@ def _iter_worklist_batches(
     of file-by-file, since the schema is now shared by every row.
     """
     if not layer_ids or not OCCURRENCES_FILE.exists():
-        return
+        return None
     scope_keys = _scope_taxon_keys(root_keys)
     if scope_keys is None:
-        return
+        return None
 
     existing = _existing_columns()
     present_layer_ids = [lid for lid in layer_ids if lid in existing]
@@ -267,12 +261,48 @@ def _iter_worklist_batches(
         f"SELECT {col_list} FROM read_parquet('{OCCURRENCES_FILE.as_posix()}') "
         f"WHERE {where} ORDER BY hilbertIdx"
     )
+    # The ORDER BY has to finish before the first row comes out, and streaming
+    # it straight from DuckDB kept the whole sorted result (every pending row
+    # with every layer column) in memory until the last batch: 21.6 GB before
+    # any raster was loaded at 11.6M pending rows (Dec 2026). Writing it to a
+    # file lets DuckDB spill within its limit and free everything; batches
+    # are then read back one at a time.
     con = _duckdb_connect()
     try:
         con.register("scope_keys", pa.table({"taxon_key": pa.array(scope_keys, type=pa.string())}))
-        reader = con.execute(sql).to_arrow_reader(row_limit)
+        con.execute(
+            f"COPY ({sql}) TO '{worklist_path.as_posix()}' "
+            f"(FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE {row_limit})"
+        )
+    finally:
+        con.close()
+    return present_layer_ids, absent_layer_ids
+
+
+def _worklist_path() -> Path:
+    return OCCURRENCES_FILE.parent / ".enrich_worklist.tmp.parquet"
+
+
+def _iter_worklist_batches(
+    layer_ids: list[str],
+    root_keys: str | int | Iterable[str | int],
+    *,
+    row_limit: int,
+) -> Iterable[pa.Table]:
+    """Stream worklist batches (rows missing >=1 target layer), row_limit rows at a time.
+
+    Runs a single DuckDB scan over occurrences.parquet instead of opening one
+    file per leaf taxon. Layers with no column yet in the file are treated as
+    entirely missing (every in-scope row needs them).
+    """
+    worklist_path = _worklist_path()
+    try:
+        layer_split = _write_worklist(layer_ids, root_keys, row_limit=row_limit, worklist_path=worklist_path)
+        if layer_split is None:
+            return
+        present_layer_ids, absent_layer_ids = layer_split
         batch_count = 0
-        for record_batch in reader:
+        for record_batch in pq.ParquetFile(worklist_path).iter_batches(batch_size=row_limit):
             table = pa.Table.from_batches([record_batch])
             if table.num_rows == 0:
                 continue
@@ -280,7 +310,7 @@ def _iter_worklist_batches(
             print(f"[worklist] batch {batch_count}: {table.num_rows} rows pending GIS lookup")
             yield _build_worklist_chunk(table, present_layer_ids, absent_layer_ids)
     finally:
-        con.close()
+        worklist_path.unlink(missing_ok=True)
 
 
 def _build_worklist_chunk(
@@ -290,20 +320,22 @@ def _build_worklist_chunk(
     plus every absent layer (which is missing for every row by definition)."""
     n = table.num_rows
     all_ids = present_layer_ids + absent_layer_ids
-    null_cols = [np.asarray(pc.is_null(table.column(lid))) for lid in present_layer_ids]
-    null_cols += [np.ones(n, dtype=bool) for _ in absent_layer_ids]
-    layer_arr = np.array(all_ids)
-    if null_cols:
-        null_matrix = np.column_stack(null_cols)
-        missing_layers = [layer_arr[row].tolist() for row in null_matrix]
-    else:
-        missing_layers = [[] for _ in range(n)]
+    needs = np.ones((n, len(all_ids)), dtype=bool)
+    for i, lid in enumerate(present_layer_ids):
+        needs[:, i] = np.asarray(pc.is_null(table.column(lid)))
+    # Dictionary-encoded: this can be hundreds of millions of entries.
+    missing_layers = pa.ListArray.from_arrays(
+        pa.array(np.r_[0, np.cumsum(needs.sum(axis=1))], type=pa.int32()),
+        pa.DictionaryArray.from_arrays(
+            pa.array(np.nonzero(needs)[1], type=pa.int32()), pa.array(all_ids, type=pa.string()),
+        ),
+    )
     return pa.table({
         "catalogNumber":    table.column("catalogNumber"),
         "hilbertIdx":       table.column("hilbertIdx"),
         "decimalLatitude":  table.column("decimalLatitude"),
         "decimalLongitude": table.column("decimalLongitude"),
-        "missingLayers":    pa.array(missing_layers, type=pa.list_(pa.large_string())),
+        "missingLayers":    missing_layers,
     })
 
 
@@ -315,51 +347,20 @@ def _sample_cog_batch(
     scale: float,
     offset: float,
 ) -> np.ndarray:
-    """Sample a COG at the given coordinates. Returns float64 array (NaN = nodata/missing).
-
-    Small rasters (≤ ENRICH_MEMORY_MB_THRESHOLD) are loaded fully into RAM for
-    vectorized numpy indexing. The array lives only for the duration of this call
-    so memory is freed as soon as the layer thread exits — at most _LAYER_WORKERS
-    rasters occupy RAM simultaneously.
-
-    Large rasters use ds.sample() with hilbert-sorted coords so GDAL's block cache
-    stays effective.
-    """
-    n = len(lats)
-    out = np.full(n, np.nan, dtype=np.float64)
-    if n == 0:
-        return out
-    try:
-        with rasterio.open(path) as ds:
-            itemsize = np.dtype(ds.dtypes[0]).itemsize
-            ram_mb = ds.width * ds.height * itemsize // 1024 // 1024
-            nodata = ds.nodata
-            if ram_mb <= _MEMORY_MB_THRESHOLD:
-                # Load fully — vectorized numpy indexing, no per-point GDAL overhead.
-                data = ds.read(1)
-                h, w = ds.height, ds.width
-                rows, cols = rasterio.transform.rowcol(ds.transform, lons, lats)
-                rows = np.asarray(rows, dtype=np.int64)
-                cols = np.asarray(cols, dtype=np.int64)
-                valid = (rows >= 0) & (rows < h) & (cols >= 0) & (cols < w)
-                if np.any(valid):
-                    vals = data[rows[valid], cols[valid]].astype(np.float64)
-                    if nodata is not None:
-                        nd = vals == float(nodata)
-                        vals[nd] = 0.0 if layer_id in ZERO_NODATA_LAYERS else np.nan
-                    out[valid] = vals * scale + offset
-            else:
-                # Too large to load: ds.sample() with hilbert-sorted coords.
-                coords = list(zip(lons.tolist(), lats.tolist()))
-                for i, point in enumerate(ds.sample(coords)):
-                    v = float(point[0])
-                    if nodata is not None and v == nodata:
-                        out[i] = 0.0 if layer_id in ZERO_NODATA_LAYERS else np.nan
-                    else:
-                        out[i] = v * scale + offset
-    except Exception:
-        pass
-    return out
+    """A raster's values at the given coordinates, as float64 (NaN = nodata or
+    outside the raster). Raises if it can't be read (see the module docstring)."""
+    if len(lats) == 0:
+        return np.empty(0, dtype=np.float64)
+    with retry_reads(path, rasterio.open, path) as ds:
+        nodata = ds.nodata
+        rows, cols = rowcol(ds, lats, lons)
+    values = read_pixels(path, rows, cols)
+    # Read before scaling: ZERO_NODATA_LAYERS only applies to nodata pixels,
+    # not to points outside the raster.
+    no_data = values == nodata if nodata is not None else np.zeros(len(values), dtype=bool)
+    values = values * scale + offset
+    values[no_data] = offset if layer_id in ZERO_NODATA_LAYERS else np.nan
+    return values
 
 
 def _process_batch(worklist: pa.Table, layers: list[dict]) -> pa.Table | None:
@@ -372,65 +373,48 @@ def _process_batch(worklist: pa.Table, layers: list[dict]) -> pa.Table | None:
     alone instead of clobbering them.
     """
     print(f"[process] batch start  rss={_rss_mb():.0f}MB  rows={worklist.num_rows}")
-    df = worklist.to_pandas()
-    if df.empty:
+    if worklist.num_rows == 0:
         return None
-    df.sort_values("hilbertIdx", inplace=True)
-    df.reset_index(drop=True, inplace=True)
+    worklist = worklist.combine_chunks().sort_by("hilbertIdx").combine_chunks()
 
-    lats = df["decimalLatitude"].to_numpy(dtype=float)
-    lons = df["decimalLongitude"].to_numpy(dtype=float)
-    catalogs = df["catalogNumber"].astype(str).to_numpy()
+    lats = worklist["decimalLatitude"].to_numpy().astype(float)
+    lons = worklist["decimalLongitude"].to_numpy().astype(float)
+    catalogs = worklist["catalogNumber"].cast(pa.string())
 
     # Determine which rows need each layer
-    layer_row_lists: dict[str, list[int]] = defaultdict(list)
-    for row_idx, missing in enumerate(df["missingLayers"].tolist()):
-        if missing is not None and len(missing) > 0:
-            for lid in missing:
-                layer_row_lists[lid].append(row_idx)
+    missing = worklist["missingLayers"].combine_chunks()
+    missing_row = pc.list_parent_indices(missing).to_numpy()
+    missing_id = missing.flatten()
+    if not pa.types.is_dictionary(missing_id.type):
+        missing_id = missing_id.dictionary_encode()
+    codes = missing_id.indices.to_numpy()
+    by_layer = np.argsort(codes, kind="stable")
+    ends = np.cumsum(np.bincount(codes, minlength=len(missing_id.dictionary)))
     layer_rows: dict[str, np.ndarray] = {
-        lid: np.array(rows, dtype=np.int64) for lid, rows in layer_row_lists.items()
+        lid: rows for lid, rows in zip(missing_id.dictionary.to_pylist(), np.split(missing_row[by_layer], ends[:-1]))
+        if len(rows)
     }
 
     layer_meta = {layer["id"]: layer for layer in layers}
 
-    elev_layer_id = "elevation"
-    _terrain_ids = (DERIVED_FROM_ELEVATION | {elev_layer_id}) & layer_rows.keys()
+    terrain_ids = sorted((DERIVED_FROM_ELEVATION | {"elevation"}) & layer_rows.keys())
 
-    def _sample_layer(layer_id: str) -> tuple[str, np.ndarray]:
-        """Sample one layer; returns (layer_id, full-length float64 array, NaN=missing)."""
+    def _sample_layer(layer_id: str) -> tuple[str, np.ndarray | None]:
+        """Sample one layer; returns (layer_id, full-length float64 array, NaN=no
+        data there), or None for the array if the layer can't be sampled (no file)."""
         arr = layer_rows[layer_id]
         layer = layer_meta.get(layer_id)
         if layer is None:
             print(f"[warn] unknown layer {layer_id!r} in worklist; skipping")
-            return layer_id, np.full(len(lats), np.nan)
+            return layer_id, None
 
-        if layer_id in DERIVED_FROM_ELEVATION:
-            elev_path = resolve_layer_path(LAYERS_DIR, "elevation.tif")
-            if not elev_path.exists():
-                print(f"[skip] elevation.tif not found; cannot derive {layer_id}")
-                return layer_id, np.full(len(lats), np.nan)
-            if layer_id == "aspect":
-                raw = sample_aspect_batch(lats[arr], lons[arr])
-            elif layer_id == "heat_load":
-                raw = sample_heat_load_batch(lats[arr], lons[arr])
-            elif layer_id == "convergence":
-                raw = sample_convergence_batch(lats[arr], lons[arr])
-            elif layer_id == "plan_curvature":
-                raw = sample_plan_curvature_batch(lats[arr], lons[arr])
-            elif layer_id == "profile_curvature":
-                raw = sample_profile_curvature_batch(lats[arr], lons[arr])
-            else:
-                raw = sample_slope_batch(lats[arr], lons[arr])
-            vals = np.array([v if v is not None else np.nan for v in raw], dtype=np.float64)
-        elif layer_id in DERIVED_FROM_SOIL:
-            raw = sample_soil_texture_batch(lats[arr], lons[arr])
-            vals = np.array([v if v is not None else np.nan for v in raw], dtype=np.float64)
+        if layer_id in DERIVED_FROM_SOIL:
+            vals = soil_texture_array(lats[arr], lons[arr], strict=True)
         elif layer.get("vector_field"):
             vec_path = resolve_layer_path(LAYERS_DIR, layer["filename"])
             if not vec_path.exists():
                 print(f"[warn] {vec_path.name} not found; skipping {layer_id}")
-                return layer_id, np.full(len(lats), np.nan)
+                return layer_id, None
             vals = sample_vector_batch(vec_path, layer["vector_field"], lats[arr], lons[arr])
             vtype = layer.get("value_type", "")
             if vtype in ("nominal", "ordinal"):
@@ -443,7 +427,7 @@ def _process_batch(worklist: pa.Table, layers: list[dict]) -> pa.Table | None:
             cog_path = resolve_layer_path(LAYERS_DIR, layer["filename"])
             if not cog_path.exists():
                 print(f"[warn] {cog_path.name} not found; skipping {layer_id}")
-                return layer_id, np.full(len(lats), np.nan)
+                return layer_id, None
             scale = layer.get("scale_factor") or 1.0
             offset = layer.get("add_offset") or 0.0
             vals = _sample_cog_batch(cog_path, layer_id, lats[arr], lons[arr], scale, offset)
@@ -459,107 +443,36 @@ def _process_batch(worklist: pa.Table, layers: list[dict]) -> pa.Table | None:
         full[arr] = vals
         return layer_id, full
 
-    # Sentinel key used so the combined terrain job is distinguishable in the futures map.
-    terrain_sentinel = "__terrain_combined__"
+    def _sample_terrain() -> dict[str, np.ndarray]:
+        """All terrain layers from one pass over elevation.tif, for every row
+        that needs any of them (layer_mask drops the rest per layer below)."""
+        if not resolve_layer_path(LAYERS_DIR, "elevation.tif").exists():
+            print(f"[skip] elevation.tif not found; cannot derive {', '.join(terrain_ids)}")
+            return {}
+        rows = np.unique(np.concatenate([layer_rows[lid] for lid in terrain_ids]))
+        out: dict[str, np.ndarray] = {}
+        for lid, vals in terrain_arrays(lats[rows], lons[rows], terrain_ids, strict=True).items():
+            meta = layer_meta.get(lid) or {}
+            if lid == "elevation" and meta.get("filename"):
+                vals = vals * (meta.get("scale_factor") or 1.0) + (meta.get("add_offset") or 0.0)
+            out[lid] = np.full(len(lats), np.nan, dtype=np.float64)
+            out[lid][rows] = vals
+        return out
 
-    def _sample_terrain_combined() -> tuple[str, list[tuple[str, np.ndarray]]]:
-        """One combined pass over elevation.tif for all terrain layers simultaneously."""
-        ids = sorted(_terrain_ids)
-        idx_sets = [set(layer_rows[lid].tolist()) for lid in ids]
-        common_set = idx_sets[0].intersection(*idx_sets[1:])
-        if not common_set:
-            return terrain_sentinel, []
-        common_arr = np.array(sorted(common_set), dtype=np.int64)
-        combo = sample_elevation_terrain_batch(
-            lats[common_arr], lons[common_arr],
-            want_elevation=elev_layer_id in _terrain_ids,
-            want_slope="slope" in _terrain_ids,
-            want_aspect="aspect" in _terrain_ids,
-            want_heat_load="heat_load" in _terrain_ids,
-            want_convergence="convergence" in _terrain_ids,
-            want_plan_curvature="plan_curvature" in _terrain_ids,
-            want_profile_curvature="profile_curvature" in _terrain_ids,
-        )
-        out: list[tuple[str, np.ndarray]] = []
-        for lid, raw in combo.items():
-            full = np.full(len(lats), np.nan, dtype=np.float64)
-            vals = np.array([v if v is not None else np.nan for v in raw], dtype=np.float64)
-            if lid == elev_layer_id:
-                meta = layer_meta.get(lid)
-                if meta and meta.get("filename"):
-                    scale = meta.get("scale_factor") or 1.0
-                    offset = meta.get("add_offset") or 0.0
-                    vals = vals * scale + offset
-            full[common_arr] = vals
-            out.append((lid, full))
-        # Straggler rows (not in the common intersection) handled individually below
-        for lid in ids:
-            remaining = np.setdiff1d(layer_rows[lid], common_arr)
-            if remaining.size > 0:
-                _, arr_result = _sample_layer(lid)
-                out.append((lid + "_straggler", arr_result))  # merged by caller
-        return terrain_sentinel, out
-
-    # Build the work queue: one job per non-terrain layer, one combined job for terrain.
-    # Sort so in-memory layers run before ds.sample() layers (elevation, landcover).
-    # With workers=1 this means the numpy-loaded layers (fast once in RAM) all
-    # complete before the slow tile-by-tile passes start. Largest in-memory layers
-    # (SoilGrids) go first within the in-memory group.
-    def _layer_unc_mb(lid: str) -> float:
-        meta = layer_meta.get(lid)
-        if not meta or not meta.get("filename"):
-            return 0.0
-        p = resolve_layer_path(LAYERS_DIR, meta["filename"])
-        if not p.exists():
-            return 0.0
-        try:
-            with rasterio.open(p) as ds:
-                itemsize = np.dtype(ds.dtypes[0]).itemsize
-                return ds.width * ds.height * itemsize / 1e6
-        except Exception:
-            return 0.0
-
-    candidate_ids = [lid for lid in layer_rows if lid not in _terrain_ids]
-    unc_mb_map = {lid: _layer_unc_mb(lid) for lid in candidate_ids}
-    non_terrain_ids = sorted(
-        candidate_ids,
-        key=lambda lid: (0 if unc_mb_map[lid] <= _MEMORY_MB_THRESHOLD else 1, -unc_mb_map[lid]),
-    )
-    total = len(non_terrain_ids) + (len(_terrain_ids) if _terrain_ids else 0)
+    # One layer at a time: the reads inside a layer already use every thread.
+    other_ids = [lid for lid in layer_rows if lid not in terrain_ids]
+    total = len(terrain_ids) + len(other_ids)
     layer_results: dict[str, np.ndarray] = {}
-    completed = 0
-
-    with ThreadPoolExecutor(max_workers=_LAYER_WORKERS) as executor:
-        futures: dict = {}
-        if len(_terrain_ids) > 1:
-            futures[executor.submit(_sample_terrain_combined)] = terrain_sentinel
-        else:
-            # Single terrain layer — no combined pass benefit, just submit normally.
-            for lid in _terrain_ids:
-                futures[executor.submit(_sample_layer, lid)] = lid
-        for lid in non_terrain_ids:
-            futures[executor.submit(_sample_layer, lid)] = lid
-
-        for future in as_completed(futures):
-            result = future.result()
-            if result[0] == terrain_sentinel:
-                _, terrain_pairs = result
-                for lid, arr_result in terrain_pairs:
-                    base = lid.removesuffix("_straggler")
-                    if base not in layer_results:
-                        layer_results[base] = arr_result
-                    else:
-                        # Merge straggler: fill in any NaN slots from the combined pass
-                        mask = np.isnan(layer_results[base])
-                        layer_results[base][mask] = arr_result[mask]
-                completed += len(_terrain_ids)
-                for lid in sorted(_terrain_ids):
-                    print(f"[process] layer {completed}/{total}: {lid} (combined terrain pass)")
-            else:
-                layer_id, full_values = result
-                layer_results[layer_id] = full_values
-                completed += 1
-                print(f"[process] layer {completed}/{total}: {layer_id}  rss={_rss_mb():.0f}MB")
+    if terrain_ids:
+        t0 = time.monotonic()
+        layer_results.update(_sample_terrain())
+        print(f"[process] layers {len(terrain_ids)}/{total}: {', '.join(terrain_ids)}  ({time.monotonic() - t0:.1f}s)")
+    for done, layer_id in enumerate(other_ids, len(terrain_ids) + 1):
+        t0 = time.monotonic()
+        _, full_values = _sample_layer(layer_id)
+        if full_values is not None:
+            layer_results[layer_id] = full_values
+        print(f"[process] layer {done}/{total}: {layer_id}  ({time.monotonic() - t0:.1f}s)  rss={_rss_mb():.0f}MB")
 
     rss_after_sample = _rss_mb()
     print(f"[process] sampling done — rss={rss_after_sample:.0f}MB")
@@ -727,14 +640,59 @@ def _sample_batches(layers: list[dict], staging_dir: Path) -> None:
     if missing_roots:
         # Otherwise the worklist is silently empty and every row goes unenriched.
         raise RuntimeError(f"Unknown root taxon(s) {missing_roots}")
-    batch_count = 0
-    for batch in _iter_worklist_batches(layer_ids, CONFIG.taxonomy_roots, row_limit=ROW_LIMIT):
-        if batch.num_rows == 0:
-            continue
-        batch_count += 1
-        print(f"[worklist] processing batch {batch_count}")
-        staging = _process_batch(batch, layers)
-        _write_staging_batch(batch_count, staging, staging_dir)
+    del catalog
+    # Each batch is sampled in its own process (util.isolation): rasterio/GDAL
+    # buffers and in-RAM rasters from one batch otherwise stay with the
+    # process (glibc keeps freed memory), so batch 2+ started at ~40 GB
+    # instead of ~12 GB (Dec 2026).
+    worklist_path = _worklist_path()
+    try:
+        layer_split = _write_worklist(
+            layer_ids, CONFIG.taxonomy_roots, row_limit=ROW_LIMIT, worklist_path=worklist_path
+        )
+        if layer_split is None:
+            return
+        present_layer_ids, absent_layer_ids = layer_split
+        # Batch boundaries come from iter_batches (row groups can't be relied
+        # on: DuckDB doesn't split below its own minimum). Counting reads one
+        # small column; each child re-reads the same stream to its batch.
+        n_batches = sum(
+            1 for _ in pq.ParquetFile(worklist_path).iter_batches(batch_size=ROW_LIMIT, columns=["catalogNumber"])
+        )
+        for i in range(n_batches):
+            peak_mb = run_isolated(
+                _sample_worklist_batch,
+                worklist_path, i, ROW_LIMIT, present_layer_ids, absent_layer_ids, layers, staging_dir,
+            )
+            print(f"[memory] batch {i + 1}/{n_batches}: peak RSS {peak_mb / 1024:.1f} GB", flush=True)
+    finally:
+        worklist_path.unlink(missing_ok=True)
+
+
+def _sample_worklist_batch(
+    worklist_path: Path,
+    batch_idx: int,
+    row_limit: int,
+    present_layer_ids: list[str],
+    absent_layer_ids: list[str],
+    layers: list[dict],
+    staging_dir: Path,
+) -> None:
+    """Sample worklist batch batch_idx and stage the result. Runs in its own process."""
+    record_batch = None
+    for i, rb in enumerate(pq.ParquetFile(worklist_path).iter_batches(batch_size=row_limit)):
+        if i == batch_idx:
+            record_batch = rb
+            break
+    if record_batch is None or record_batch.num_rows == 0:
+        return
+    table = pa.Table.from_batches([record_batch])
+    del record_batch
+    print(f"[worklist] processing batch {batch_idx + 1}: {table.num_rows} rows pending GIS lookup", flush=True)
+    batch = _build_worklist_chunk(table, present_layer_ids, absent_layer_ids)
+    del table
+    staging = _process_batch(batch, layers)
+    _write_staging_batch(batch_idx + 1, staging, staging_dir)
 
 
 def main() -> None:
@@ -750,7 +708,11 @@ def main() -> None:
     # of finalize's own 28GB DuckDB limit — OOM-killed (parent at 38.5GB
     # RSS+swap, child at 26.5GB) once occurrences.parquet grew past ~67M rows.
     shutil.rmtree(STAGING_DIR, ignore_errors=True)
-    run_isolated(_sample_batches, layers, STAGING_DIR)
+    # Refer to rows by position, and finalize reorders them.
+    if has_staged_updates(OCCURRENCES_FILE):
+        run_isolated(apply_staged_updates, OCCURRENCES_FILE)
+    with serve_remote_layers():
+        run_isolated(_sample_batches, layers, STAGING_DIR)
 
     print("[finalize] merging staged updates into occurrences.parquet...")
     run_isolated(_finalize_enrichment, layer_ids, OCCURRENCES_FILE, STAGING_DIR)

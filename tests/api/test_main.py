@@ -581,6 +581,17 @@ def test_list_variables():
     assert body[0]["raw_value_type"] == "interval"
 
 
+def test_list_variables_tells_which_forecasts_exist(tmp_path):
+    main_module._cached_list_variables.cache_clear()
+    for name in ("wind_24h.npy", "wind_24h__f001h.npy", "wind_24h__f024h.npy", "wind_24h__f024h.meta.json", "rain_24h.npy"):
+        (tmp_path / name).touch()
+    layers = [({**FAKE_LAYER, "id": var, "var_id": var, "window_label": "24h"}, FAKE_CATEGORY) for var in ("wind", "rain")]
+    with patch.object(tiles, "load_layers_with_category", return_value=layers), patch.object(tiles, "TEMPORAL_RASTERS_DIR", tmp_path):
+        body = client.get("/variables?unit_system=metric").json()
+    main_module._cached_list_variables.cache_clear()
+    assert [v["forecast_hours"] for v in body] == [[1, 24], []]
+
+
 def test_list_layers():
     with patch.object(tiles, "load_layers", return_value=[FAKE_LAYER]):
         response = client.get("/api/layers")
@@ -2825,7 +2836,7 @@ def test_lookup_temporal_value_returns_matching_column():
         )
     assert result == pytest.approx(21.5)
     mock_df.assert_called_once()
-    mock_process.assert_called_once_with(layer, fake_occ_table)
+    mock_process.assert_called_once_with(layer, fake_occ_table, windows=[24])
 
 
 def test_lookup_temporal_value_no_column_produced():

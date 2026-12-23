@@ -14,6 +14,15 @@ import pytest
 
 import scripts.populate_tree as pt
 
+
+@pytest.fixture(autouse=True)
+def run_phases_in_process(monkeypatch):
+    """main() spawns its phases; spawned children wouldn't see the tests' patches."""
+    def _direct(target, *args):
+        target(*args)
+        return 0.0
+    monkeypatch.setattr(pt, "run_isolated", _direct)
+
 CATALOG = {
     "2923970": {
         "taxon_key": "2923970", "path": "Plantae_6/Cactaceae/Opuntia_humifusa_2923970",
@@ -523,3 +532,21 @@ def test_check_routing_losses_raises_on_ambiguous():
 def test_check_routing_losses_raises_on_unmatched():
     with pytest.raises(RuntimeError, match="matched no catalog taxon"):
         pt.check_routing_losses(written=500, unmatched=500, ambiguous=0)
+
+
+def test_check_row_drop_ok_without_old_tree(tmp_path):
+    pt.check_row_drop(written=10, old_path=tmp_path / "missing.parquet")
+
+
+def test_check_row_drop_within_limit(tmp_path):
+    old = tmp_path / "old.parquet"
+    pq.write_table(pa.table({"x": list(range(100))}), old)
+    pt.check_row_drop(written=96, old_path=old)
+    pt.check_row_drop(written=150, old_path=old)
+
+
+def test_check_row_drop_raises_on_big_drop(tmp_path):
+    old = tmp_path / "old.parquet"
+    pq.write_table(pa.table({"x": list(range(100))}), old)
+    with pytest.raises(RuntimeError, match="shrink the tree"):
+        pt.check_row_drop(written=86, old_path=old)

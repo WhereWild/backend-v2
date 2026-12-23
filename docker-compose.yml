@@ -30,6 +30,12 @@ services:
       - ./data/gis/tiles:/data
       - ./docker/tileserver/config.json:/data/config.json:ro
     restart: unless-stopped
+    # The image's own check asks port 8080; this server listens on 8791.
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:8791/health').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
 
 volumes:
   root-home:

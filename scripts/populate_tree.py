@@ -35,6 +35,7 @@ see scripts.build_tree.update_name_index) instead of a taxonKey dict lookup.
 
 import csv
 import json
+import os
 import shutil
 import sys
 from datetime import UTC, datetime
@@ -47,6 +48,8 @@ import pyarrow.parquet as pq
 from config.config import load_config
 from scripts.build_tree import _is_usable_license, _normalize_license_url, clean_name, name_rank
 from util.gis import hilbert_index
+from util.isolation import run_isolated
+from util.memory import DUCKDB_MEMORY_LIMIT
 from util.taxa import load_catalog, load_name_index, normalize_name
 
 csv.field_size_limit(sys.maxsize)
@@ -67,7 +70,7 @@ CATALOG_NUMBER_INDEX_FILE = Path("data/taxonomy/catalog_number_index.parquet")
 # killed). Capping memory_limit well under total RAM and giving it a real
 # temp_directory to spill into turns that into "slower", not "crashes".
 _DUCKDB_SPILL_DIR = Path("data/tmp/duckdb_spill")
-_DUCKDB_MEMORY_LIMIT = "28GB"
+_DUCKDB_MEMORY_LIMIT = DUCKDB_MEMORY_LIMIT
 
 
 def _duckdb_connect() -> duckdb.DuckDBPyConnection:
@@ -221,7 +224,7 @@ def _flush(writer_holder: dict, tmp_path: Path, rows: list[dict]) -> None:
     rows.clear()
 
 
-def _consolidate(tmp_path: Path) -> None:
+def _consolidate(tmp_path: Path, dest: Path | None = None) -> None:
     """Sort by taxon_key and write the final occurrences.parquet.
 
     No dedup on catalogNumber: it's the iNaturalist observation ID, unique
@@ -232,7 +235,7 @@ def _consolidate(tmp_path: Path) -> None:
     duplicate would still get caught downstream — carry_forward.py already
     dedupes its old-tree side defensively regardless of this file.
     """
-    dest = OCCURRENCES_FILE
+    dest = dest or OCCURRENCES_FILE
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp_dest = dest.with_suffix(".parquet.tmp")
     con = _duckdb_connect()
@@ -246,7 +249,7 @@ def _consolidate(tmp_path: Path) -> None:
     tmp_dest.replace(dest)
 
 
-def _build_catalog_number_index() -> None:
+def _build_catalog_number_index(src: Path | None = None, dest: Path | None = None) -> None:
     """Write catalogNumber -> (taxon_key, lat, lon), sorted by catalogNumber.
 
     occurrences.parquet itself is sorted by taxon_key for taxon-scoped reads
@@ -260,14 +263,15 @@ def _build_catalog_number_index() -> None:
     has those from its normal /species/{id}/occurrences fetch once it lands
     on the species page, so returning them again here would be redundant.
     """
-    dest = CATALOG_NUMBER_INDEX_FILE
+    src = src or OCCURRENCES_FILE
+    dest = dest or CATALOG_NUMBER_INDEX_FILE
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp_dest = dest.with_suffix(".parquet.tmp")
     con = _duckdb_connect()
     con.execute(f"""
         COPY (
             SELECT "catalogNumber", taxon_key, "decimalLatitude", "decimalLongitude"
-            FROM read_parquet('{OCCURRENCES_FILE.as_posix()}')
+            FROM read_parquet('{src.as_posix()}')
             ORDER BY "catalogNumber"
         ) TO '{tmp_dest.as_posix()}' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 50000)
     """)
@@ -307,14 +311,67 @@ def check_routing_losses(written: int, unmatched: int, ambiguous: int) -> None:
         )
 
 
+# Largest drop in total occurrence rows vs the previous tree before populate
+# aborts. The iNat export only grows month to month (+0.7M to +2.2M rows); the
+# Dec 2026 export bug lost ~14% (69.9M -> ~60M). A new silent loss that slips
+# under the per-cause limits above still shows up here.
+MAX_ROW_DROP_FRACTION = float(os.environ.get("WW_MAX_ROW_DROP_PCT", "5")) / 100
+# Where rebuild.py stages the previous tree for carry_forward (absent with --re-enrich).
+OLD_TREE_PATH = Path("data/tmp/old_occurrences.parquet")
+
+
+def check_row_drop(written: int, old_path: Path | None = None) -> None:
+    old_path = old_path or OLD_TREE_PATH
+    if not old_path.exists():
+        return
+    old = pq.ParquetFile(old_path).metadata.num_rows
+    if not old:
+        return
+    drop = (old - written) / old
+    print(f"  Rows vs previous tree: {written:,} now, {old:,} before ({-drop:+.2%})", flush=True)
+    if drop > MAX_ROW_DROP_FRACTION:
+        raise RuntimeError(
+            f"populate_tree would shrink the tree from {old:,} to {written:,} occurrences "
+            f"({drop:.1%} drop, limit {MAX_ROW_DROP_FRACTION:.0%}). Likely a GBIF export or "
+            "routing change; previous tree left in place for carry_forward."
+        )
+
+
+def _finalize_occurrences(tmp_path: Path, dest: Path, index_dest: Path) -> None:
+    print("  Consolidating into occurrences.parquet...", flush=True)
+    _consolidate(tmp_path, dest)
+    print("  Building catalogNumber index...", flush=True)
+    _build_catalog_number_index(dest, index_dest)
+
+
 def main() -> None:
+    # Routing and consolidation run in separate processes (util.isolation).
+    # Routing ends holding the catalog, name index and media map (~25 GB at
+    # 71M rows) and glibc keeps that after they're freed; consolidating in the
+    # same process stacked DuckDB's sort on top and OOM-killed it at 55 GB
+    # (Dec 2026).
+    tmp_path = OCCURRENCES_FILE.parent / ".occurrences_unsorted.tmp.parquet"
+    tmp_path.unlink(missing_ok=True)
+    run_isolated(_route_occurrences, OCCURRENCE_PATH, MULTIMEDIA_PATH, tmp_path)
+    if tmp_path.exists():
+        run_isolated(_finalize_occurrences, tmp_path, OCCURRENCES_FILE, CATALOG_NUMBER_INDEX_FILE)
+    tmp_path.unlink(missing_ok=True)
+
+    # Only remove the occurrences dir when it's the real pipeline path (not a test tmp dir).
+    occ_dir = OCCURRENCE_PATH.parent
+    if occ_dir.name == "occurrences":
+        shutil.rmtree(occ_dir, ignore_errors=True)
+
+
+def _route_occurrences(occurrence_path: Path, multimedia_path: Path, tmp_path: Path) -> None:
+    """Route every occurrence.txt row to its catalog taxon, writing tmp_path unsorted."""
     catalog = load_catalog()
     # Keyed by normalize_name'd scientific name (accepted + synonym names,
     # see util.taxa.load_name_index) → taxon_key list. See the module
     # docstring for why matching goes through names instead of
     # occurrence.txt's own taxonKey column.
     name_index = load_name_index()
-    media_map = _load_media_map(MULTIMEDIA_PATH)
+    media_map = _load_media_map(multimedia_path)
     print(f"  Loaded {len(media_map):,} usable-license media links.", flush=True)
 
     rows_read = 0
@@ -323,9 +380,8 @@ def main() -> None:
     skipped_ambiguous = 0
     buffer: list[dict] = []
     writer_holder: dict = {}
-    tmp_path = OCCURRENCES_FILE.parent / ".occurrences_unsorted.tmp.parquet"
 
-    with open(OCCURRENCE_PATH, encoding="utf-8", newline="") as f:
+    with open(occurrence_path, encoding="utf-8", newline="") as f:
         reader = csv.DictReader(f, delimiter="\t")
         for row in reader:
             rows_read += 1
@@ -411,23 +467,15 @@ def main() -> None:
     print(f"Done reading. {rows_read:,} rows read, {rows_written:,} written.")
     try:
         check_routing_losses(rows_written, skipped_unmatched, skipped_ambiguous)
+        check_row_drop(rows_written)
     except RuntimeError:
         # Keep the previous occurrences.parquet and occurrence.txt so the
         # stage can be rerun once the catalog is fixed.
         tmp_path.unlink(missing_ok=True)
         raise
 
-    if rows_written:
-        print("  Consolidating into occurrences.parquet...", flush=True)
-        _consolidate(tmp_path)
-        print("  Building catalogNumber index...", flush=True)
-        _build_catalog_number_index()
-    tmp_path.unlink(missing_ok=True)
-
-    # Only remove the occurrences dir when it's the real pipeline path (not a test tmp dir).
-    occ_dir = OCCURRENCE_PATH.parent
-    if occ_dir.name == "occurrences":
-        shutil.rmtree(occ_dir, ignore_errors=True)
+    if not rows_written:
+        tmp_path.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":  # pragma: no cover

@@ -27,20 +27,33 @@ Spatial lookup
 --------------
 "morton" is the observation's tile address at MORTON_ZOOM with x/y bits
 interleaved, so any slippy-map tile is exactly one contiguous morton range.
+
+Index
+-----
+Finding a tile's few hundred dots in the parquet file means unpacking dozens of
+row groups. OCCURRENCE_INDEX_DIR therefore holds what the map needs of every row
+as plain arrays, in the file's row order, and per level the row numbers sorted by
+taxon: a tile of a taxon is then a few binary searches (see OccurrenceIndex).
+Without an index that belongs to the file, the file itself is queried.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
+import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
+import duckdb
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 
 from config.config import load_config
-from util.stats import _get_connection
 from util.taxa import TaxonRecord, get_ancestors, load_catalog
 
 CONFIG = load_config("global")
@@ -48,6 +61,8 @@ CONFIG = load_config("global")
 OCCURRENCE_TILES_FILE = (
     Path(os.environ.get("WHEREWILD_DATA_ROOT", "data")) / "taxonomy" / "occurrence_tiles.parquet"
 )
+
+OCCURRENCE_INDEX_DIR = OCCURRENCE_TILES_FILE.with_name("occurrence_tiles_index")
 
 MAX_TILE_ZOOM = 16
 _CELL_BITS = 7
@@ -71,6 +86,8 @@ FILTER_COLS = ("level0Gid", "level1Gid", "level2Gid", "gbifRegion", "rcs", "even
 # Rows fed into on-the-fly stats for a filtered large taxon. The KDE itself
 # subsamples to 100k, so this comfortably preserves its accuracy.
 MAX_SAMPLE_ROWS = 200_000
+# Above this many rows in a tile, filtering them is better left to DuckDB
+_MAX_FILTERED_ROWS = 5_000_000
 
 _MAX_MERCATOR_LAT = 85.0511287798066
 
@@ -149,25 +166,27 @@ def cell_shift(z: int) -> int:
 # ---------------------------------------------------------------------------
 
 
+def _slice_terms(slice_filter: dict) -> tuple[list, list[tuple[float, float]]]:
+    """(classes, ranges) that a slice lets through; classes go first."""
+    classes = slice_filter.get("class_values") or (
+        [slice_filter["class_value"]] if "class_value" in slice_filter else []
+    )
+    bounds: list[tuple[float, float]] = []
+    for r in [] if classes else slice_filter.get("ranges") or [slice_filter]:
+        bounds += [(r["min"], 360.0), (0.0, r["max"])] if r.get("circular_wrap") else [(r["min"], r["max"])]
+    return list(classes), bounds
+
+
 def _slice_sql(slice_filter: dict) -> tuple[str, list]:
     """SQL twin of one util.stats.apply_chained_filters entry."""
     variable = slice_filter["variable"]
     if variable not in available_columns():
         return "FALSE", []
     column = f'"{variable}"::DOUBLE'
-    classes = slice_filter.get("class_values") or (
-        [slice_filter["class_value"]] if "class_value" in slice_filter else []
-    )
+    classes, bounds = _slice_terms(slice_filter)
     if classes:
-        return f"{column} IN ({', '.join('?' * len(classes))})", list(classes)
-    clauses: list[str] = []
-    params: list = []
-    for r in slice_filter.get("ranges") or [slice_filter]:
-        bounds = [(r["min"], 360.0), (0.0, r["max"])] if r.get("circular_wrap") else [(r["min"], r["max"])]
-        for low, high in bounds:
-            clauses.append(f"{column} BETWEEN ? AND ?")
-            params += [low, high]
-    return f"({' OR '.join(clauses)})", params
+        return f"{column} IN ({', '.join('?' * len(classes))})", classes
+    return f"({' OR '.join([f'{column} BETWEEN ? AND ?'] * len(bounds))})", [limit for pair in bounds for limit in pair]
 
 
 @dataclass(frozen=True)
@@ -237,14 +256,181 @@ def _source() -> str:
     return f"read_parquet('{OCCURRENCE_TILES_FILE.as_posix()}')"
 
 
-def _connection():
-    con = _get_connection()
-    # Several tiles are requested at once, each on its own thread and
-    # connection; uncapped, they'd oversubscribe every core against each other.
-    con.execute("SET threads=2")
-    # The footer describes every row group of 100+ columns; don't re-parse it per tile.
-    con.execute("SET parquet_metadata_cache=true")
+_local = threading.local()
+_database: duckdb.DuckDBPyConnection | None = None
+_database_lock = threading.Lock()
+
+
+def _connection() -> duckdb.DuckDBPyConnection:
+    """A connection of this thread's own to one shared database, which keeps the
+    file's footer: parsing it takes longer than most queries, and request threads
+    come and go."""
+    global _database
+    con = getattr(_local, "con", None)
+    if con is None:
+        with _database_lock:
+            if _database is None:
+                _database = duckdb.connect()
+                _database.execute("SET threads=4")
+            con = _database.cursor()
+        con.execute("SET parquet_metadata_cache=true")
+        _local.con = con
     return con
+
+
+def file_fingerprint(path: Path) -> str:
+    """Tells versions of a parquet file apart, also after copying: its footer
+    has the offsets and statistics of everything in it."""
+    size = path.stat().st_size
+    with path.open("rb") as fh:
+        fh.seek(max(0, size - (1 << 20)))
+        return f"{size}-{hashlib.sha256(fh.read()).hexdigest()[:16]}"
+
+
+class OccurrenceIndex:
+    """What the map shows of every observation, as memory-mapped arrays.
+
+    Rows are the parquet file's: sorted by (tier, morton), where a tier is the
+    zoom from which any thinned taxon shows the row. A level's `rows` lists row
+    numbers by taxon, ascending, so a taxon's rows within a tile are one slice
+    per tier. Written by scripts/build_occurrence_tiles.py."""
+
+    def __init__(self, directory: Path) -> None:
+        self.meta = json.loads((directory / "meta.json").read_text())
+
+        def load(name: str) -> np.ndarray:
+            return np.load(directory / f"{name}.npy", mmap_mode="r")
+
+        self.morton, self.catalog_number, self.lat, self.lon = (load(n) for n in ("morton", "catalog_number", "lat", "lon"))
+        self.taxon, self.photo_id, self.url_pattern = (load(n) for n in ("taxon", "photo_id", "url_pattern"))
+        self.attribution, self.license = load("attribution"), load("license")
+        self.attribution_offsets, self.attribution_text = load("attribution_offsets"), load("attribution_text")
+        self.priority, self.timestamp, self.has_timestamp = load("priority"), load("timestamp"), load("has_timestamp")
+        self.filter_codes = {column: load(f"filter_{column}") for column in self.meta["filter_values"]}
+        self.rows = {level: load(f"rows_{level}") for level in LEVELS}
+        self.zooms = {level: load(f"zoom_{level}") for level in LEVELS}
+        self.taxon_keys = np.array(self.meta["taxon_keys"], dtype=object)
+        self.url_patterns, self.licenses = self.meta["url_patterns"], np.array([*self.meta["licenses"], None], dtype=object)
+        self.tiers: list[tuple[int, int, int]] = [tuple(t) for t in self.meta["tiers"]]
+        self.row_group_starts = np.array(self.meta["row_group_starts"], dtype=np.int64)
+        self._parquet = threading.local()
+
+    def find(self, level: str, taxon_key: str, start: int, end: int, max_zoom: int) -> tuple[np.ndarray, np.ndarray]:
+        """(rows, zoom each appears at) of a taxon in a morton range, up to a zoom."""
+        first, last = self.meta["taxa"][level].get(taxon_key, (0, 0))
+        of_taxon = self.rows[level][first:last]
+        # Only taxa this large are thinned, and those have nothing in later tiers.
+        thinned = last - first > MAX_POINTS_PER_TILE
+        found = []
+        for tier, tier_first, tier_last in self.tiers:
+            if thinned and tier > max_zoom:
+                continue
+            low, high = tier_first + np.searchsorted(self.morton[tier_first:tier_last], np.array([start, end], dtype=np.int64))
+            if low < high:
+                a, b = np.searchsorted(of_taxon, np.array([low, high], dtype=of_taxon.dtype))
+                found.append(np.asarray(of_taxon[a:b]))
+        rows = np.concatenate(found).astype(np.int64) if found else np.empty(0, dtype=np.int64)
+        zooms = np.asarray(self.zooms[level][rows])
+        visible = zooms <= max_zoom
+        return rows[visible], zooms[visible]
+
+    def matching(self, rows: np.ndarray, filters: OccurrenceFilters) -> np.ndarray:
+        """The rows that pass, as OccurrenceFilters.to_sql has it."""
+        def keep_codes(rows: np.ndarray, column: str, wanted: Callable[[str], bool]) -> np.ndarray:
+            passing = np.array([wanted(v) for v in self.meta["filter_values"][column]] + [False])  # -1: no value
+            return rows[passing[self.filter_codes[column][rows]]]
+
+        if filters.location_col is not None:
+            rows = keep_codes(rows, filters.location_col, lambda v: v == str(filters.location))
+        if filters.phenology is not None:
+            rows = keep_codes(rows, "rcs", lambda v: f"|{filters.phenology}|" in v)
+        if filters.start_ts is not None or filters.end_ts is not None:
+            rows = rows[self.has_timestamp[rows]]
+            times = self.timestamp[rows]
+            keep = np.ones(len(rows), dtype=bool)
+            if filters.start_ts is not None:
+                keep &= times >= filters.start_ts
+            if filters.end_ts is not None:
+                keep &= times <= filters.end_ts
+            rows = rows[keep]
+        for slice_filter in filters.slices:
+            if slice_filter["variable"] not in available_columns():
+                return rows[:0]
+            values = self.values(slice_filter["variable"], rows)
+            classes, bounds = _slice_terms(slice_filter)
+            if classes:
+                keep = np.isin(values, np.array(classes, dtype=float))
+            else:
+                keep = np.zeros(len(rows), dtype=bool)
+                for low, high in bounds:
+                    keep |= (values >= low) & (values <= high)
+            rows = rows[keep]
+        return rows
+
+    def _attribution_texts(self, codes: np.ndarray) -> list[str | None]:
+        return [
+            None if c < 0 else bytes(self.attribution_text[self.attribution_offsets[c]:self.attribution_offsets[c + 1]]).decode()
+            for c in codes.tolist()
+        ]
+
+    def values(self, variable_id: str, rows: np.ndarray) -> np.ndarray:
+        """A variable of some rows, from the parquet file."""
+        parquet = getattr(self._parquet, "file", None)
+        if parquet is None:
+            parquet = self._parquet.file = pq.ParquetFile(OCCURRENCE_TILES_FILE, metadata=self._metadata())
+        out = np.full(len(rows), np.nan)
+        groups = np.searchsorted(self.row_group_starts, rows, side="right") - 1
+        for group in np.unique(groups).tolist():
+            here = groups == group
+            column = parquet.read_row_group(group, columns=[variable_id], use_threads=False).column(0)
+            out[here] = column.to_numpy()[rows[here] - self.row_group_starts[group]]
+        return out
+
+    def _metadata(self) -> pq.FileMetaData:
+        with _database_lock:
+            if not hasattr(self, "_footer"):
+                self._footer = pq.read_metadata(OCCURRENCE_TILES_FILE)
+        return self._footer
+
+    def frame(self, rows: np.ndarray, variable_id: str | None) -> pd.DataFrame:
+        """The columns query_tile returns, ordered by catalogNumber."""
+        catalog_numbers = self.catalog_number[rows].astype(str)
+        order = np.argsort(catalog_numbers, kind="stable")
+        rows = rows[order]
+        codes, inverse = np.unique(self.attribution[rows], return_inverse=True)
+        df = pd.DataFrame({
+            "catalogNumber": catalog_numbers[order].astype(object),
+            "taxon_key": self.taxon_keys[self.taxon[rows]],
+            "decimalLatitude": self.lat[rows],
+            "decimalLongitude": self.lon[rows],
+            "mediaUrl": np.array([
+                None if p < 0 else self.url_patterns[p].replace("{}", str(i)) if i else self.url_patterns[p]
+                for p, i in zip(self.url_pattern[rows].tolist(), self.photo_id[rows].tolist())
+            ], dtype=object),
+            "mediaAttribution": np.array([*self._attribution_texts(codes), None], dtype=object)[inverse],
+            "mediaLicense": self.licenses[self.license[rows]],
+        })
+        if variable_id is not None and variable_id in available_columns():
+            df["value"] = self.values(variable_id, rows)
+        return df
+
+
+@lru_cache(maxsize=1)
+def _index_directory(mtime_ns: int) -> Path:
+    # A directory per version of the file: while new data is being copied to
+    # another machine, arrays of two versions never get mixed.
+    return OCCURRENCE_INDEX_DIR / file_fingerprint(OCCURRENCE_TILES_FILE)
+
+
+_open_index = lru_cache(maxsize=1)(OccurrenceIndex)
+
+
+def _index() -> OccurrenceIndex | None:
+    """None if there is no (complete) index of the file."""
+    try:
+        return _open_index(_index_directory(OCCURRENCE_TILES_FILE.stat().st_mtime_ns))
+    except FileNotFoundError:
+        return None
 
 
 def _taxon_scope(taxon: TaxonRecord) -> tuple[str, str]:
@@ -279,6 +465,17 @@ def query_tile(
     filters = filters or OccurrenceFilters()
     level, scope_sql = _taxon_scope(taxon)
     start, end = tile_morton_range(z, x, y)
+    index = _index()
+    if index is not None and filters.is_active():
+        rows, _ = index.find(level, str(taxon["taxon_key"]), start, end, MAX_TILE_ZOOM)
+        if len(rows) <= _MAX_FILTERED_ROWS:
+            rows = index.matching(rows, filters)
+            chosen, counts = _winners(index.morton[rows], index.priority[rows], z, detail)
+            return index.frame(rows[chosen], variable_id), counts
+    elif index is not None:
+        rows, zooms = index.find(level, str(taxon["taxon_key"]), start, end, _effective_zoom(z, DETAILS[-1]))
+        counts = [int((zooms <= _effective_zoom(z, d)).sum()) for d in DETAILS]
+        return index.frame(rows[zooms <= _effective_zoom(z, _allowed_detail(detail, counts))], variable_id), counts
     where = f"{scope_sql} AND morton >= ? AND morton < ?"
     params: list = [str(taxon["taxon_key"]), start, end]
 
@@ -339,20 +536,29 @@ def _filtered_winners(
     found = con.execute(sql, [*params, *filter_params]).fetchnumpy()
     rn, morton, priority = (np.asarray(found[c]) for c in ("rn", "morton", "priority"))
 
-    def winners(d: int) -> np.ndarray:
-        zoom = _effective_zoom(z, d)
+    chosen, counts = _winners(morton, priority, z, detail)
+    return rn[chosen].astype(np.int64), counts
+
+
+def _winners(morton: np.ndarray, priority: np.ndarray, z: int, detail: int) -> tuple[np.ndarray, list[int]]:
+    """(positions of the rows to draw, count at each of DETAILS): per cell, the lowest priority."""
+    def thin(among: np.ndarray, zoom: int) -> np.ndarray:
         if zoom == MAX_TILE_ZOOM:
-            return np.arange(len(rn))
-        cells = morton >> cell_shift(zoom)
-        order = np.lexsort((priority, cells))
+            return among
+        cells = morton[among] >> cell_shift(zoom)
+        order = np.lexsort((priority[among], cells))
         first = np.ones(len(order), dtype=bool)
         first[1:] = cells[order][1:] != cells[order][:-1]
-        return order[first]
+        return among[order[first]]
 
-    by_detail = [winners(d) for d in DETAILS]
+    # Cells nest, so every coarser winner is among the finer ones.
+    by_detail: list[np.ndarray] = []
+    left = np.arange(len(morton))
+    for d in reversed(DETAILS):
+        left = thin(left, _effective_zoom(z, d))
+        by_detail.insert(0, left)
     counts = [len(w) for w in by_detail]
-    chosen = by_detail[_allowed_detail(detail, counts) - DETAILS.start]
-    return rn[chosen].astype(np.int64), counts
+    return by_detail[_allowed_detail(detail, counts) - DETAILS.start], counts
 
 
 def summarize(taxon: TaxonRecord, filters: OccurrenceFilters | None = None) -> dict:

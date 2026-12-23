@@ -30,6 +30,9 @@ def occurrences():
         "obscured": "No",
         "rcs": np.where(np.arange(N) % 100 == 0, "Flowers | Fruits", None),
         "eventTimestamp": np.arange(N, dtype="int64"),
+        "mediaUrl": None,
+        "mediaAttribution": None,
+        "mediaLicense": None,
         "bio1": rng.normal(15, 5, N),
     })
 
@@ -189,7 +192,7 @@ def test_detail_counts_say_what_each_detail_returns(index, filters):
 @pytest.mark.parametrize("filters", [ot.OccurrenceFilters(), ot.OccurrenceFilters(start_ts=0)])
 def test_one_response_is_capped_however_fine_the_detail(index, filters, monkeypatch):
     index()
-    monkeypatch.setattr(ot, "MAX_DETAILED_POINTS", 2_000)
+    monkeypatch.setattr(ot, "MAX_DETAILED_POINTS", 1_000)
     df, counts = ot.query_tile(SPECIES, 1, 0, 0, filters, detail=4)
-    assert counts[-1] > 2_000
-    assert len(df) <= max(2_000, counts[-ot.DETAILS.start])
+    assert counts[-1] > 1_000
+    assert len(df) <= max(1_000, counts[-ot.DETAILS.start])

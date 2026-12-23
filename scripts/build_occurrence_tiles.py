@@ -21,6 +21,8 @@ enrichment, since the environmental columns are copied across.
 
 from __future__ import annotations
 
+import json
+import shutil
 import time
 from pathlib import Path
 
@@ -28,6 +30,7 @@ import duckdb
 import numpy as np
 import pandas as pd
 import psutil
+import pyarrow.parquet as pq
 
 from util.occurrence_tiles import (
     FILTER_COLS,
@@ -35,9 +38,11 @@ from util.occurrence_tiles import (
     MAX_POINTS_PER_TILE,
     MAX_TILE_ZOOM,
     MEDIA_COLS,
+    OCCURRENCE_INDEX_DIR,
     OCCURRENCE_TILES_FILE,
     ancestor_key_frame,
     cell_shift,
+    file_fingerprint,
     key_column,
     morton_codes,
     zoom_column,
@@ -105,6 +110,115 @@ def rank_level(codes: np.ndarray, morton: np.ndarray, priority: np.ndarray) -> t
     rows = rows[np.argsort(codes[rows], kind="stable")]
     zooms[rows] = first_visible_zooms(codes[rows], morton[rows], priority[rows])
     return zooms, thinned
+
+
+def build_index(chunk_rows: int = 4_000_000) -> None:
+    """Write OCCURRENCE_INDEX_DIR from OCCURRENCE_TILES_FILE (see util.occurrence_tiles.OccurrenceIndex)."""
+    t0 = time.monotonic()
+    con = _duckdb_connect()
+    source = f"read_parquet('{OCCURRENCE_TILES_FILE.as_posix()}', file_row_number=true)"
+    footer = pq.read_metadata(OCCURRENCE_TILES_FILE)
+    n = footer.num_rows
+    present = set(footer.schema.to_arrow_schema().names)
+    url, attribution, license_ = (f'"{c}"::VARCHAR' if c in present else "NULL::VARCHAR" for c in MEDIA_COLS)
+
+    shutil.rmtree(OCCURRENCE_INDEX_DIR, ignore_errors=True)
+    out = OCCURRENCE_INDEX_DIR / "tmp"
+    out.mkdir(parents=True)
+
+    def array(name: str, dtype: type, length: int = n) -> np.ndarray:
+        return np.lib.format.open_memmap(out / f"{name}.npy", mode="w+", dtype=dtype, shape=(length,))
+
+    level_columns = ", ".join(f'"{key_column(lv)}"' for lv in LEVELS)
+    taxa = con.execute(f"SELECT DISTINCT taxon_key, {level_columns} FROM {source} ORDER BY taxon_key").fetchdf()
+    attributions = con.execute(f"SELECT DISTINCT {attribution} AS a FROM {source} WHERE a IS NOT NULL ORDER BY a").fetchdf()["a"]
+    con.register("taxon_codes", pd.DataFrame({"key": taxa["taxon_key"], "code": np.arange(len(taxa), dtype=np.int32)}))
+    con.register("attribution_codes", pd.DataFrame({"text": attributions, "code": np.arange(len(attributions), dtype=np.int32)}))
+
+    encoded = [text.encode() for text in attributions]
+    offsets = array("attribution_offsets", np.int64, len(encoded) + 1)
+    offsets[:] = np.concatenate([[0], np.cumsum([len(e) for e in encoded], dtype=np.int64)])
+    np.save(out / "attribution_text.npy", np.frombuffer(b"".join(encoded), dtype=np.uint8))
+
+    columns = {
+        "morton": array("morton", np.int64), "catalog_number": array("catalog_number", np.int64),
+        "lat": array("lat", np.float64), "lon": array("lon", np.float64), "taxon": array("taxon", np.int32),
+        "photo_id": array("photo_id", np.int64), "attribution": array("attribution", np.int32),
+        "priority": array("priority", np.uint64), "timestamp": array("timestamp", np.float64), "has_timestamp": array("has_timestamp", np.bool_),
+        **{f"zoom_{lv}": array(f"zoom_{lv}", np.int8) for lv in LEVELS},
+    }
+    filter_columns = [c for c in FILTER_COLS if c in present and c != "eventTimestamp"]
+    filter_codes = {c: array(f"filter_{c}", np.int32) for c in filter_columns}
+    filter_values: dict[str, dict[str, int]] = {c: {} for c in filter_columns}
+    timestamp = 'o."eventTimestamp"' if "eventTimestamp" in present else "NULL"
+    filter_select = "".join(f', o."{c}"::VARCHAR AS "filter_{c}"' for c in filter_columns)
+    url_pattern, license_code = array("url_pattern", np.int32), array("license", np.int8)
+    url_patterns: dict[str, int] = {}
+    licenses: dict[str, int] = {}
+    zoom_columns = ", ".join(f'o."{zoom_column(lv)}" AS "zoom_{lv}"' for lv in LEVELS)
+    for first in range(0, n, chunk_rows):
+        chunk = con.execute(f"""
+            WITH o AS (
+                SELECT *, {url} AS url, {attribution} AS attribution_text, {license_} AS license_url,
+                       CASE WHEN NOT contains({url}, '{{}}') THEN regexp_extract({url}, '/photos/([1-9][0-9]{{0,17}})/', 1) END AS photo
+                FROM {source} WHERE file_row_number >= {first} AND file_row_number < {first + chunk_rows}
+            )
+            SELECT o.morton, o."catalogNumber"::BIGINT AS catalog_number, o."decimalLatitude" AS lat, o."decimalLongitude" AS lon,
+                   t.code AS taxon, coalesce(a.code, -1) AS attribution, {zoom_columns},
+                   coalesce(try_cast(photo AS BIGINT), 0) AS photo_id,
+                   CASE WHEN photo <> '' THEN replace(url, '/photos/' || photo || '/', '/photos/{{}}/') ELSE url END AS url_pattern,
+                   license_url, o."catalogNumber" <> (o."catalogNumber"::BIGINT)::VARCHAR AS odd, hash(o."catalogNumber") AS priority,
+                   coalesce({timestamp}::DOUBLE, 0) AS timestamp, {timestamp} IS NOT NULL AS has_timestamp{filter_select}
+            FROM o JOIN taxon_codes t ON o.taxon_key = t.key LEFT JOIN attribution_codes a ON o.attribution_text = a.text
+            ORDER BY o.file_row_number
+        """).fetchdf()
+        here = slice(first, first + len(chunk))
+        if len(chunk) != min(chunk_rows, n - first) or chunk["odd"].any():
+            raise ValueError("catalog numbers must be plain integers, and every row must have a taxon")
+        for name, target in columns.items():
+            target[here] = chunk[name].to_numpy()
+        for target, known, name in (
+            (url_pattern, url_patterns, "url_pattern"), (license_code, licenses, "license_url"),
+            *((filter_codes[c], filter_values[c], f"filter_{c}") for c in filter_columns),
+        ):
+            codes, texts = pd.factorize(chunk[name])
+            table = np.array([known.setdefault(text, len(known)) for text in texts] + [-1])
+            target[here] = table[codes]
+
+    ranges: dict[str, dict[str, tuple[int, int]]] = {}
+    for level in LEVELS:
+        codes, keys = pd.factorize(taxa[key_column(level)], sort=True)
+        of_row = codes[columns["taxon"]]
+        order = np.argsort(of_row, kind="stable")
+        array(f"rows_{level}", np.uint32)[:] = order
+        ends = np.cumsum(np.bincount(of_row + 1, minlength=len(keys) + 1))
+        ranges[level] = {str(key): (int(ends[i]), int(ends[i + 1])) for i, key in enumerate(keys)}
+
+    # Within a tier morton only goes up, and a new tier starts over.
+    morton = columns["morton"]
+    tier = np.full(n, _NO_TIER, dtype=np.int8)
+    for level in LEVELS:
+        sizes = np.zeros(len(taxa), dtype=np.int64)
+        for i, key in enumerate(taxa[key_column(level)]):
+            if isinstance(key, str):
+                first, last = ranges[level][key]
+                sizes[i] = last - first
+        thinned = (sizes > MAX_POINTS_PER_TILE)[columns["taxon"]]
+        tier[thinned] = np.minimum(tier[thinned], columns[f"zoom_{level}"][thinned])
+    starts = np.flatnonzero(np.r_[True, tier[1:] != tier[:-1]])
+    tiers = [(int(tier[a]), int(a), int(b)) for a, b in zip(starts, [*starts[1:], n])]
+    if len({t for t, _, _ in tiers}) != len(tiers) or any((np.diff(morton[a:b]) < 0).any() for _, a, b in tiers):
+        raise ValueError(f"{OCCURRENCE_TILES_FILE} is not sorted by tier and morton")
+
+    group_sizes = [footer.row_group(i).num_rows for i in range(footer.num_row_groups)]
+    (out / "meta.json").write_text(json.dumps({
+        "tiers": tiers, "taxa": ranges, "filter_values": {c: list(known) for c, known in filter_values.items()},
+        "taxon_keys": taxa["taxon_key"].tolist(), "url_patterns": list(url_patterns), "licenses": list(licenses),
+        "row_group_starts": [int(s) for s in np.cumsum([0, *group_sizes[:-1]])],
+    }))
+    con.close()
+    out.replace(OCCURRENCE_INDEX_DIR / file_fingerprint(OCCURRENCE_TILES_FILE))
+    print(f"[occurrence_tiles] wrote {OCCURRENCE_INDEX_DIR}  ({time.monotonic() - t0:.1f}s)")
 
 
 def main() -> None:
@@ -177,6 +291,7 @@ def main() -> None:
         f"[occurrence_tiles] wrote {OCCURRENCE_TILES_FILE}  variables={len(variables)}  "
         f"({time.monotonic() - t_write:.1f}s, total {time.monotonic() - t0:.1f}s)"
     )
+    build_index()
 
 
 if __name__ == "__main__":  # pragma: no cover

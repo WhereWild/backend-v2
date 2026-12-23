@@ -4,6 +4,8 @@
 
 """Builds a small real index, then checks tile queries against brute-force answers."""
 
+import shutil
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -37,8 +39,8 @@ def occurrences():
     })
 
 
-@pytest.fixture
-def index(occurrences, tmp_path, monkeypatch):
+@pytest.fixture(params=["index", "file"])
+def index(request, occurrences, tmp_path, monkeypatch):
     def build(df=occurrences, layers=({"id": "bio1"},)):
         source, target = tmp_path / "occurrences.parquet", tmp_path / "occurrence_tiles.parquet"
         df.to_parquet(source)
@@ -52,7 +54,11 @@ def index(occurrences, tmp_path, monkeypatch):
         monkeypatch.setattr(builder, "ancestor_key_frame", lambda: keys)
         monkeypatch.setattr(builder, "load_layers", lambda: list(layers))
         monkeypatch.setattr(ot, "OCCURRENCE_TILES_FILE", target)
+        for module in (builder, ot):
+            monkeypatch.setattr(module, "OCCURRENCE_INDEX_DIR", tmp_path / "index")
         builder.main()
+        if request.param == "file":
+            shutil.rmtree(tmp_path / "index")
     return build
 
 
@@ -196,3 +202,68 @@ def test_one_response_is_capped_however_fine_the_detail(index, filters, monkeypa
     df, counts = ot.query_tile(SPECIES, 1, 0, 0, filters, detail=4)
     assert counts[-1] > 1_000
     assert len(df) <= max(1_000, counts[-ot.DETAILS.start])
+
+
+def test_the_index_answers_like_the_file(occurrences, tmp_path, monkeypatch):
+    rng = np.random.default_rng(1)
+    df = occurrences.copy()
+    ids = rng.integers(1, 10**9, len(df))
+    df["mediaUrl"] = [
+        None if i % 7 == 0 else f"https://x.s3.org/photos/{n}/original.jpg" if i % 5 else f"https://elsewhere.org/{{}}/{n}"
+        for i, n in enumerate(ids)
+    ]
+    df["mediaAttribution"] = [None if i % 11 == 0 else f"© Zoë {i % 40}" for i in range(len(df))]
+    df["mediaLicense"] = [[None, "http://a", "http://b"][i % 3] for i in range(len(df))]
+    df["taxon_key"] = np.where(np.arange(len(df)) % 50 == 0, "31", "30")  # a small sister species
+    df.loc[::13, "bio1"] = np.nan
+    df["level0Gid"] = [[None, "USA", "MEX"][i % 3] for i in range(len(df))]
+    df["eventTimestamp"] = df["eventTimestamp"].astype("Int64").where(np.arange(len(df)) % 17 != 0)
+    df.to_parquet(tmp_path / "occurrences.parquet")
+    keys = pd.DataFrame([
+        {"taxon_key": k, **{ot.key_column(lv): {"GENUS": "20", "SPECIES": k}.get(lv) for lv in ot.LEVELS}} for k in ("30", "31")
+    ], dtype=object)
+    monkeypatch.setattr(builder, "OCCURRENCES_FILE", tmp_path / "occurrences.parquet")
+    monkeypatch.setattr(builder, "_DUCKDB_SPILL_DIR", tmp_path / "spill")
+    monkeypatch.setattr(builder, "ancestor_key_frame", lambda: keys)
+    monkeypatch.setattr(builder, "load_layers", lambda: [{"id": "bio1"}])
+    for module in (builder, ot):
+        monkeypatch.setattr(module, "OCCURRENCE_TILES_FILE", tmp_path / "tiles.parquet")
+        monkeypatch.setattr(module, "OCCURRENCE_INDEX_DIR", tmp_path / "index")
+    builder.main()
+    opened = ot._index()
+    assert opened is not None
+
+    asked = [
+        (taxon, tile, detail)
+        for taxon in (GENUS, SPECIES, {**SPECIES, "taxon_key": "31"}, {**SPECIES, "taxon_key": "none"})
+        for tile in [(0, 0, 0), *_all_tiles(1), (5, 6, 12), (9, 99, 202), (16, 12743, 25900)] for detail in (-2, 0, 4)
+    ]
+    answers = [ot.query_tile(taxon, *tile, variable_id="bio1", detail=detail) for taxon, tile, detail in asked]
+    with monkeypatch.context() as m:
+        m.setattr(ot, "_index", lambda: None)
+        for (got, got_counts), (taxon, tile, detail) in zip(answers, asked):
+            want, want_counts = ot.query_tile(taxon, *tile, variable_id="bio1", detail=detail)
+            assert got_counts == want_counts
+            pd.testing.assert_frame_equal(got.astype(object).where(got.notna(), None), want.astype(object).where(want.notna(), None))
+            for filters in (
+                ot.OccurrenceFilters(phenology="flowers"), ot.OccurrenceFilters(location_col="level0Gid", location="USA", start_ts=100),
+                ot.OccurrenceFilters(end_ts=5000, slices=({"variable": "bio1", "ranges": [{"min": 0, "max": 9}, {"min": 20, "max": 30}]},)),
+                ot.OccurrenceFilters(slices=({"variable": "bio1", "class_values": [float(df["bio1"].iloc[1])]},)),
+                ot.OccurrenceFilters(slices=({"variable": "nope", "min": 0, "max": 1},)),
+            ):
+                want, want_counts = ot.query_tile(taxon, *tile, filters, "bio1", detail)
+                with monkeypatch.context() as with_index:
+                    with_index.setattr(ot, "_index", lambda: opened)
+                    got, got_counts = ot.query_tile(taxon, *tile, filters, "bio1", detail)
+                assert got_counts == want_counts
+                pd.testing.assert_frame_equal(got.astype(object).where(got.notna(), None), want.astype(object).where(want.notna(), None))
+    assert sum(len(df) for df, _ in answers) > 10_000
+
+
+def test_an_index_of_another_file_is_not_used(index, occurrences):
+    index()
+    if ot._index() is None:
+        return
+    df = occurrences.iloc[: len(occurrences) // 2]
+    df.to_parquet(ot.OCCURRENCE_TILES_FILE)
+    assert ot._index() is None

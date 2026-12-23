@@ -865,13 +865,8 @@ def build_description_profile(
     numerical_stats: dict[str, dict] | None = None,
     circular_stats: dict[str, dict] | None = None,
     unit_system: str | None = None,
-    kingdom: str | None = None,
 ) -> dict:
-    """Return a description_profile dict with structured sections for the frontend.
-
-    kingdom is the scientific name of the taxon's kingdom, if known. An animal
-    gets no soil section: the ground under a sighting says little about it.
-    """
+    """Return a description_profile dict with structured sections for the frontend."""
     location_text = build_location_text(
         taxon_key,
         hierarchy=hierarchy,
@@ -932,7 +927,7 @@ def build_description_profile(
     if numerical_stats:
         salinity_phrase = _salinity_phrase(salinity_median, salinity_legend_classes)
         soil_lines.extend(build_soil_lines(numerical_stats, salinity_phrase=salinity_phrase))
-    if soil_lines and kingdom != "Animalia":
+    if soil_lines:
         sections.append({"id": "soil", "title": "Soil", "lines": soil_lines})
 
     return {"sections": sections}

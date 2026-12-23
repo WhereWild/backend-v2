@@ -62,7 +62,7 @@ from util.stats import (
     read_phenology_counts,
 )
 from util.storage import ParquetStorageProxy
-from util.taxa import format_common_name, get_ancestors, iter_descendants, normalize_name, reload_catalog, taxon_slug
+from util.taxa import format_common_name, iter_descendants, normalize_name, reload_catalog, taxon_slug
 from util.temporal import load_temporal_layers
 from util.ternary import build_ternary_classification_overlay, composition_group_members
 
@@ -1500,10 +1500,8 @@ def _cached_get_taxon(taxon_id: str, unit_system: str | None, data_version: str)
         None,
     )
 
-    kingdom = next((t for t in (taxon, *get_ancestors(taxon)) if t["rank"] == "KINGDOM"), None)
     description_profile = descriptions.build_description_profile(
         taxon["taxon_key"],
-        kingdom=kingdom["scientific_name"] if kingdom else None,
         hierarchy=_load_hierarchy(),
         storage=_storage,
         loc_taxa_path=_LOC_TAXA_PATH,

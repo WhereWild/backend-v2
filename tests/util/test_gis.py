@@ -8,6 +8,8 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import numpy.ma as ma
 import pytest
+import rasterio
+import rasterio.errors
 
 import util.gis as gis
 from util.gis import _HILBERT_ORDER, hilbert_index
@@ -379,24 +381,22 @@ def test_compute_slope_at_point_delegates():
 # sample_slope_batch
 # ---------------------------------------------------------------------------
 
-def _make_slope_rasterio_mock(patch_data=None, row=50, col=50,
-                               height=200, width=200, nodata=None,
-                               pixel_deg=0.000277778):
+def _write_dem(directory, dem, nodata=None, lat=40.0, lon=-105.0, px=1 / 3600):
+    """elevation.tif whose centre cell is centred on (lat, lon)."""
+    from rasterio.transform import from_origin
 
-    if patch_data is None:
-        patch_data = np.zeros((3, 3), dtype=np.float32)
+    dem = np.asarray(dem, dtype=np.float64)
+    h, w = dem.shape
+    with rasterio.open(
+        directory / "elevation.tif", "w", driver="GTiff", height=h, width=w, count=1, dtype="float64",
+        crs="EPSG:4326", transform=from_origin(lon - w / 2 * px, lat + h / 2 * px, px, px), nodata=nodata,
+    ) as ds:
+        ds.write(dem, 1)
 
-    mock_ds = MagicMock()
-    mock_ds.height = height
-    mock_ds.width = width
-    mock_ds.nodata = nodata
-    mock_ds.transform = MagicMock()
-    mock_ds.transform.a = pixel_deg
-    mock_ds.index.return_value = (row, col)
-    mock_ds.read.return_value = patch_data
-    mock_ds.__enter__ = lambda s: s
-    mock_ds.__exit__ = MagicMock(return_value=False)
-    return MagicMock(return_value=mock_ds)
+
+def _slope_at_centre(directory):
+    with patch.object(gis, "LAYERS_DIR", directory):
+        return gis.sample_slope_batch(np.array([40.0]), np.array([-105.0]))
 
 
 def test_sample_slope_batch_empty(tmp_path):
@@ -413,102 +413,46 @@ def test_sample_slope_batch_no_file(tmp_path):
     assert result == [None]
 
 
-def test_sample_slope_batch_rasterio_raises(tmp_path):
-    elev = tmp_path / "elevation.tif"
-    elev.touch()
-    mock_open = MagicMock(side_effect=Exception("disk error"))
-    with patch.object(gis, "LAYERS_DIR", tmp_path), \
-         patch("util.gis.rasterio.open", mock_open):
-        result = gis.sample_slope_batch(np.array([40.0]), np.array([-105.0]))
-    assert result == [None]
+def test_sample_slope_batch_unreadable_file(tmp_path):
+    (tmp_path / "elevation.tif").touch()
+    assert _slope_at_centre(tmp_path) == [None]
+    with patch.object(gis, "LAYERS_DIR", tmp_path), pytest.raises(rasterio.errors.RasterioIOError):
+        gis.sample_slope_batch(np.array([40.0]), np.array([-105.0]), strict=True)
 
 
-def test_sample_slope_batch_out_of_bounds(tmp_path):
-    elev = tmp_path / "elevation.tif"
-    elev.touch()
-    mock_open = _make_slope_rasterio_mock(row=0)  # row < 1 → skip
-    with patch.object(gis, "LAYERS_DIR", tmp_path), \
-         patch("util.gis.rasterio.open", mock_open):
-        result = gis.sample_slope_batch(np.array([40.0]), np.array([-105.0]))
-    assert result == [None]
+def test_sample_slope_batch_edge_and_outside(tmp_path):
+    # The outermost cells have no full 3×3 neighbourhood.
+    _write_dem(tmp_path, np.zeros((5, 5)))
+    px = 1 / 3600
+    lats = np.array([40.0, 40.0 + 2 * px, 40.0, 50.0])
+    lons = np.array([-105.0, -105.0, -105.0 - 2 * px, -105.0])
+    with patch.object(gis, "LAYERS_DIR", tmp_path):
+        result = gis.sample_slope_batch(lats, lons)
+    assert result == [0.0, None, None, None]
 
 
-def test_sample_slope_batch_nodata_sentinel(tmp_path):
-    elev = tmp_path / "elevation.tif"
-    elev.touch()
-    patch_data = np.full((3, 3), -9999.0, dtype=np.float32)
-    mock_open = _make_slope_rasterio_mock(patch_data=patch_data, nodata=-9999.0)
-    with patch.object(gis, "LAYERS_DIR", tmp_path), \
-         patch("util.gis.rasterio.open", mock_open):
-        result = gis.sample_slope_batch(np.array([40.0]), np.array([-105.0]))
-    assert result == [None]
+@pytest.mark.parametrize(("fill", "nodata"), [(-9999.0, -9999.0), (np.nan, None)])
+def test_sample_slope_batch_no_data(tmp_path, fill, nodata):
+    _write_dem(tmp_path, np.full((3, 3), fill), nodata=nodata)
+    assert _slope_at_centre(tmp_path) == [None]
 
 
-def test_sample_slope_batch_nonfinite_patch(tmp_path):
-    elev = tmp_path / "elevation.tif"
-    elev.touch()
-    patch_data = np.full((3, 3), np.nan, dtype=np.float32)
-    mock_open = _make_slope_rasterio_mock(patch_data=patch_data)
-    with patch.object(gis, "LAYERS_DIR", tmp_path), \
-         patch("util.gis.rasterio.open", mock_open):
-        result = gis.sample_slope_batch(np.array([40.0]), np.array([-105.0]))
-    assert result == [None]
-
-
-def test_sample_slope_batch_wrong_patch_shape(tmp_path):
-    # read() returns something other than 3×3 (e.g. edge of raster)
-    elev = tmp_path / "elevation.tif"
-    elev.touch()
-    patch_data = np.zeros((2, 3), dtype=np.float32)
-    mock_open = _make_slope_rasterio_mock(patch_data=patch_data)
-    with patch.object(gis, "LAYERS_DIR", tmp_path), \
-         patch("util.gis.rasterio.open", mock_open):
-        result = gis.sample_slope_batch(np.array([40.0]), np.array([-105.0]))
-    assert result == [None]
-
-
-def test_sample_slope_batch_success(tmp_path):
-    elev = tmp_path / "elevation.tif"
-    elev.touch()
-    # Flat surface → slope = 0
-    patch_data = np.zeros((3, 3), dtype=np.float32)
-    mock_open = _make_slope_rasterio_mock(patch_data=patch_data)
-    with patch.object(gis, "LAYERS_DIR", tmp_path), \
-         patch("util.gis.rasterio.open", mock_open):
-        result = gis.sample_slope_batch(np.array([40.0]), np.array([-105.0]))
-    assert len(result) == 1
-    assert result[0] == pytest.approx(0.0, abs=1e-6)
-
-
-def test_sample_slope_batch_zero_pixel_deg(tmp_path):
-    # pixel_deg=0 → dx_m=0 → skip
-    elev = tmp_path / "elevation.tif"
-    elev.touch()
-    patch_data = np.zeros((3, 3), dtype=np.float32)
-    mock_open = _make_slope_rasterio_mock(patch_data=patch_data, pixel_deg=0.0)
-    with patch.object(gis, "LAYERS_DIR", tmp_path), \
-         patch("util.gis.rasterio.open", mock_open):
-        result = gis.sample_slope_batch(np.array([40.0]), np.array([-105.0]))
-    assert result == [None]
-
-
-def test_sample_slope_batch_index_raises(tmp_path):
-    # ds.index raises an exception for this point → caught, continue
-    elev = tmp_path / "elevation.tif"
-    elev.touch()
-    mock_ds = MagicMock()
-    mock_ds.height = 200
-    mock_ds.width = 200
-    mock_ds.nodata = None
-    mock_ds.transform.a = 0.000277778
-    mock_ds.index.side_effect = Exception("bad coord")
-    mock_ds.__enter__ = lambda s: s
-    mock_ds.__exit__ = MagicMock(return_value=False)
-    mock_open = MagicMock(return_value=mock_ds)
-    with patch.object(gis, "LAYERS_DIR", tmp_path), \
-         patch("util.gis.rasterio.open", mock_open):
-        result = gis.sample_slope_batch(np.array([40.0]), np.array([-105.0]))
-    assert result == [None]
+def test_terrain_arrays_does_not_depend_on_chunking(tmp_path, monkeypatch):
+    rng = np.random.default_rng(0)
+    dem = rng.normal(1000, 50, (60, 70))
+    dem[rng.random(dem.shape) < 0.1] = -9999.0
+    _write_dem(tmp_path, dem, nodata=-9999.0)
+    monkeypatch.setattr(gis, "LAYERS_DIR", tmp_path)
+    lats = 40.0 + rng.uniform(-32, 32, 500) / 3600
+    lons = -105.0 + rng.uniform(-37, 37, 500) / 3600
+    wanted = {"elevation", *gis.DERIVED_FROM_ELEVATION}
+    whole = gis.terrain_arrays(lats, lons, wanted)
+    monkeypatch.setattr(gis, "_TERRAIN_CHUNK", 7)
+    chunked = gis.terrain_arrays(lats, lons, wanted)
+    assert whole.keys() == wanted
+    for name in wanted:
+        assert np.isfinite(whole[name]).any()
+        np.testing.assert_array_equal(whole[name], chunked[name])
 
 
 # ---------------------------------------------------------------------------
@@ -576,16 +520,8 @@ def test_horn_aspect_flat_is_none():
 def test_sample_slope_batch_nodata_neighbour_uses_centre(tmp_path):
     # A nodata neighbour (e.g. ocean next to a coastal cell) is replaced by the
     # centre value, not dropped and not filled with something far away.
-    elev = tmp_path / "elevation.tif"
-    elev.touch()
-    patch_data = np.array([[-9999., 5., 5.],
-                           [5.,     5., 5.],
-                           [5.,     5., 5.]], dtype=np.float32)
-    mock_open = _make_slope_rasterio_mock(patch_data=patch_data, nodata=-9999.0)
-    with patch.object(gis, "LAYERS_DIR", tmp_path), \
-         patch("util.gis.rasterio.open", mock_open):
-        result = gis.sample_slope_batch(np.array([40.0]), np.array([-105.0]))
-    assert result[0] == pytest.approx(0.0, abs=1e-9)
+    _write_dem(tmp_path, [[-9999., 5., 5.], [5., 5., 5.], [5., 5., 5.]], nodata=-9999.0)
+    assert _slope_at_centre(tmp_path)[0] == pytest.approx(0.0, abs=1e-9)
 
 
 def test_derive_slope_array_no_fake_cliff_at_nodata_edge():
@@ -674,10 +610,8 @@ def test_derive_heat_load_array_matches_slope_aspect_and_row_latitude():
 
 
 def test_sample_heat_load_batch_matches_slope_and_aspect(tmp_path):
-    (tmp_path / "elevation.tif").touch()
-    patch_data = np.array([[10, 20, 30], [20, 30, 40], [30, 40, 60]], dtype=np.float32)
-    mock_open = _make_slope_rasterio_mock(patch_data=patch_data)
-    with patch.object(gis, "LAYERS_DIR", tmp_path), patch("util.gis.rasterio.open", mock_open):
+    _write_dem(tmp_path, [[10, 20, 30], [20, 30, 40], [30, 40, 60]])
+    with patch.object(gis, "LAYERS_DIR", tmp_path):
         out = gis.sample_elevation_terrain_batch(
             np.array([40.0]), np.array([-105.0]), want_slope=True, want_aspect=True, want_heat_load=True,
         )
@@ -766,9 +700,8 @@ def test_curvature_undefined_on_flat_and_nodata():
 def test_sample_curvature_batch_matches_array_path(tmp_path):
     a, b, c2 = 0.3, 0.002, 0.004
     dem, tf, c = _quadratic_dem(lambda x, y: a * x + b * x * x + c2 * y * y, lat0=45.0, n=3)
-    (tmp_path / "elevation.tif").touch()
-    mock_open = _make_slope_rasterio_mock(patch_data=dem.astype(np.float64), pixel_deg=1 / 3600)
-    with patch.object(gis, "LAYERS_DIR", tmp_path), patch("util.gis.rasterio.open", mock_open):
+    _write_dem(tmp_path, dem, lat=45.0, lon=10.0)
+    with patch.object(gis, "LAYERS_DIR", tmp_path):
         out = gis.sample_elevation_terrain_batch(
             np.array([45.0]), np.array([10.0]), want_plan_curvature=True, want_profile_curvature=True,
         )
@@ -829,14 +762,11 @@ def test_convergence_index_undefined_without_any_neighbour_aspect():
 
 def test_sample_convergence_batch_reads_5x5_and_matches_array_path(tmp_path):
     dem, tf, c = _quadratic_dem(lambda x, y: 0.3 * x + 0.004 * y * y, lat0=45.0, n=5)
-    (tmp_path / "elevation.tif").touch()
-    mock_open = _make_slope_rasterio_mock(patch_data=dem.astype(np.float64), pixel_deg=1 / 3600)
-    with patch.object(gis, "LAYERS_DIR", tmp_path), patch("util.gis.rasterio.open", mock_open):
+    _write_dem(tmp_path, dem, lat=45.0, lon=10.0)
+    with patch.object(gis, "LAYERS_DIR", tmp_path):
         out = gis.sample_elevation_terrain_batch(
             np.array([45.0]), np.array([10.0]), want_convergence=True, want_slope=True,
         )
-    window = mock_open.return_value.read.call_args.kwargs["window"]
-    assert (window.width, window.height) == (5, 5)
     assert out["convergence"][0] == pytest.approx(float(gis.derive_convergence_array(dem, tf)[2, 2]), rel=1e-4)
     assert out["slope"][0] == pytest.approx(float(gis.derive_slope_array(dem, tf)[2, 2]), rel=1e-4)
 

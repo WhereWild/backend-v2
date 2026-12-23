@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import os
 import threading
+from collections.abc import Collection
 from pathlib import Path
 
 import numpy as np
@@ -17,6 +18,7 @@ import rasterio.windows
 # Ensure GDAL block cache is generous for the terrain tile reads.
 os.environ.setdefault("GDAL_CACHEMAX", "4096")
 
+from util.raster_points import read_pixels, rowcol
 from util.temporal import (
     _LAPSE_RATE,
     ELEVATION_CORRECTABLE_VARS,
@@ -366,15 +368,21 @@ def _horn_gradient(dem: np.ndarray, dx_m, dy_m) -> tuple[np.ndarray, np.ndarray]
     return np.where(centre_nan, np.nan, dzdx), np.where(centre_nan, np.nan, dzdy)
 
 
+def _pad_nan(a: np.ndarray) -> np.ndarray:
+    """One NaN cell added around the last two dimensions."""
+    return np.pad(a, [(0, 0)] * (a.ndim - 2) + [(1, 1), (1, 1)], mode="constant", constant_values=np.nan)
+
+
 def _neighbours(dem: np.ndarray) -> tuple[np.ndarray, ...]:
     """The 3×3 window around every cell as nine arrays z1..z9 (row-major,
     z1 = NW, z5 = centre, z9 = SE). A NaN or off-array neighbour takes the
-    centre cell's value, as gdaldem -compute_edges does."""
-    h, w = dem.shape
-    padded = np.pad(dem, 1, mode="constant", constant_values=np.nan)
+    centre cell's value, as gdaldem -compute_edges does. Leading dimensions
+    are independent DEMs, here and in everything built on this."""
+    h, w = dem.shape[-2:]
+    padded = _pad_nan(dem)
 
     def nb(dr: int, dc: int) -> np.ndarray:
-        a = padded[1 + dr:1 + dr + h, 1 + dc:1 + dc + w]
+        a = padded[..., 1 + dr:1 + dr + h, 1 + dc:1 + dc + w]
         return np.where(np.isnan(a), dem, a)
 
     return tuple(nb(dr, dc) for dr in (-1, 0, 1) for dc in (-1, 0, 1))
@@ -430,14 +438,14 @@ def _convergence_index(dem: np.ndarray, dx_m, dy_m) -> np.ndarray:
     dem = np.asarray(dem, dtype=np.float64)
     dzdx, dzdy = _horn_gradient(dem, dx_m, dy_m)
     aspect = _aspect_deg(dzdx, dzdy)
-    h, w = dem.shape
-    padded = np.pad(aspect, 1, mode="constant", constant_values=np.nan)
+    h, w = dem.shape[-2:]
+    padded = _pad_nan(aspect)
     angles = []
     for dr in (-1, 0, 1):
         for dc in (-1, 0, 1):
             if dr == 0 and dc == 0:
                 continue
-            nb_aspect = padded[1 + dr:1 + dr + h, 1 + dc:1 + dc + w]
+            nb_aspect = padded[..., 1 + dr:1 + dr + h, 1 + dc:1 + dc + w]
             # Neighbour (dr, dc) -> centre: east by -dc cells, north by +dr cells.
             bearing = np.degrees(np.arctan2(-dc * dx_m, dr * dy_m)) % 360.0
             angles.append(np.abs((nb_aspect - bearing + 180.0) % 360.0 - 180.0))
@@ -499,6 +507,74 @@ def _heat_load(slope_deg, aspect_deg, lat_deg):
     return np.exp(ln_rad)
 
 
+# Points whose neighbourhoods are held at once: 25 pixels each.
+_TERRAIN_CHUNK = 250_000
+
+
+def terrain_arrays(lats: np.ndarray, lons: np.ndarray, wanted: Collection[str], *, strict: bool = False) -> dict[str, np.ndarray]:
+    """Elevation and/or elevation-derived values (`wanted`: "elevation" and ids
+    in DERIVED_FROM_ELEVATION) at many points, from one pass over elevation.tif.
+
+    NaN where there's no value: no data there, too close to the raster's edge
+    for the neighbourhood, or an undefined one (aspect on perfectly flat
+    ground). A failed read gives NaN too, unless strict: then it raises
+    (enrichment stores the values, so it has to know).
+    """
+    n = len(lats)
+    out = {name: np.full(n, np.nan, dtype=np.float64) for name in wanted}
+    path = resolve_layer_path(LAYERS_DIR, "elevation.tif")
+    if not out or n == 0 or not path.exists():
+        return out
+    lats, lons = np.asarray(lats, dtype=np.float64), np.asarray(lons, dtype=np.float64)
+    try:
+        with rasterio.open(path) as ds:
+            nodata, pixel_deg, height, width = ds.nodata, abs(ds.transform.a), ds.height, ds.width
+            all_rows, all_cols = rowcol(ds, lats, lons)
+        # Convergence needs the neighbours' aspects, so a 5×5 window; elevation
+        # alone needs one pixel, everything else the centre's 3×3.
+        half = 2 if "convergence" in out else 1 if out.keys() - {"elevation"} else 0
+        size, c = 2 * half + 1, half
+        dr, dc = (a.ravel() for a in np.mgrid[-half:half + 1, -half:half + 1])
+        usable = np.flatnonzero(
+            (all_rows >= half) & (all_cols >= half) & (all_rows < height - half) & (all_cols < width - half)
+        )
+        for start in range(0, len(usable), _TERRAIN_CHUNK):
+            at = usable[start:start + _TERRAIN_CHUNK]
+            dem = read_pixels(
+                path, (all_rows[at, None] + dr).ravel(), (all_cols[at, None] + dc).ravel(), strict=strict,
+            ).reshape(-1, size, size)
+            if nodata is not None:
+                dem[dem == nodata] = np.nan
+            dem[~np.isfinite(dem)] = np.nan
+            has_data = ~np.isnan(dem[:, c, c])
+            at, dem = at[has_data], dem[has_data]
+            values = {"elevation": dem[:, c, c]}
+            if half:
+                lat = lats[at]
+                m_lat, m_lon = _meters_per_degree_np(lat)
+                dx_m, dy_m = (pixel_deg * m_lon)[:, None, None], (pixel_deg * m_lat)[:, None, None]
+                dzdx, dzdy = _horn_gradient(dem, dx_m, dy_m)
+                values["slope"] = _slope_deg(dzdx[:, c, c], dzdy[:, c, c])
+                values["aspect"] = _aspect_deg(dzdx[:, c, c], dzdy[:, c, c])
+                if "heat_load" in out:
+                    values["heat_load"] = _heat_load(values["slope"], values["aspect"], lat)
+                if "convergence" in out:
+                    values["convergence"] = _convergence_index(dem, dx_m, dy_m)[:, c, c]
+                if out.keys() & {"plan_curvature", "profile_curvature"}:
+                    plan, profile = _curvatures(dem, dx_m, dy_m, dzdx, dzdy)
+                    values["plan_curvature"], values["profile_curvature"] = plan[:, c, c], profile[:, c, c]
+            for name, result in out.items():
+                result[at] = np.where(np.isfinite(values[name]), values[name], np.nan)
+    except rasterio.errors.RasterioError:
+        if strict:
+            raise
+    return out
+
+
+def _none_for_nan(values: np.ndarray) -> list:
+    return [None if v != v else v for v in values.tolist()]
+
+
 def sample_elevation_terrain_batch(
     lats: np.ndarray,
     lons: np.ndarray,
@@ -512,111 +588,13 @@ def sample_elevation_terrain_batch(
     want_profile_curvature: bool = False,
     strict: bool = False,
 ) -> dict[str, list[float | None]]:
-    """Sample elevation and/or any elevation-derived terrain value in a single
-    pass over elevation.tif.
-
-    Opens the file once and reads one 3×3 window per point, computing all
-    requested outputs from the same read.  Points should be hilbert-sorted
-    for GDAL block-cache locality.
-
-    Returns a dict with keys matching the requested outputs. Aspect is None
-    on perfectly flat ground, where it is undefined.
-
-    A failed read gives None like ground without data does, unless strict:
-    then it raises (enrichment stores the values, so it has to know).
-    """
-    n = len(lats)
-    elev_path = resolve_layer_path(LAYERS_DIR, "elevation.tif")
-    results: dict[str, list[float | None]] = {}
-    if want_elevation:
-        results["elevation"] = [None] * n
-    if want_slope:
-        results["slope"] = [None] * n
-    if want_aspect:
-        results["aspect"] = [None] * n
-    if want_heat_load:
-        results["heat_load"] = [None] * n
-    if want_convergence:
-        results["convergence"] = [None] * n
-    if want_plan_curvature:
-        results["plan_curvature"] = [None] * n
-    if want_profile_curvature:
-        results["profile_curvature"] = [None] * n
-    if not results or not elev_path.exists() or n == 0:
-        return results
-    try:
-        with rasterio.open(elev_path) as ds:
-            nodata = ds.nodata
-            pixel_deg = abs(ds.transform.a)
-            h, w = ds.height, ds.width
-            need_curvature = want_plan_curvature or want_profile_curvature
-            need_terrain = want_slope or want_aspect or want_heat_load or need_curvature or want_convergence
-            # Convergence needs the neighbours' aspects, so a 5×5 window;
-            # everything else only uses the centre's 3×3.
-            half = 2 if want_convergence else 1
-            for i, (lat, lon) in enumerate(zip(lats.tolist(), lons.tolist())):
-                try:
-                    row, col = ds.index(lon, lat)
-                    if need_terrain:
-                        if row < half or col < half or row >= h - half or col >= w - half:
-                            continue
-                        size = 2 * half + 1
-                        win = rasterio.windows.Window(col - half, row - half, size, size)
-                        patch = ds.read(1, window=win).astype(np.float64)
-                        if patch.shape != (size, size):
-                            continue
-                        if nodata is not None:
-                            patch[patch == nodata] = np.nan
-                        patch[~np.isfinite(patch)] = np.nan
-                        c = half
-                        if np.isnan(patch[c, c]):
-                            continue
-                        if want_elevation:
-                            results["elevation"][i] = float(patch[c, c])
-                        m_lat, m_lon = _meters_per_degree(lat)
-                        dx_m = pixel_deg * m_lon
-                        dy_m = pixel_deg * m_lat
-                        if dx_m == 0 or dy_m == 0:
-                            continue
-                        dzdx, dzdy = _horn_gradient(patch, dx_m, dy_m)
-                        slope = float(_slope_deg(dzdx[c, c], dzdy[c, c]))
-                        aspect = float(_aspect_deg(dzdx[c, c], dzdy[c, c]))
-                        if want_slope:
-                            results["slope"][i] = slope
-                        if want_aspect:
-                            results["aspect"][i] = None if np.isnan(aspect) else aspect
-                        if want_heat_load:
-                            results["heat_load"][i] = float(_heat_load(slope, aspect, lat))
-                        if want_convergence:
-                            ci = _convergence_index(patch, dx_m, dy_m)[c, c]
-                            if np.isfinite(ci):
-                                results["convergence"][i] = float(ci)
-                        if need_curvature:
-                            plan, profile = _curvatures(patch, dx_m, dy_m, dzdx, dzdy)
-                            if want_plan_curvature and np.isfinite(plan[c, c]):
-                                results["plan_curvature"][i] = float(plan[c, c])
-                            if want_profile_curvature and np.isfinite(profile[c, c]):
-                                results["profile_curvature"][i] = float(profile[c, c])
-                    else:
-                        # elevation only — single-pixel read is enough
-                        if row < 0 or col < 0 or row >= h or col >= w:
-                            continue
-                        win = rasterio.windows.Window(col, row, 1, 1)
-                        val = ds.read(1, window=win)
-                        v = float(val.flat[0])
-                        if nodata is not None and v == nodata:
-                            continue
-                        if np.isfinite(v):
-                            results["elevation"][i] = v
-                except rasterio.errors.RasterioError:
-                    if strict:
-                        raise
-                except Exception:
-                    continue
-    except Exception:
-        if strict:
-            raise
-    return results
+    """terrain_arrays as lists, with None where there's no value."""
+    wanted = [name for name, want in (
+        ("elevation", want_elevation), ("slope", want_slope), ("aspect", want_aspect),
+        ("heat_load", want_heat_load), ("convergence", want_convergence),
+        ("plan_curvature", want_plan_curvature), ("profile_curvature", want_profile_curvature),
+    ) if want]
+    return {k: _none_for_nan(v) for k, v in terrain_arrays(lats, lons, wanted, strict=strict).items()}
 
 
 def sample_slope_batch(lats: np.ndarray, lons: np.ndarray, *, strict: bool = False) -> list[float | None]:
@@ -886,41 +864,32 @@ def derive_soil_texture_array(sand: np.ndarray, silt: np.ndarray, clay: np.ndarr
 COMPOSITION_CLASSIFIERS = {"soil_texture": derive_soil_texture_array}
 
 
-def sample_soil_texture_batch(lats: np.ndarray, lons: np.ndarray, *, strict: bool = False) -> list[int | None]:
-    """Compute the USDA texture class id for many points.
-
-    Points should be hilbert-sorted for GDAL block-cache locality — sand/silt/clay
-    are large global SoilGrids COGs, so each is opened once and sampled with
-    ds.sample(), matching the large-raster path used elsewhere for these same files.
-    strict: a failed read raises instead of giving None (see sample_elevation_terrain_batch).
-    """
-    n = len(lats)
-    out: list[int | None] = [None] * n
-    if n == 0:
-        return out
+def soil_texture_array(lats: np.ndarray, lons: np.ndarray, *, strict: bool = False) -> np.ndarray:
+    """The USDA texture class id at many points, from sand/silt/clay. NaN where
+    there's no value. strict: a failed read raises (see terrain_arrays)."""
     paths = {k: resolve_layer_path(LAYERS_DIR, v) for k, v in _SOIL_TEXTURE_INPUT_FILES.items()}
-    if not all(p.exists() for p in paths.values()):
-        return out
-    coords = list(zip(lons.tolist(), lats.tolist()))
+    if len(lats) == 0 or not all(p.exists() for p in paths.values()):
+        return np.full(len(lats), np.nan, dtype=np.float64)
+    readings: dict[str, np.ndarray] = {}
     try:
-        readings: dict[str, np.ndarray] = {}
         for key, path in paths.items():
-            vals = np.full(n, np.nan, dtype=np.float64)
             with rasterio.open(path) as ds:
                 nodata = ds.nodata
-                for i, point in enumerate(ds.sample(coords)):
-                    raw = float(point[0])
-                    if nodata is not None and raw == nodata:
-                        continue
-                    vals[i] = raw * _SOILGRIDS_SCALE
-            readings[key] = vals
-        classes = derive_soil_texture_array(readings["sand"], readings["silt"], readings["clay"])
-        out = [int(v) if np.isfinite(v) else None for v in classes]
-    except Exception:
+                rows, cols = rowcol(ds, lats, lons)
+            raw = read_pixels(path, rows, cols, strict=strict)
+            if nodata is not None:
+                raw[raw == nodata] = np.nan
+            readings[key] = raw * _SOILGRIDS_SCALE
+    except rasterio.errors.RasterioError:
         if strict:
             raise
-        return [None] * n
-    return out
+        return np.full(len(lats), np.nan, dtype=np.float64)
+    return derive_soil_texture_array(readings["sand"], readings["silt"], readings["clay"]).astype(np.float64)
+
+
+def sample_soil_texture_batch(lats: np.ndarray, lons: np.ndarray, *, strict: bool = False) -> list[int | None]:
+    """soil_texture_array as a list, with None where there's no value."""
+    return [None if v != v else int(v) for v in soil_texture_array(lats, lons, strict=strict).tolist()]
 
 
 def compute_soil_texture_at_point(lat: float, lon: float) -> int | None:

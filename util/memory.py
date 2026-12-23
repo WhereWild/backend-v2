@@ -6,9 +6,8 @@
 
 Each pipeline stage, and each heavy phase inside one, runs in its own process
 (util.isolation), so at any time one phase has the machine to itself. Its
-budget: one DuckDB query (DUCKDB_MEMORY_LIMIT) or one in-RAM raster
-(enrich_tree's ENRICH_MEMORY_MB_THRESHOLD), plus the phase's own Python data.
-Both default to sizes that fit a 64 GB host; override in .env on smaller ones.
+budget: one DuckDB query (DUCKDB_MEMORY_LIMIT) plus the phase's own Python data.
+The default fits a 64 GB host; override it in .env on smaller ones.
 """
 
 from __future__ import annotations

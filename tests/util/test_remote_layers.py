@@ -107,7 +107,6 @@ def test_server_only_gives_out_layers(served):
 
 def test_remote_samples_equal_local(served, layer_dir, tmp_path, monkeypatch):
     remote = resolve_layer_path(tmp_path, "elevation.tif")
-    monkeypatch.setattr(et, "_MEMORY_MB_THRESHOLD", -1)  # take the large-raster path
     lats, lons = POINTS[:, 0], POINTS[:, 1]
     local_vals = et._sample_cog_batch(layer_dir / "elevation.tif", "twi", lats, lons, 0.5, 1.0)
     assert local_vals.tolist() == pytest.approx([1.0, 299 * 500 + 299 * 0.5 + 1, 599 * 500 + 599 * 0.5 + 1, 144 * 500 + 123 * 0.5 + 1])
@@ -145,7 +144,6 @@ def test_reconnects(served, tmp_path):
 
 def test_reads_made_while_the_connection_is_down_are_done_again(served, layer_dir, tmp_path, monkeypatch):
     remote = resolve_layer_path(tmp_path, "elevation.tif")
-    monkeypatch.setattr(et, "_MEMORY_MB_THRESHOLD", -1)
     lats, lons = POINTS[:, 0], POINTS[:, 1]
     expected = et._sample_cog_batch(layer_dir / "elevation.tif", "twi", lats, lons, 1.0, 0.0)
     served[0].kill()

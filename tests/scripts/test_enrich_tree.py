@@ -4,13 +4,15 @@
 
 import json
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+import rasterio
 import rasterio.errors
+import rasterio.transform
 
 import scripts.enrich_tree as et
 from util.isolation import run_isolated
@@ -92,18 +94,19 @@ def _make_occurrences_parquet(path: Path, rows: dict | None = None) -> None:
     pq.write_table(pa.table(data), path)
 
 
-def _mock_rasterio_open(values: list[float], nodata: float | None = None):
-    """Return a mock rasterio dataset whose sample() yields scalar values."""
-    ds = MagicMock()
-    ds.__enter__ = lambda s: s
-    ds.__exit__ = MagicMock(return_value=False)
-    ds.nodata = nodata
-    ds.sample = MagicMock(return_value=iter([[v] for v in values]))
-    # Force _sample_cog_batch onto the ds.sample() path (not the in-memory path).
-    ds.dtypes = ["float32"]
-    ds.width = 100_000
-    ds.height = 100_000
-    return ds
+def _write_raster(path: Path, values: list[float], nodata: float | None = None, dtype: str = "float32") -> Path:
+    """A 1°-pixel world raster holding values[0] at (40, -105) and values[1]
+    at (41, -106), the points _make_worklist uses; 1 everywhere else."""
+    data = np.ones((180, 360), dtype=dtype)
+    for (lat, lon), value in zip([(40.0, -105.0), (41.0, -106.0)], values):
+        data[int(90 - lat), int(lon + 180)] = value
+    with rasterio.open(
+        path, "w", driver="GTiff", height=180, width=360, count=1, dtype=dtype, crs="EPSG:4326",
+        transform=rasterio.transform.from_origin(-180, 90, 1, 1), nodata=nodata,
+        tiled=True, blockxsize=16, blockysize=16,
+    ) as ds:
+        ds.write(data, 1)
+    return path
 
 
 def _make_worklist(missing_layers: list[str], hilbert_vals: list[int] | None = None) -> pa.Table:
@@ -304,49 +307,44 @@ def test_sample_cog_empty():
     assert result == []
 
 
-def test_sample_cog_applies_scale_offset():
-    mock_ds = _mock_rasterio_open([2731.0, 2830.0], nodata=65535.0)
+def test_sample_cog_applies_scale_offset(tmp_path):
+    path = _write_raster(tmp_path / "bio1.tif", [2731.0, 2830.0], nodata=65535.0)
     lats = np.array([40.0, 41.0])
     lons = np.array([-105.0, -106.0])
-    with patch("rasterio.open", return_value=mock_ds):
-        result = et._sample_cog(Path("bio1.tif"), "bio1", lats, lons, 0.1, -273.15)
+    result = et._sample_cog(path, "bio1", lats, lons, 0.1, -273.15)
     assert pytest.approx(result[0], abs=0.01) == 2731.0 * 0.1 - 273.15
     assert pytest.approx(result[1], abs=0.01) == 2830.0 * 0.1 - 273.15
 
 
-def test_sample_cog_nodata_becomes_none():
-    mock_ds = _mock_rasterio_open([65535.0], nodata=65535.0)
+def test_sample_cog_nodata_becomes_none(tmp_path):
+    path = _write_raster(tmp_path / "bio1.tif", [65535.0], nodata=65535.0)
     lats = np.array([40.0])
     lons = np.array([-105.0])
-    with patch("rasterio.open", return_value=mock_ds):
-        result = et._sample_cog(Path("bio1.tif"), "bio1", lats, lons, 0.1, -273.15)
+    result = et._sample_cog(path, "bio1", lats, lons, 0.1, -273.15)
     assert result == [None]
 
 
-def test_sample_cog_swe_nodata_becomes_zero():
-    mock_ds = _mock_rasterio_open([65535.0], nodata=65535.0)
+def test_sample_cog_swe_nodata_becomes_zero(tmp_path):
+    path = _write_raster(tmp_path / "swe.tif", [65535.0], nodata=65535.0)
     lats = np.array([40.0])
     lons = np.array([-105.0])
-    with patch("rasterio.open", return_value=mock_ds):
-        result = et._sample_cog(Path("swe.tif"), "swe", lats, lons, 0.1, 0.0)
+    result = et._sample_cog(path, "swe", lats, lons, 0.1, 0.0)
     assert result == [0.0]
 
 
-def test_sample_cog_no_nodata():
-    mock_ds = _mock_rasterio_open([5.0], nodata=None)
+def test_sample_cog_no_nodata(tmp_path):
+    path = _write_raster(tmp_path / "kg2.tif", [5.0], nodata=None)
     lats = np.array([40.0])
     lons = np.array([-105.0])
-    with patch("rasterio.open", return_value=mock_ds):
-        result = et._sample_cog(Path("kg2.tif"), "kg2", lats, lons, 1.0, 0.0)
+    result = et._sample_cog(path, "kg2", lats, lons, 1.0, 0.0)
     assert result == [5.0]
 
 
-def test_sample_cog_nominal_no_transform():
-    mock_ds = _mock_rasterio_open([15.0], nodata=65535.0)
+def test_sample_cog_nominal_no_transform(tmp_path):
+    path = _write_raster(tmp_path / "kg2.tif", [15.0], nodata=65535.0)
     lats = np.array([40.0])
     lons = np.array([-105.0])
-    with patch("rasterio.open", return_value=mock_ds):
-        result = et._sample_cog(Path("kg2.tif"), "kg2", lats, lons, 1.0, 0.0)
+    result = et._sample_cog(path, "kg2", lats, lons, 1.0, 0.0)
     assert result == [15.0]
 
 
@@ -395,10 +393,8 @@ def test_process_batch_full_flow(tmp_path):
     layers = [{"id": "bio1", "filename": "bio1.tif", "scale_factor": 0.1, "add_offset": -273.15}]
     layers_dir = tmp_path / "layers"
     layers_dir.mkdir()
-    mock_ds = _mock_rasterio_open([2731.0, 2830.0], nodata=65535.0)
-    with patch.object(et, "LAYERS_DIR", layers_dir), \
-         patch("rasterio.open", return_value=mock_ds):
-        (layers_dir / "bio1.tif").touch()
+    _write_raster(layers_dir / "bio1.tif", [2731.0, 2830.0], nodata=65535.0)
+    with patch.object(et, "LAYERS_DIR", layers_dir):
         staging = et._process_batch(worklist, layers)
     assert staging is not None
     assert staging.num_rows == 2
@@ -411,10 +407,8 @@ def test_process_batch_none_scale_offset(tmp_path):
     layers = [{"id": "kg2", "filename": "kg2.tif", "scale_factor": None, "add_offset": None}]
     layers_dir = tmp_path / "layers"
     layers_dir.mkdir()
-    (layers_dir / "kg2.tif").touch()
-    mock_ds = _mock_rasterio_open([15.0, 3.0], nodata=65535.0)
-    with patch.object(et, "LAYERS_DIR", layers_dir), \
-         patch("rasterio.open", return_value=mock_ds):
+    _write_raster(layers_dir / "kg2.tif", [15.0, 3.0], nodata=65535.0)
+    with patch.object(et, "LAYERS_DIR", layers_dir):
         staging = et._process_batch(worklist, layers)
     vals = dict(zip(staging.column("catalogNumber").to_pylist(), staging.column("kg2").to_pylist()))
     assert pytest.approx(vals["obs1"]) == 15.0
@@ -456,7 +450,7 @@ def test_process_batch_derived_slope_success(tmp_path):
 
     with patch.object(et, "LAYERS_DIR", layers_dir), \
          patch.object(et, "DERIVED_FROM_ELEVATION", frozenset({"slope"})), \
-         patch.object(et, "sample_slope_batch", return_value=[5.5, 12.0]):
+         patch.object(et, "terrain_arrays", return_value={"slope": np.array([5.5, 12.0])}):
         staging = et._process_batch(worklist, layers)
     vals = dict(zip(staging.column("catalogNumber").to_pylist(), staging.column("slope").to_pylist()))
     assert pytest.approx(vals["obs1"]) == 5.5
@@ -471,7 +465,7 @@ def test_process_batch_derived_heat_load_success(tmp_path):
     (layers_dir / "elevation.tif").touch()
 
     with patch.object(et, "LAYERS_DIR", layers_dir), \
-         patch.object(et, "sample_heat_load_batch", return_value=[0.25, 0.95]):
+         patch.object(et, "terrain_arrays", return_value={"heat_load": np.array([0.25, 0.95])}):
         staging = et._process_batch(worklist, layers)
     vals = dict(zip(staging.column("catalogNumber").to_pylist(), staging.column("heat_load").to_pylist()))
     assert pytest.approx(vals["obs1"]) == 0.25
@@ -492,10 +486,11 @@ def test_process_batch_combined_terrain_pass_includes_derived_terrain(tmp_path):
         "plan_curvature": [-0.003, 0.002], "profile_curvature": [0.001, -0.004],
     }
     with patch.object(et, "LAYERS_DIR", layers_dir), \
-         patch.object(et, "sample_elevation_terrain_batch", return_value=fake) as mock:
+         patch.object(et, "terrain_arrays", return_value={k: np.array(v) for k, v in fake.items()}) as mock:
         staging = et._process_batch(worklist, layers)
-    for lid in ("heat_load", "convergence", "plan_curvature", "profile_curvature"):
-        assert mock.call_args.kwargs[f"want_{lid}"] is True
+    assert mock.call_count == 1
+    assert set(mock.call_args.args[2]) == set(ids)
+    for lid in ids:
         assert staging.column(lid).to_pylist() == pytest.approx(fake[lid])
 
 
@@ -646,17 +641,15 @@ def test_main_processes_batch_and_finalizes(tmp_path, capsys, in_process_phases)
     cat_path.write_text(json.dumps(FAKE_CATALOG_JSON))
     layers_dir = tmp_path / "layers"
     layers_dir.mkdir()
-    (layers_dir / "bio1.tif").touch()
+    _write_raster(layers_dir / "bio1.tif", [2731.0, 2830.0], nodata=65535.0)
 
     occ_path = tmp_path / "occurrences.parquet"
     _make_occurrences_parquet(occ_path)
 
-    mock_ds = _mock_rasterio_open([2731.0, 2830.0], nodata=65535.0)
     with patch.object(et, "CATALOG_PATH", cat_path), \
          patch.object(et, "OCCURRENCES_FILE", occ_path), \
          patch.object(et, "STAGING_DIR", tmp_path / "staging"), \
-         patch.object(et, "LAYERS_DIR", layers_dir), \
-         patch("rasterio.open", return_value=mock_ds):
+         patch.object(et, "LAYERS_DIR", layers_dir):
         et.main()
     out = capsys.readouterr().out
     assert "processing batch" in out

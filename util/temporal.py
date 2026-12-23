@@ -2336,7 +2336,11 @@ def save_raster_state(
     meta: dict,
     suffix: str = "",
 ) -> None:
-    """Write final .npy, .meta.json, and .sums.npz for a var+window combination."""
+    """Write final .npy, .meta.json, and .sums.npz for a var+window combination.
+
+    The old sums go first and the new ones come last: if this is cut off, there
+    are none, and the next build starts the window over instead of going on from
+    sums and dates that don't belong together."""
     Path(out_dir).mkdir(parents=True, exist_ok=True)
     base = Path(out_dir) / f"{var_id}_{window_label}{suffix}"
     npy_path = base.with_suffix(".npy")
@@ -2345,6 +2349,7 @@ def save_raster_state(
 
     final = compute_raster_final(var_id, agg, sums, meta["n_era5"], meta["n_gfs"])
     _check_raster_bounds(final, var_id, window_label, suffix, meta)
+    sums_path.unlink(missing_ok=True)
     np.save(npy_path, final)
     meta_out = dict(meta)
     if agg != "mode":
@@ -2352,5 +2357,7 @@ def save_raster_state(
         meta_out["render_max"] = float(np.nanmax(final)) if np.any(np.isfinite(final)) else 1.0
     with open(meta_path, "w") as fh:
         json.dump(meta_out, fh, indent=2)
-    np.savez(sums_path, **{str(k): v for k, v in sums.items()})
+    tmp = Path(str(base) + ".tmp.sums.npz")
+    np.savez(tmp, **{str(k): v for k, v in sums.items()})
+    tmp.replace(sums_path)
 

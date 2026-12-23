@@ -637,7 +637,8 @@ def _prefetch_chunks(
     def _fetch(entry: object, model: str, rv: str, is_frontier: bool) -> None:
         _download_chunk(entry, model, rv, cache_dir, check_freshness=is_frontier)
 
-    with ThreadPoolExecutor(max_workers=len(needed)) as pool:
+    # A file is partly in memory while it is downloaded
+    with ThreadPoolExecutor(max_workers=16) as pool:
         futures = [pool.submit(_fetch, e, m, v, f) for e, m, v, f in needed.values()]
         for f in futures:
             f.result()

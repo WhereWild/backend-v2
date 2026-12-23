@@ -621,3 +621,20 @@ class TestRasterStateIO:
         assert npy.exists()
         loaded = np.load(npy)
         assert loaded[0, 0] == pytest.approx(20.0, abs=1e-3)
+
+
+def test_a_save_that_is_cut_off_leaves_no_state(tmp_path, monkeypatch) -> None:
+    from util.temporal import load_raster_state, save_raster_state
+
+    meta = {"n_era5": 1, "n_gfs": 0}
+    sums = {"era5_temperature_2m": np.ones((2, 2))}
+    save_raster_state(str(tmp_path), "temperature_2m", "24h", "mean", sums, meta)
+    assert load_raster_state(str(tmp_path), "temperature_2m", "24h")[0] is not None
+
+    def killed(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("util.temporal.np.savez", killed)
+    with pytest.raises(KeyboardInterrupt):
+        save_raster_state(str(tmp_path), "temperature_2m", "24h", "mean", sums, meta)
+    assert load_raster_state(str(tmp_path), "temperature_2m", "24h") == (None, None)

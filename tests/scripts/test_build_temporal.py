@@ -1020,19 +1020,24 @@ def test_sliding_equals_a_fresh_build(var_id, window_h, small_world, tmp_path):
 
 
 @pytest.mark.parametrize("var_id", _SLIDE_VARS)
-def test_a_window_is_what_its_hours_say(var_id, small_world, tmp_path):
+@pytest.mark.parametrize(("window_h", "now", "era5_end", "cycle"), [
+    (24, 213, 195, 204),  # both sources
+    (8, 213, 195, 204), (1, 213, 195, 204), (8, 213, 195, 198),  # only GFS, as the short windows always are
+    (24, 195, 195, 192),  # only ERA5
+])
+def test_a_window_is_what_its_hours_say(var_id, window_h, now, era5_end, cycle, small_world, tmp_path):
     cfg, era5, gfs = _slide_world(var_id)
-    now, era5_end, cycle = 213, 195, 204
+    start = now - window_h + 1
     small_world["cycle"] = cycle
-    bt._build_window(var_id, cfg, 24, "w", *(_SLIDE_T0 + h * 3600 for h in (now, era5_end, now)), era5, gfs, str(tmp_path),
+    bt._build_window(var_id, cfg, window_h, "w", *(_SLIDE_T0 + h * 3600 for h in (now, era5_end, now)), era5, gfs, str(tmp_path),
                      cycle_init_ts=_SLIDE_T0 + cycle * 3600)
     result = np.load(tmp_path / f"{var_id}_w.npy")
 
     def era5_hours(v):
-        return small_world["copernicus_era5", v][:, :, now - 23:era5_end + 1]
+        return small_world["copernicus_era5", v][:, :, start:era5_end + 1]
 
     def gfs_hours(v):
-        return small_world["gfs"](v)[:, :, era5_end + 1:now + 1]
+        return small_world["gfs"](v)[:, :, max(start, era5_end + 1):now + 1]
 
     def hours(v):
         return np.concatenate([era5_hours(v), gfs_hours(v)], axis=2)

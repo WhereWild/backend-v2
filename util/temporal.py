@@ -2191,23 +2191,20 @@ def compute_raster_final(
 ) -> np.ndarray:
     """Compute the final output raster from accumulated sums.
 
-    For mode vars sums contains {wc_code: count_grid}.
+    For mode vars sums contains {era5_wc_{code}: count_grid, gfs_stable_wc_…, gfs_forecast_wc_…}.
     For scalar vars sums contains {era5_{raw_var}: sum_grid, gfs_{raw_var}: sum_grid}.
     For VPD, sums contains era5_temperature_2m, era5_dew_point_2m (and optionally gfs_* variants).
     """
     n_total = max(n_era5 + n_gfs, 1)
 
     if agg == "mode":
-        zero_wc = np.zeros_like(next(iter(sums.values())))
-        if f"era5_wc_{RASTER_WC_CODES[0]}" in sums:
-            combined = {
-                c: sums.get(f"era5_wc_{c}", zero_wc)
-                + sums.get(f"gfs_stable_wc_{c}", zero_wc)
-                + sums.get(f"gfs_forecast_wc_{c}", zero_wc)
-                for c in RASTER_WC_CODES
-            }
-        else:
-            combined = {c: sums.get(c, zero_wc) for c in RASTER_WC_CODES}
+        # A window may be made of any of the three: the short ones have no ERA5
+        combined = {
+            c: sum((counts for key, counts in sums.items() if key == c or str(key).endswith(f"_wc_{c}")), np.zeros_like(next(iter(sums.values()))))
+            for c in RASTER_WC_CODES
+        }
+        if not any(counts.any() for counts in combined.values()):
+            raise ValueError(f"{var_id}: no weather codes in {sorted(map(str, sums))}")
         stack = np.stack([combined[c] for c in RASTER_WC_CODES], axis=0)
         best = np.argmax(stack, axis=0)
         return np.array(RASTER_WC_CODES, dtype=np.float32)[best]

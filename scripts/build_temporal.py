@@ -51,6 +51,7 @@ from util.temporal import (
     accumulate_vpd_raster_gfs,
     build_chunk_index,
     load_raster_state,
+    remove_unused_days,
     reproject_to_grid,
     save_raster_state,
     set_raster_chunk_cache,
@@ -549,6 +550,8 @@ def _push_rasters(out_dir: str) -> None:
     result = subprocess.run([
         "rclone", "sync", out_dir, dest,
         "--fast-list",
+        # The sums are only there for the next build
+        "--exclude", "*.sums.npz",
         "--transfers", transfers,
         "--stats-one-line",
         "--stats", "1m",
@@ -941,6 +944,7 @@ def main() -> None:
         # ── Clean up raster chunk cache ────────────────────────────────────────
         # Keep the latest chunk per variable (reused next run); delete older ones.
         _cleanup_chunk_cache(chunk_cache_dir, _needed_chunks)
+        remove_unused_days(chunk_cache_dir)
 
         # ── Push rasters to B2 ────────────────────────────────────────────────
         if os.environ.get("TEMPORAL_RASTER_NO_PUSH", "0") != "1":

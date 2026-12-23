@@ -24,7 +24,7 @@ import os
 import shutil
 import threading
 import time
-from collections import OrderedDict, defaultdict, deque
+from collections import defaultdict, deque
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
@@ -644,7 +644,7 @@ class _CachedOmReader:
     """Thin wrapper around OmFileReader that carries a cache key.
 
     OmFileReader is a C extension and doesn't support arbitrary attribute
-    assignment, so we wrap it to attach the local file path for _read_array_cached.
+    assignment, so we wrap it to attach the local file path for _unpacked_day.
     """
     __slots__ = ("_reader", "_ww_key", "shape")
 
@@ -664,56 +664,63 @@ _RASTER_CHUNK_CACHE_DIR: str | None = None
 _DOWNLOAD_CHUNK_LOCKS: dict[str, threading.Lock] = {}
 _DOWNLOAD_CHUNK_LOCKS_MX = threading.Lock()
 
-# LRU cache for read_array results (keyed by local file path + slice bounds).
-# In steady-state incremental runs every window shares the same "add" step, so
-# 6 of 7 per-window reads become instant cache hits instead of ~1s disk reads.
-# _RA_PENDING coalesces concurrent misses: only the first thread reads; others
-# wait on the Event instead of all decompressing the same data simultaneously.
-_RA_CACHE: OrderedDict[tuple, np.ndarray] = OrderedDict()
-_RA_PENDING: dict[tuple, threading.Event] = {}
-_RA_CACHE_MX = threading.Lock()
-_RA_CACHE_MAXSIZE = 60  # ~60 × 33 MB ≈ 2 GB worst-case ceiling
+# Hours a request may span to be read by way of unpacked days
+_MAX_DAY_READ_H = 48
+# Values held at once by a read, per source
+_BLOCK_VALUES = 16_000_000
+_day_locks: defaultdict[str, threading.Lock] = defaultdict(threading.Lock)
+_day_files_used: set[str] = set()
 
 
-def _read_array_cached(reader: OmFileReader, ny: int, nx: int, t0: int, t1: int) -> np.ndarray:
-    key = (getattr(reader, "_ww_key", None), t0, t1)
-    if key[0] is None:
-        return np.asarray(
-            reader.read_array((slice(0, ny), slice(0, nx), slice(t0, t1))),
-            dtype=np.float64,
-        )
+def _unpacked_day(reader: _CachedOmReader, day: int) -> np.ndarray:
+    """(24, ny, nx) of a file's nth 24 hours, kept on disk.
 
-    while True:
-        with _RA_CACHE_MX:
-            if key in _RA_CACHE:
-                _RA_CACHE.move_to_end(key)
-                return _RA_CACHE[key]
-            if key in _RA_PENDING:
-                event = _RA_PENDING[key]
-            else:
-                event = threading.Event()
-                _RA_PENDING[key] = event
-                break  # this thread is the designated reader
-        event.wait()  # another thread is reading — wait then re-check cache
+    A weather file stores all hours of a place together, so one hour of the
+    globe takes as long to read as all of the file. The windows move by an hour
+    at a time: the other hours of a day are what the next runs need."""
+    source = Path(reader._ww_key)
+    ny, nx, n = reader.shape
+    first, last = day * 24, min((day + 1) * 24, n)
+    folder = source.parent.parent / "days"
+    # The latest files are replaced by newer ones of the same name
+    target = folder / f"{source.name}.{source.stat().st_mtime_ns}.{day}.npy"
+    with _DOWNLOAD_CHUNK_LOCKS_MX:
+        lock = _day_locks[target.name]
+        _day_files_used.add(target.name)
+    with lock:
+        if not target.exists():
+            folder.mkdir(parents=True, exist_ok=True)
+            tmp = target.with_suffix(".tmp")
+            out = np.lib.format.open_memmap(tmp, mode="w+", dtype=np.float32, shape=(last - first, ny, nx))
+            step = max(1, _BLOCK_VALUES // (nx * (last - first)))
+            for row in range(0, ny, step):
+                rows = slice(row, min(row + step, ny))
+                out[:, rows] = np.moveaxis(np.asarray(reader.read_array((rows, slice(0, nx), slice(first, last)))), 2, 0)
+            out.flush()
+            del out
+            tmp.replace(target)
+    return np.load(target, mmap_mode="r")
 
-    try:
-        data = np.asarray(
-            reader.read_array((slice(0, ny), slice(0, nx), slice(t0, t1))),
-            dtype=np.float64,
-        )
-        with _RA_CACHE_MX:
-            _RA_CACHE[key] = data
-            _RA_CACHE.move_to_end(key)
-            while len(_RA_CACHE) > _RA_CACHE_MAXSIZE:
-                _RA_CACHE.popitem(last=False)
-            del _RA_PENDING[key]
-        event.set()
-        return data
-    except Exception:
-        with _RA_CACHE_MX:
-            _RA_PENDING.pop(key, None)
-        event.set()
-        raise
+
+def remove_unused_days(cache_dir: Path) -> None:
+    """Remove the unpacked days that this process had no use for."""
+    for path in (cache_dir / "days").glob("*"):
+        if path.name not in _day_files_used:
+            path.unlink(missing_ok=True)
+
+
+def _read_rows(reader: OmFileReader, rows: slice, t0: int, t1: int, by_day: bool) -> np.ndarray:
+    """(rows, nx, t1 - t0), or fewer hours if the file ends before."""
+    if not by_day or getattr(reader, "_ww_key", None) is None:
+        return np.asarray(reader.read_array((rows, slice(0, reader.shape[1]), slice(t0, t1))), dtype=np.float64)
+    t1 = min(t1, reader.shape[2])
+    days = [
+        _unpacked_day(reader, day)[max(t0 - day * 24, 0):t1 - day * 24, rows]
+        for day in range(t0 // 24, (t1 - 1) // 24 + 1)
+    ]
+    if not days:
+        return np.empty((rows.stop - rows.start, reader.shape[1], 0))
+    return np.moveaxis(np.concatenate(days), 0, 2).astype(np.float64)
 
 
 def set_raster_chunk_cache(path: str) -> None:
@@ -723,7 +730,7 @@ def set_raster_chunk_cache(path: str) -> None:
 
 
 def _open_chunk(entry: ChunkRange, model: str, variable: str, n_steps: int = -1) -> OmFileReader:
-    """Return an OmFileReader for the chunk, attaching _ww_key for the read-array cache.
+    """Return an OmFileReader for the chunk, attaching _ww_key for _unpacked_day.
 
     If _RASTER_CHUNK_CACHE_DIR is set, downloads to disk first (fast local reads).
     Already-cached files are reused without re-downloading.
@@ -1960,23 +1967,64 @@ RASTER_WIND_SPEED = "wind_speed_10m"
 WIND_COMPONENTS = ("wind_u_component_10m", "wind_v_component_10m")
 
 
-def _read_hours(
-    index: ChunkIndex, model: str, variable: str, start_ts: float, n: int, shape: tuple[int, int],
-) -> np.ndarray:
-    """(ny, nx, n) from start_ts on, over as many files as it takes; NaN where
-    there is no data."""
-    out = np.full((*shape, n), np.nan)
-    first = int(round(start_ts / index.resolution))
-    for entry in index.ranges:
-        file_first, file_last = _valid_hours(entry, index.resolution)
-        a, b = max(first, file_first), min(first + n - 1, file_last)
-        if a > b:
+def _hour_blocks(
+    model: str, start_ts: float, end_ts: float, sources: list[tuple[str, ChunkIndex]],
+) -> Iterator[tuple[tuple[int, int], int, slice, list[np.ndarray]]]:
+    """Every hour of the first source in [start_ts, end_ts], in blocks of some
+    rows by all hours of a file: files are quick to read for few places, not for
+    few hours. Yields the grid's shape, the number of hours in the file, the
+    rows, and (rows, nx, hours) of every source, NaN where it has no data."""
+    resolution = sources[0][1].resolution
+    start, end = int(round(start_ts / resolution)), int(round(end_ts / resolution))
+    by_day = end - start < _MAX_DAY_READ_H
+
+    for entry in sources[0][1].ranges:
+        file_first, file_last = _valid_hours(entry, resolution)
+        first, last = max(start, file_first), min(end, file_last)
+        if first > last:
             continue
-        t0 = a - file_first + entry.file_offset
-        reader = _open_chunk(entry, model, variable, n_steps=b - a + 1)
-        data = _read_array_cached(reader, *shape, t0, t0 + b - a + 1)
-        out[:, :, a - first:a - first + data.shape[2]] = data
-    return out
+        n = last - first + 1
+        parts = []  # per source: (reader, first hour in the file, first hour in the block, hours)
+        for variable, index in sources:
+            files = []
+            for other in index.ranges:
+                other_first, other_last = _valid_hours(other, resolution)
+                a, b = max(first, other_first), min(last, other_last)
+                if a <= b:
+                    reader = _open_chunk(other, model, variable, n_steps=b - a + 1)
+                    files.append((reader, a - other_first + other.file_offset, a - first, b - a + 1))
+            parts.append(files)
+        ny, nx = parts[0][0][0].shape[:2]
+        step = max(1, _BLOCK_VALUES // (nx * n))
+        for row in range(0, ny, step):
+            rows = slice(row, min(row + step, ny))
+            blocks = []
+            for files in parts:
+                block = np.full((rows.stop - rows.start, nx, n), np.nan)
+                for reader, t0, at, hours in files:
+                    data = _read_rows(reader, rows, t0, t0 + hours, by_day)
+                    block[:, :, at:at + data.shape[2]] = data
+                blocks.append(block)
+            yield (ny, nx), n, rows, blocks
+
+
+def _sum_hours(
+    model: str, start_ts: float, end_ts: float, sources: list[tuple[str, ChunkIndex]],
+    value: Callable[..., np.ndarray],
+) -> tuple[np.ndarray, int]:
+    """Sum of value(*sources) over the hours in [start_ts, end_ts], leaving out
+    NaN, on the model's grid with the south first, and the number of hours."""
+    grid = RASTER_GRIDS[model]
+    total: np.ndarray | None = None
+    n_steps = 0
+    for shape, n, rows, blocks in _hour_blocks(model, start_ts, end_ts, sources):
+        if total is None:
+            total = np.zeros(shape, dtype=np.float64)
+        total[rows] += np.nansum(value(*blocks), axis=2)
+        n_steps += n if rows.start == 0 else 0
+    if total is None:
+        return np.zeros((grid.get("ny", 1), grid.get("nx", 1)), dtype=np.float64), 0
+    return (np.flipud(total) if grid["flipud"] else total), n_steps
 
 
 def accumulate_raster(
@@ -1986,58 +2034,11 @@ def accumulate_raster(
     end_ts: float,
     chunk_index: ChunkIndex,
 ) -> tuple[np.ndarray, int]:
-    """Sum all hourly slices in [start_ts, end_ts] across the full native grid.
-
-    Streams each chunk directly from S3 via fsspec (no local download).
-
-    Returns:
-        (sum_grid: float64 shape (ny, nx), n_steps: int)
-        NaN values in the source are excluded from the sum.
-    """
-    grid = RASTER_GRIDS[model]
-    flipud = grid["flipud"]
-
-    total_sum: np.ndarray | None = None
-    n_steps = 0
-    resolution = chunk_index.resolution
-
-    for entry in chunk_index.ranges:
-        if entry.end < start_ts:
-            continue
-        if entry.start > end_ts:
-            break
-
-        t0 = int(round((max(entry.start, start_ts) - entry.start) / resolution)) + entry.file_offset
-        t1 = int(round((min(entry.end, end_ts) - entry.start) / resolution)) + 1 + entry.file_offset
-        t1 = min(entry.file_offset + entry.time_len, t1)
-        if t1 <= t0:
-            continue
-
-        parts = WIND_COMPONENTS if variable == RASTER_WIND_SPEED else (variable,)
-        readers = [_open_chunk(entry, model, part, n_steps=t1 - t0) for part in parts]
-        ny, nx, _ = readers[0].shape
-
-        if total_sum is None:
-            total_sum = np.zeros((ny, nx), dtype=np.float64)
-
-        sub = 24
-        for ts in range(t0, t1, sub):
-            te = min(ts + sub, t1)
-            chunk_data = _read_array_cached(readers[0], ny, nx, ts, te)
-            if len(readers) > 1:
-                chunk_data = np.hypot(chunk_data, _read_array_cached(readers[1], ny, nx, ts, te))
-            total_sum += np.nansum(chunk_data, axis=2)
-
-        n_steps += t1 - t0
-
-    if total_sum is None:
-        g = RASTER_GRIDS[model]
-        ny, nx = g.get("ny", 1), g.get("nx", 1)
-        return np.zeros((ny, nx), dtype=np.float64), 0
-
-    if flipud:
-        total_sum = np.flipud(total_sum)
-    return total_sum, n_steps
+    """Sum of all hours in [start_ts, end_ts] on the full native grid (float64,
+    ny × nx), leaving out NaN, and the number of hours."""
+    if variable == RASTER_WIND_SPEED:
+        return _sum_hours(model, start_ts, end_ts, [(part, chunk_index) for part in WIND_COMPONENTS], np.hypot)
+    return _sum_hours(model, start_ts, end_ts, [(variable, chunk_index)], lambda values: values)
 
 
 def accumulate_vpd_raster(
@@ -2047,67 +2048,8 @@ def accumulate_vpd_raster(
     t_cidx: ChunkIndex,
     td_cidx: ChunkIndex,
 ) -> tuple[np.ndarray, int]:
-    """Accumulate sum of vpd_kpa(T[t], Td[t]) per timestep across the full native grid.
-
-    Both temperature_2m and dew_point_2m are on the same model (e.g. copernicus_era5_land).
-    Uses time-range lookup for Td chunks so chunk file naming differences are handled.
-
-    Returns (vpd_sum: float64 (ny, nx), n_steps: int).
-    """
-    grid = RASTER_GRIDS[model]
-    flipud = grid["flipud"]
-    resolution = t_cidx.resolution
-
-    total_sum: np.ndarray | None = None
-    n_steps = 0
-
-    for t_entry in t_cidx.ranges:
-        if t_entry.end < start_ts:
-            continue
-        if t_entry.start > end_ts:
-            break
-
-        t0 = int(round((max(t_entry.start, start_ts) - t_entry.start) / resolution)) + t_entry.file_offset
-        t1 = int(round((min(t_entry.end, end_ts) - t_entry.start) / resolution)) + 1 + t_entry.file_offset
-        t1 = min(t_entry.file_offset + t_entry.time_len, t1)
-        if t1 <= t0:
-            continue
-
-        t_reader = _open_chunk(t_entry, model, "temperature_2m", n_steps=t1 - t0)
-        ny, nx, _ = t_reader.shape
-
-        if total_sum is None:
-            total_sum = np.zeros((ny, nx), dtype=np.float64)
-
-        sub = 24
-        for ts in range(t0, t1, sub):
-            te = min(ts + sub, t1)
-            step_ts = t_entry.start + (ts - t_entry.file_offset) * resolution
-
-            t_data = _read_array_cached(t_reader, ny, nx, ts, te)
-
-            td_entry, td_t0 = _chunk_entry_for_time(td_cidx, step_ts)
-            if td_entry is None:
-                continue
-            td_reader = _open_chunk(td_entry, model, "dew_point_2m", n_steps=t1 - t0)
-            batch_len = te - ts
-            td_data = _read_array_cached(td_reader, ny, nx, td_t0, td_t0 + batch_len)
-            if td_data.shape[2] < batch_len:
-                t_data = t_data[:, :, :td_data.shape[2]]
-
-            vpd_batch = vpd_kpa(t_data, td_data)
-            total_sum += np.nansum(vpd_batch, axis=2)
-
-        n_steps += t1 - t0
-
-    if total_sum is None:
-        g = RASTER_GRIDS[model]
-        ny, nx = g.get("ny", 1), g.get("nx", 1)
-        return np.zeros((ny, nx), dtype=np.float64), 0
-
-    if flipud:
-        total_sum = np.flipud(total_sum)
-    return total_sum, n_steps
+    """Sum of every hour's vpd_kpa(temperature, dew point), and the number of hours."""
+    return _sum_hours(model, start_ts, end_ts, [("temperature_2m", t_cidx), ("dew_point_2m", td_cidx)], vpd_kpa)
 
 
 def _rh_to_dew_point(t: np.ndarray, rh: np.ndarray) -> np.ndarray:
@@ -2133,61 +2075,16 @@ def accumulate_vpd_raster_gfs(
 
     Returns (vpd_sum reprojected to dst_model: float64 (ny, nx), n_steps: int).
     """
-    gfs_model = "ncep_gfs013"
-    gfs_grid = RASTER_GRIDS[gfs_model]
+    gfs_grid = RASTER_GRIDS["ncep_gfs013"]
     dst_grid = RASTER_GRIDS[dst_model]
-    flipud = gfs_grid["flipud"]
-    resolution = t_cidx.resolution
 
-    total_sum_gfs: np.ndarray | None = None
-    n_steps = 0
+    def value(t: np.ndarray, rh: np.ndarray) -> np.ndarray:
+        td = _rh_to_dew_point(t, rh)
+        return td if dew_point else vpd_kpa(t, td)
 
-    for t_entry in t_cidx.ranges:
-        if t_entry.end < start_ts:
-            continue
-        if t_entry.start > end_ts:
-            break
-
-        t0 = int(round((max(t_entry.start, start_ts) - t_entry.start) / resolution)) + t_entry.file_offset
-        t1 = int(round((min(t_entry.end, end_ts) - t_entry.start) / resolution)) + 1 + t_entry.file_offset
-        t1 = min(t_entry.file_offset + t_entry.time_len, t1)
-        if t1 <= t0:
-            continue
-
-        t_reader = _open_chunk(t_entry, gfs_model, "temperature_2m", n_steps=t1 - t0)
-        ny, nx, _ = t_reader.shape
-
-        if total_sum_gfs is None:
-            total_sum_gfs = np.zeros((ny, nx), dtype=np.float64)
-
-        sub = 24
-        for ts in range(t0, t1, sub):
-            te = min(ts + sub, t1)
-            step_ts = t_entry.start + (ts - t_entry.file_offset) * resolution
-
-            t_data = _read_array_cached(t_reader, ny, nx, ts, te)
-
-            rh_entry, rh_t0 = _chunk_entry_for_time(rh_cidx, step_ts)
-            if rh_entry is None:
-                continue
-            rh_reader = _open_chunk(rh_entry, gfs_model, "relative_humidity_2m", n_steps=t1 - t0)
-            batch_len = te - ts
-            rh_data = _read_array_cached(rh_reader, ny, nx, rh_t0, rh_t0 + batch_len)
-            if rh_data.shape[2] < batch_len:
-                t_data = t_data[:, :, :rh_data.shape[2]]
-
-            td_batch = _rh_to_dew_point(t_data, rh_data)
-            vpd_batch = td_batch if dew_point else vpd_kpa(t_data, td_batch)
-            total_sum_gfs += np.nansum(vpd_batch, axis=2)
-
-        n_steps += t1 - t0
-
-    if total_sum_gfs is None:
-        ny, nx = gfs_grid.get("ny", 1), gfs_grid.get("nx", 1)
-        total_sum_gfs = np.zeros((ny, nx), dtype=np.float64)
-
-    if flipud:
-        total_sum_gfs = np.flipud(total_sum_gfs)
+    total_sum_gfs, n_steps = _sum_hours(
+        "ncep_gfs013", start_ts, end_ts, [("temperature_2m", t_cidx), ("relative_humidity_2m", rh_cidx)], value,
+    )
 
     reprojected = reproject_to_grid(
         total_sum_gfs.astype(np.float32),
@@ -2221,61 +2118,22 @@ def accumulate_raster_mode(
         Arrays are lat-ascending (flipud applied).
     """
     grid = RASTER_GRIDS[model]
-    flipud = grid["flipud"]
-    resolution = cloud_index.resolution
+    sources = [("cloud_cover", cloud_index), ("precipitation", precip_index), ("snowfall_water_equivalent", swe_index)]
+    if temp_index is not None:
+        sources.append(("temperature_2m", temp_index))
 
-    counts: dict[int, np.ndarray | None] = {c: None for c in RASTER_WC_CODES}
+    counts: dict[int, np.ndarray] = {}
+    for shape, _, rows, blocks in _hour_blocks(model, start_ts, end_ts, sources):
+        if not counts:
+            counts = {c: np.zeros(shape, dtype=np.int32) for c in RASTER_WC_CODES}
+        cloud, precip, swe = blocks[:3]
+        codes = weather_code_array(cloud, precip, swe, cloud_index.resolution, temp=blocks[3] if len(blocks) > 3 else None)
+        for c in RASTER_WC_CODES:
+            counts[c][rows] += np.count_nonzero(codes == c, axis=2)
 
-    for cc_entry in cloud_index.ranges:
-        if cc_entry.end < start_ts:
-            continue
-        if cc_entry.start > end_ts:
-            break
-
-        t0 = int(round((max(cc_entry.start, start_ts) - cc_entry.start) / resolution)) + cc_entry.file_offset
-        t1 = int(round((min(cc_entry.end, end_ts) - cc_entry.start) / resolution)) + 1 + cc_entry.file_offset
-        t1 = min(cc_entry.file_offset + cc_entry.time_len, t1)
-        if t1 <= t0:
-            continue
-
-        cc_reader = _open_chunk(cc_entry, model, "cloud_cover", n_steps=t1 - t0)
-        rny, rnx, _ = cc_reader.shape
-        ny, nx = rny, rnx
-
-        if counts[0] is None:
-            for c in RASTER_WC_CODES:
-                counts[c] = np.zeros((ny, nx), dtype=np.int32)
-
-        # Read in batches of 24 (matching accumulate_raster) so _read_array_cached
-        # LRU entries are shared with concurrent standalone cloud/precip/snow builds.
-        _sub = 24
-
-        for ts in range(t0, t1, _sub):
-            te = min(ts + _sub, t1)
-            batch_start_ts = cc_entry.start + (ts - cc_entry.file_offset) * resolution
-            cc_batch = _read_array_cached(cc_reader, ny, nx, ts, te)
-            pr_batch, sw_batch, t_batch = (
-                None if index is None else _read_hours(index, model, var, batch_start_ts, te - ts, (ny, nx))
-                for index, var in (
-                    (precip_index, "precipitation"), (swe_index, "snowfall_water_equivalent"), (temp_index, "temperature_2m"),
-                )
-            )
-            for j in range(te - ts):
-                codes = weather_code_array(
-                    cc_batch[:, :, j], pr_batch[:, :, j], sw_batch[:, :, j],
-                    resolution, temp=None if t_batch is None else t_batch[:, :, j],
-                )
-                for c in RASTER_WC_CODES:
-                    counts[c] += (codes == c).astype(np.int32)
-
-    # Initialise to zero arrays if no data was found
-    g = RASTER_GRIDS[model]
-    ny0, nx0 = g.get("ny", 1), g.get("nx", 1)
-    result: dict[int, np.ndarray] = {}
-    for c in RASTER_WC_CODES:
-        arr = counts[c] if counts[c] is not None else np.zeros((ny0, nx0), dtype=np.int32)
-        result[c] = np.flipud(arr) if (flipud and counts[c] is not None) else arr
-    return result
+    if not counts:
+        return {c: np.zeros((grid.get("ny", 1), grid.get("nx", 1)), dtype=np.int32) for c in RASTER_WC_CODES}
+    return {c: np.flipud(a) for c, a in counts.items()} if grid["flipud"] else counts
 
 
 def reproject_to_grid(

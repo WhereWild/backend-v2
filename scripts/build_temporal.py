@@ -27,9 +27,12 @@ import os
 import subprocess
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections import OrderedDict
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from contextlib import nullcontext
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 
 import fsspec
@@ -398,6 +401,46 @@ def _accumulate_hours(
     return totals, n
 
 
+class _SharedSums:
+    """Sums that several windows of one run need: those that reach further back
+    than ERA5 all have the same GFS hours. Whoever comes first adds them up, the
+    others wait for it. The arrays must not be changed."""
+
+    def __init__(self, max_bytes: int = 4 * 2**30) -> None:
+        self._max_bytes = max_bytes
+        self._bytes = 0
+        self._lock = threading.Lock()
+        self._futures: OrderedDict[tuple, Future] = OrderedDict()
+        self._sizes: dict[tuple, int] = {}
+
+    def get(self, key: tuple, compute: Callable[[], tuple[list[np.ndarray], int] | None]) -> tuple[list[np.ndarray], int] | None:
+        with self._lock:
+            future = self._futures.get(key)
+            mine = future is None
+            if future is None:
+                future = self._futures[key] = Future()
+            self._futures.move_to_end(key)
+        if not mine:
+            return future.result()
+        try:
+            result = compute()
+        except BaseException as exc:
+            with self._lock:
+                del self._futures[key]
+            future.set_exception(exc)
+            raise
+        future.set_result(result)
+        with self._lock:
+            self._sizes[key] = sum(a.nbytes for a in result[0]) if result else 0
+            self._bytes += self._sizes[key]
+            for old in [k for k in self._futures if k in self._sizes]:
+                if self._bytes <= self._max_bytes:
+                    break
+                del self._futures[old]
+                self._bytes -= self._sizes.pop(old)
+        return result
+
+
 def _build_window(
     var_id: str,
     cfg: dict,
@@ -413,6 +456,7 @@ def _build_window(
     cycle_init_ts: float = 0.0,
     gfs_version: str = "",
     state: tuple[dict[str, np.ndarray] | None, dict | None] = (None, None),
+    shared: _SharedSums | None = None,
 ) -> None:
     """Write a window that ends at now_ts, going on from a saved state if there
     is one and from nothing otherwise. Forecasts are only gone on with while
@@ -431,6 +475,10 @@ def _build_window(
     old = _bucket_hours(
         float(old_meta["era5_window_start_ts"]), float(old_meta["era5_end_ts"]), float(old_meta["gfs_end_ts"]), old_cycle, step,
     ) if old_meta else {}
+
+    def add_up(bucket: str, hours: Hours) -> tuple[list[np.ndarray], int] | None:
+        with _long_builds if _hour_count(hours, step) >= _LONG_WINDOW_H else nullcontext():
+            return _accumulate_hours(var_id, cfg, bucket, hours, era5_cidx if bucket == "era5" else gfs_cidx)
 
     sums: dict[str, np.ndarray] = {}
     counts = {"era5": 0, "stable": 0, "forecast": 0}
@@ -451,8 +499,12 @@ def _build_window(
         else:
             totals, n = [old_sums[key] for key in keys], old_n
         for sign, part in moves:
-            with _long_builds if _hour_count(part, step) >= _LONG_WINDOW_H else nullcontext():
-                got = _accumulate_hours(var_id, cfg, bucket, part, era5_cidx if bucket == "era5" else gfs_cidx)
+            if shared is None:
+                got = add_up(bucket, part)
+            else:
+                # Both kinds of GFS hours come from the same files
+                source = "era5" if bucket == "era5" else "gfs"
+                got = shared.get((var_id, source, *(round(ts) for ts in part)), partial(add_up, bucket, part))
             if got is None:
                 totals, n = None, 0
                 break
@@ -503,6 +555,7 @@ def _build_forecast_aggregates(
     gfs_version: str = "",
 ) -> None:
     print("\n=== forecast aggregate builds ===")
+    shared = _SharedSums()
     for forecast_h in FORECAST_HOURS:
         future_ts = now_ts + forecast_h * 3600
         suffix = f"__f{forecast_h:03d}h"
@@ -515,7 +568,7 @@ def _build_forecast_aggregates(
                 state = load_raster_state(out_dir, vid, wl)  # the window that ends now
             _build_window(vid, cfg, wh, wl, future_ts, era5_end_ts, min(gfs_data_end_ts, future_ts),
                           era5_cidx_by_var.get(vid, {}), gfs_cidx, out_dir, suffix=suffix,
-                          cycle_init_ts=cycle_init_ts, gfs_version=gfs_version, state=state)
+                          cycle_init_ts=cycle_init_ts, gfs_version=gfs_version, state=state, shared=shared)
 
         combos = [(vid, cfg, wh, wl) for vid, cfg in var_configs.items() for wh, wl in windows]
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
@@ -881,6 +934,7 @@ def main() -> None:
 
         # ── Main window loop ───────────────────────────────────────────────────
         _state_lock = threading.Lock()
+        shared = _SharedSums()
 
         def _process_var(var_id: str, vcfg: dict, window_h: int, wl: str) -> None:
             var_key = f"{var_id}_{wl}"
@@ -894,7 +948,7 @@ def main() -> None:
             print(f"  [{wl}] {var_id} {how} …", flush=True)
             _build_window(var_id, vcfg, window_h, wl, now_ts, era5_end, gfs_end_ts,
                           era5_cidx, gfs_cidx, out_dir, cycle_init_ts=new_cycle_init_ts,
-                          gfs_version=gfs_version, state=state)
+                          gfs_version=gfs_version, state=state, shared=shared)
             with _state_lock:
                 completed_vars.append(var_key)
                 _write_state("running")

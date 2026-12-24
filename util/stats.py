@@ -360,6 +360,12 @@ def _children_index(catalog: dict[str, TaxonRecord]) -> dict[str, list[str]]:
     return index
 
 
+def child_paths_of(taxon_key: str) -> list[str]:
+    """The paths of a taxon's direct children."""
+    catalog = load_catalog()
+    return [catalog[key]["path"] for key in _children_index(catalog).get(str(taxon_key), [])]
+
+
 def _read_species_rows(taxon: TaxonRecord, columns: list[str] | None = None) -> pa.Table:
     """Species + direct subspecies-equivalent children — a small, shallow set
     resolved via a locally-built children index (O(1) lookup after one O(catalog
@@ -1904,6 +1910,7 @@ def compute_taxon_stats(
     layers: list[dict],
     sink: StatsSink,
     layer_meta: dict[str, dict] | None = None,
+    child_paths: list[str] | None = None,
 ) -> None:
     """Compute and write summary stats for one taxon node into the given sink.
 
@@ -1915,6 +1922,8 @@ def compute_taxon_stats(
     ``sink`` batches this call's output with every other taxon at the same tree
     depth into shared per-level chunk files — see scripts/process_tree.py::run_stats.
     ``layer_meta`` may be pre-built and passed in to avoid rebuilding it for every taxon.
+    ``child_paths`` are the paths of its direct children (see child_paths_of); by default
+    they come from the catalog, which takes over 1 GB of memory to have loaded.
     """
     if layer_meta is None:
         layer_meta = {layer["id"]: layer for layer in layers}
@@ -1926,9 +1935,8 @@ def compute_taxon_stats(
             yield acc
         if taxon["rank"] in CONFIG.subspecies_equivalents:
             return
-        catalog = load_catalog()
-        for child_key in _children_index(catalog).get(key, []):
-            if (acc := _load_acc(TREE_ROOT / catalog[child_key]["path"])) is not None:
+        for path in child_paths_of(key) if child_paths is None else child_paths:
+            if (acc := _load_acc(TREE_ROOT / path)) is not None:
                 yield acc
 
     is_leaf = taxon["rank"] in CONFIG.subspecies_equivalents or taxon["rank"] == CONFIG.species_rank

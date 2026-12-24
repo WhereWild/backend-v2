@@ -22,5 +22,6 @@ if ! flock -n 9; then
 fi
 
 docker compose -f "$REPO_DIR/docker-compose.yml" up -d gdal
+# choom: should the machine run out of memory, stop the rebuild and not something else on it.
 docker compose -f "$REPO_DIR/docker-compose.yml" exec -T --user ubuntu -e PYTHONUNBUFFERED=1 gdal \
-    bash -lc ". /etc/wherewild_aliases.sh; cd /workspace && uv run --env-file /workspace/.env python -u -m scripts.rebuild $*"
+    bash -lc ". /etc/wherewild_aliases.sh; cd /workspace && choom -n 700 -- uv run --env-file /workspace/.env python -u -m scripts.rebuild $*"

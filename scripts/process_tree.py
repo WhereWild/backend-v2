@@ -45,7 +45,7 @@ import duckdb
 
 from config.config import load_config
 from util.isolation import run_isolated
-from util.memory import DUCKDB_MEMORY_LIMIT
+from util.memory import DUCKDB_MEMORY_LIMIT, give_back_memory
 from util.rankings import (
     POSITION_FILE,
     RANKINGS_FILE,
@@ -63,6 +63,7 @@ from util.stats import (
     ORDINAL_STATS_FILE,
     TREE_ROOT,
     StatsSink,
+    child_paths_of,
     compute_taxon_stats,
     delete_acc,
     preload_stats_occurrence_cache,
@@ -72,7 +73,7 @@ from util.tiles import load_layers
 
 CONFIG = load_config("global")
 
-# Each worker needs roughly 2 GB, more near the root.
+# Each worker needs roughly 2 GB, more for the species with the most observations.
 STATS_WORKERS = int(os.environ.get("WW_STATS_WORKERS") or min(8, max(1, (os.cpu_count() or 2) // 2)))
 _STATS_CHUNK_TAXA = 400
 LOG_INTERVAL_S = 10.0
@@ -334,16 +335,21 @@ def _init_stats_worker() -> None:
     preload_stats_occurrence_cache(_worker_layers[1])
 
 
-def _stats_chunk(staging_dir: Path, chunk_id: str, taxa: list[TaxonRecord]) -> list[str]:
-    """Compute one chunk of a level into its own staged files. Returns the failures."""
+def _stats_chunk(
+    staging_dir: Path, chunk_id: str, taxa: list[TaxonRecord], child_paths: list[list[str]],
+) -> list[str]:
+    """Compute one chunk of a level into its own staged files. child_paths: those
+    of each taxon, so that not every worker has to hold the catalog. Returns the
+    failures."""
     layers, layer_meta = _worker_layers
     failures = []
     sink = StatsSink(staging_dir, chunk_id)
-    for node in taxa:
+    for node, children in zip(taxa, child_paths, strict=True):
         try:
-            compute_taxon_stats(node, layers=layers, layer_meta=layer_meta, sink=sink)
+            compute_taxon_stats(node, layers=layers, layer_meta=layer_meta, sink=sink, child_paths=children)
         except Exception as exc:
             failures.append(f"{_describe(node)}: {exc!r}")
+        give_back_memory()
     sink.close()
     return failures
 
@@ -370,7 +376,10 @@ def _compute_stats(staging_dir: Path, resume: bool) -> None:
             for stale in staging_dir.glob(f"*/{marker.name}_*.parquet"):
                 stale.unlink()
             futures = {
-                pool.submit(_stats_chunk, staging_dir, f"{marker.name}_{i:05d}", chunk): chunk
+                pool.submit(
+                    _stats_chunk, staging_dir, f"{marker.name}_{i:05d}", chunk,
+                    [child_paths_of(t["taxon_key"]) for t in chunk],
+                ): chunk
                 for i, chunk in enumerate(_chunks(taxa, STATS_WORKERS))
             }
             for future in as_completed(futures):

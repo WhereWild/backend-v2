@@ -719,6 +719,20 @@ def test_species_includes_its_subspecies(tmp_path, occurrences):
     assert stats[SPECIES_TAXON["taxon_key"]]["median"] == 15.0
 
 
+def test_given_child_paths_need_no_catalog(tmp_path, occurrences, monkeypatch):
+    _write_occ_rows(occurrences, SPECIES_TAXON, extra_cols={"bio1": [10.0] * 20})
+    _write_occ_rows(occurrences, SUBSPECIES_TAXON, extra_cols={"bio1": [20.0] * 20}, offset=100)
+    children = st.child_paths_of(SPECIES_TAXON["taxon_key"])
+    assert children == [SUBSPECIES_TAXON["path"]]
+    monkeypatch.setattr(st, "load_catalog", lambda: pytest.fail("loaded the catalog"))
+    sink = st.StatsSink(tmp_path / "staging", "level_0000")
+    for taxon, paths in ((SUBSPECIES_TAXON, []), (SPECIES_TAXON, children)):
+        st.compute_taxon_stats(taxon, _LAYERS, sink, child_paths=paths)
+    sink.close()
+    stats = pd.read_parquet(tmp_path / "staging" / "numerical_stats" / "level_0000.parquet").set_index("taxon_key")
+    assert stats.loc[SPECIES_TAXON["taxon_key"], "count"] == 40
+
+
 def test_species_with_only_subspecies_rows(tmp_path, occurrences):
     _write_occ_rows(occurrences, SUBSPECIES_TAXON, extra_cols={"bio1": [5.0] * 20})
     stats = _rollup(tmp_path, [SUBSPECIES_TAXON, SPECIES_TAXON])

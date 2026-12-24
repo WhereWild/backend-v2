@@ -208,39 +208,86 @@ def _finalize_rankings(staging_dir: Path) -> None:
         position) — scoped ranking browse/search, pruned straight to the
         matching row group(s) and already in position order, so pagination
         never needs a live sort even for a near-root context.
-    Same DuckDB-out-of-core-ORDER-BY pattern as _finalize_stats, just two
-    passes (one per output sort order) over the same staged chunks instead
-    of one.
+    Two passes over the same staged chunks, one per sort order. A file that is
+    already newer than all chunks is kept: a rerun after a failure in the second
+    pass doesn't have to repeat the first.
     """
     GLOBAL_STATS_DIR.mkdir(parents=True, exist_ok=True)
     t0 = time.monotonic()
-    if not staging_dir.exists() or not any(staging_dir.glob("*.parquet")):
+    chunks = sorted(staging_dir.glob("*.parquet"))
+    if not chunks:
         print("[rankings] no position data staged, skipping")
         shutil.rmtree(staging_dir, ignore_errors=True)
         return
 
-    glob_pattern = (staging_dir / "*.parquet").as_posix()
+    staged_at = max(chunk.stat().st_mtime for chunk in chunks)
     con = _duckdb_connect()
     try:
         for filename, order_by in (
-            (POSITION_FILE, '"taxon_key", "variable"'),
-            (RANKINGS_FILE, '"contextTaxonId", "rank", "variable", "metric", "position"'),
+            (POSITION_FILE, ("taxon_key", "variable")),
+            (RANKINGS_FILE, ("contextTaxonId", "rank", "variable", "metric", "position")),
         ):
             dest = GLOBAL_STATS_DIR / filename
-            tmp_dest = dest.with_suffix(".parquet.tmp")
-            con.execute(f"""
-                COPY (
-                    SELECT * FROM read_parquet('{glob_pattern}', union_by_name=True)
-                    ORDER BY {order_by}
-                ) TO '{tmp_dest.as_posix()}'
-                (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE {_CONSOLIDATION_ROW_GROUP_SIZE})
-            """)
-            tmp_dest.replace(dest)
+            if dest.exists() and dest.stat().st_mtime > staged_at:
+                print(f"[rankings] {filename} is already there")
+                continue
+            _sort_in_parts(con, chunks, dest, order_by)
             size_mb = dest.stat().st_size / 1e6
             print(f"[rankings] {filename} -> {size_mb:.0f}MB  [{time.monotonic()-t0:.1f}s]")
     finally:
         con.close()
     shutil.rmtree(staging_dir, ignore_errors=True)
+
+
+# Sorting takes about 120 bytes of memory or disk per ranking row, and there are
+# 5 billion of them.
+_SORT_PART_ROWS = 500_000_000
+
+
+def _sort_in_parts(
+    con: duckdb.DuckDBPyConnection, sources: list[Path], dest: Path, order_by: tuple[str, ...],
+    part_rows: int | None = None,
+) -> None:
+    """Sort parquet files into one, a range of the first column's values at a
+    time, so that only one part has to fit on the disk unsorted."""
+    part_rows = part_rows or _SORT_PART_ROWS
+    source = f"read_parquet({[f.as_posix() for f in sources]}, union_by_name=True)"
+    first, order = order_by[0], ", ".join(f'"{column}"' for column in order_by)
+    options = f"(FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE {_CONSOLIDATION_ROW_GROUP_SIZE})"
+
+    ranges: list[list] = []  # [first value, last value, rows]
+    for value, rows in con.execute(f'SELECT "{first}", count(*) FROM {source} GROUP BY 1 ORDER BY 1').fetchall():
+        if ranges and ranges[-1][2] + rows <= part_rows:
+            ranges[-1][1:] = [value, ranges[-1][2] + rows]
+        else:
+            ranges.append([value, value, rows])
+
+    parts_dir = dest.with_name(f".{dest.name}.parts")
+    shutil.rmtree(parts_dir, ignore_errors=True)
+    parts_dir.mkdir()
+    tmp = dest.with_suffix(".parquet.tmp")
+    try:
+        parts = []
+        for i, (low, high, rows) in enumerate(ranges):
+            t0 = time.monotonic()
+            parts.append((parts_dir / f"{i:04d}.parquet").as_posix())
+            con.execute(
+                f"""COPY (SELECT * FROM {source} WHERE "{first}" BETWEEN '{low}' AND '{high}' ORDER BY {order})
+                TO '{parts[-1]}' {options}"""
+            )
+            print(f"  {dest.name}: part {i + 1}/{len(ranges)}, {rows:,} rows  [{time.monotonic() - t0:.1f}s]", flush=True)
+        con.execute("SET preserve_insertion_order=true")
+        con.execute(f"COPY (SELECT * FROM read_parquet({parts})) TO '{tmp.as_posix()}' {options}")
+        con.execute("SET preserve_insertion_order=false")
+        written, staged = (
+            con.execute(f"SELECT count(*) FROM {files}").fetchone()[0]
+            for files in (f"read_parquet('{tmp.as_posix()}')", source)
+        )
+        if written != staged:
+            raise RuntimeError(f"{dest.name}: {written:,} rows written of {staged:,}")
+        tmp.replace(dest)
+    finally:
+        shutil.rmtree(parts_dir, ignore_errors=True)
 
 
 def _finalize_stats(staging_dir: Path) -> None:

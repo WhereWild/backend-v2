@@ -4,6 +4,7 @@
 
 from unittest.mock import patch
 
+import duckdb
 import pytest
 
 import scripts.process_tree as pt
@@ -134,3 +135,48 @@ def test_chunks_keep_file_order_and_cover_every_taxon():
     assert [t for chunk in chunks for t in chunk] == taxa
     assert max(map(len, chunks)) <= pt._STATS_CHUNK_TAXA
     assert len(pt._chunks(taxa[:3], workers=8)) == 3
+
+
+def test_finalize_rankings_sorts_in_parts_and_keeps_a_finished_file(monkeypatch, tmp_path):
+    con = duckdb.connect()
+    staging = tmp_path / ".rankings_staging"
+    staging.mkdir()
+    for i in range(2):
+        con.execute(
+            f"""COPY (SELECT 'T' || (hash(range, {i}) % 40) AS taxon_key, 'bio' || (range % 3) AS variable,
+            'mean' AS metric, range::DOUBLE AS value, (hash(range, {i}, 1) % 1000)::INT AS position,
+            'C' || (range % 7) AS contextTaxonId, 'SPECIES' AS rank FROM range(3000))
+            TO '{(staging / f"level_{i}.parquet").as_posix()}' (FORMAT PARQUET)"""
+        )
+    rows = con.execute(f"SELECT * FROM read_parquet('{staging.as_posix()}/*.parquet')").fetchall()
+    monkeypatch.setattr(pt, "GLOBAL_STATS_DIR", tmp_path)
+    monkeypatch.setattr(pt, "_SORT_PART_ROWS", 1000)
+
+    # A failure in the second pass leaves the staging and the first file.
+    real = pt._sort_in_parts
+
+    def fail_second(con, sources, dest, order_by):
+        if dest.name == pt.RANKINGS_FILE:
+            raise RuntimeError("disk full")
+        real(con, sources, dest, order_by)
+
+    monkeypatch.setattr(pt, "_sort_in_parts", fail_second)
+    with pytest.raises(RuntimeError, match="disk full"):
+        pt._finalize_rankings(staging)
+    first_written = (tmp_path / pt.POSITION_FILE).stat().st_mtime_ns
+
+    monkeypatch.setattr(pt, "_sort_in_parts", real)
+    pt._finalize_rankings(staging)
+    assert (tmp_path / pt.POSITION_FILE).stat().st_mtime_ns == first_written
+    assert not staging.exists()
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted([pt.POSITION_FILE, pt.RANKINGS_FILE])
+
+    def written(name):
+        return con.execute(f"SELECT * FROM read_parquet('{(tmp_path / name).as_posix()}')").fetchall()
+
+    positions, rankings = written(pt.POSITION_FILE), written(pt.RANKINGS_FILE)
+    assert sorted(positions) == sorted(rankings) == sorted(rows)
+    keys = [(r[0], r[1]) for r in positions]
+    assert keys == sorted(keys)
+    keys = [(r[5], r[6], r[1], r[2], r[4]) for r in rankings]
+    assert keys == sorted(keys)

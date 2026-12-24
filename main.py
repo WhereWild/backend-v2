@@ -232,7 +232,8 @@ def _taxon_observation_count(taxon: dict) -> int:
 
 
 def _kingdom_key(taxon: dict) -> str:
-    return str([taxon, *taxa.get_ancestors(taxon)][-1]["taxon_key"])
+    """From its path, like "Animalia_N/Chordata_CH2/..."."""
+    return taxon["path"].partition("/")[0].rpartition("_")[2]
 
 
 def _parse_phenology(phenology: str | None) -> str | None:

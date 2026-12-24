@@ -131,14 +131,13 @@ def test_get_taxon_by_id():
 
 
 def test_only_plants_have_phenology():
-    plant_kingdom, animal_kingdom = ({"taxon_key": k, "path": k, "scientific_name": k, "rank": "KINGDOM"} for k in "PN")
-    for lineage, expected in (([plant_kingdom], True), ([animal_kingdom], False), ([], False)):
+    for kingdom in ("Plantae_P", "Animalia_N", "Fungi_F"):
         main_module._cached_get_taxon.cache_clear()
-        with patch.object(taxa, "get_taxon_by_id", return_value=TAXON), \
-             patch.object(taxa, "get_ancestors", return_value=lineage):
+        with patch.object(taxa, "get_taxon_by_id", return_value={**TAXON, "path": f"{kingdom}/Opuntia_2923968"}), \
+             patch.object(main_module._storage, "read_table", return_value=pa.table({})):
             species = client.get("/api/species/2923970").json()
-        assert species["has_phenology"] is expected
-        assert species["has_annotations"] is (lineage == [animal_kingdom])
+        assert species["has_phenology"] is (kingdom == "Plantae_P")
+        assert species["has_annotations"] is (kingdom == "Animalia_N")
 
 
 def test_annotations_of_an_animal():
@@ -147,11 +146,11 @@ def test_annotations_of_an_animal():
         "taxon_key": ["2923970"] * 4, "obscured": ["No"] * 4, "eventTimestamp": [1, 2, 3, 4],
         "sex": ["female", "female", "male", ""], "dp": ["track", "organism|track", "track", None],
     })
-    animal_kingdom = {"taxon_key": "N", "path": "N", "scientific_name": "N", "rank": "KINGDOM"}
+    animal = {**TAXON, "path": "Animalia_N/Danaus_1/Danaus_plexippus_2923970"}
 
     def get(query=""):
-        with patch.object(taxa, "get_taxon_by_id", return_value=TAXON), \
-             patch.object(taxa, "get_ancestors", return_value=[animal_kingdom]), \
+        with patch.object(taxa, "get_taxon_by_id", return_value=animal), \
+             patch("main.iter_descendants", return_value=[animal]), \
              patch.object(main_module, "_taxon_observation_count", return_value=4), \
              patch.object(main_module._storage, "read_rows", return_value=occurrences):
             return client.get(f"/species/2923970/occurrences{query}")

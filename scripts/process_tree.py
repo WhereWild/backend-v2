@@ -42,12 +42,16 @@ from multiprocessing import get_context
 from pathlib import Path
 
 import duckdb
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
 
 from config.config import load_config
 from util.isolation import run_isolated
 from util.memory import DUCKDB_MEMORY_LIMIT, give_back_memory
 from util.rankings import (
     POSITION_FILE,
+    RANKING_OPTIONS_FILE,
     RANKINGS_FILE,
     RankingsSink,
     compute_relative_ranks,
@@ -236,7 +240,36 @@ def _finalize_rankings(staging_dir: Path) -> None:
             print(f"[rankings] {filename} -> {size_mb:.0f}MB  [{time.monotonic()-t0:.1f}s]")
     finally:
         con.close()
+    _write_ranking_options()
+    print(f"[rankings] {RANKING_OPTIONS_FILE}  [{time.monotonic()-t0:.1f}s]")
     shutil.rmtree(staging_dir, ignore_errors=True)
+
+
+def _write_ranking_options() -> None:
+    """Write RANKING_OPTIONS_FILE: the first row of every group in RANKINGS_FILE."""
+    keys = ["contextTaxonId", "rank", "variable", "metric"]
+    dest = GLOBAL_STATS_DIR / RANKING_OPTIONS_FILE
+    tmp = dest.with_suffix(".parquet.tmp")
+    schema = pa.schema([*((key, pa.string()) for key in keys), ("count", pa.int32())])
+    with (
+        pq.ParquetFile(GLOBAL_STATS_DIR / RANKINGS_FILE, read_dictionary=keys) as rankings,
+        pq.ParquetWriter(tmp, schema, compression="zstd") as writer,
+    ):
+        last = None  # a group can go on in the next batch
+        for start in range(0, rankings.num_row_groups, 200):
+            groups = range(start, min(start + 200, rankings.num_row_groups))
+            table = rankings.read_row_groups(groups, columns=[*keys, "count"]).unify_dictionaries().combine_chunks()
+            first = np.zeros(len(table), dtype=bool)
+            first[:1] = True
+            for key in keys:
+                codes = table[key].chunk(0).indices.to_numpy()
+                first[1:] |= codes[1:] != codes[:-1]
+            options = table.filter(pa.array(first)).select(schema.names).cast(schema)
+            if options.slice(0, 1).select(keys).to_pylist() == last:
+                options = options.slice(1)
+            last = table.slice(len(table) - 1).select(keys).cast(pa.schema(list(schema)[:-1])).to_pylist()
+            writer.write_table(options)
+    tmp.replace(dest)
 
 
 # Sorting takes about 120 bytes of memory or disk per ranking row, and there are

@@ -129,6 +129,15 @@ def test_get_taxon_by_id():
     assert response.json()["taxon_key"] == "2923970"
 
 
+def test_only_plants_have_phenology():
+    plant_kingdom, animal_kingdom = ({"taxon_key": k, "path": k, "scientific_name": k, "rank": "KINGDOM"} for k in "PN")
+    for lineage, expected in (([plant_kingdom], True), ([animal_kingdom], False), ([], False)):
+        main_module._cached_get_taxon.cache_clear()
+        with patch.object(taxa, "get_taxon_by_id", return_value=TAXON), \
+             patch.object(taxa, "get_ancestors", return_value=lineage):
+            assert client.get("/api/species/2923970").json()["has_phenology"] is expected
+
+
 def test_get_taxon_by_slug():
     with patch.object(taxa, "get_taxon_by_id", return_value=None), \
          patch.object(taxa, "get_taxon_by_slug", return_value=TAXON), \
@@ -2427,7 +2436,7 @@ def test_ranking_options_taxon_not_found():
 
 
 def test_ranking_options_no_rankings_file(tmp_path, monkeypatch):
-    monkeypatch.setattr(main_module, "GLOBAL_STATS_DIR", tmp_path)
+    monkeypatch.setattr(rankings_module, "GLOBAL_STATS_DIR", tmp_path)
     with patch.object(taxa, "get_taxon_by_id", return_value=TAXON):
         r = client.get("/api/taxa/ranking-options?within_taxon=2923970&descendant_rank=SPECIES")
     assert r.status_code == 200
@@ -2437,8 +2446,8 @@ def test_ranking_options_no_rankings_file(tmp_path, monkeypatch):
 
 
 def test_ranking_options_corrupt_rankings_file(tmp_path, monkeypatch):
-    monkeypatch.setattr(main_module, "GLOBAL_STATS_DIR", tmp_path)
-    (tmp_path / main_module.RANKINGS_FILE).write_bytes(b"garbage")
+    monkeypatch.setattr(rankings_module, "GLOBAL_STATS_DIR", tmp_path)
+    (tmp_path / rankings_module.RANKING_OPTIONS_FILE).write_bytes(b"garbage")
     with patch.object(taxa, "get_taxon_by_id", return_value=TAXON):
         r = client.get("/api/taxa/ranking-options?within_taxon=2923970&descendant_rank=SPECIES")
     assert r.status_code == 200
@@ -2446,14 +2455,14 @@ def test_ranking_options_corrupt_rankings_file(tmp_path, monkeypatch):
 
 
 def test_ranking_options_returns_options(tmp_path, monkeypatch):
-    monkeypatch.setattr(main_module, "GLOBAL_STATS_DIR", tmp_path)
+    monkeypatch.setattr(rankings_module, "GLOBAL_STATS_DIR", tmp_path)
     pq.write_table(pa.table({
         "contextTaxonId": ["2923970", "2923970", "2923970", "2923970", "111"],
         "rank":           ["SPECIES", "SPECIES", "SPECIES", "SPECIES", "SPECIES"],
         "variable":       ["bio1", "bio1", "bio12", "bio12", "bio1"],
         "metric":         ["mean", "class_0", "median", "p10", "mean"],
         "count":          [100, 100, 100, 0, 999],
-    }), tmp_path / main_module.RANKINGS_FILE)
+    }), tmp_path / rankings_module.RANKING_OPTIONS_FILE)
     with patch.object(taxa, "get_taxon_by_id", return_value=TAXON), \
          patch.object(tiles, "load_layers", return_value=[
              {"id": "bio1", "display_name": "Temperature"},
@@ -2575,6 +2584,8 @@ def test_load_relative_ranks_reads_consolidated_positions_file(tmp_path):
         "count": pa.array([5, 40, 1], type=pa.int32()),
         "sampleCount": pa.array([30, 30, 1], type=pa.int32()),
         "contextTaxonId": pa.array(["genusX", "familyY", "genusX"]),
+        "value": pa.array([1.0, 1.0, 2.0]),
+        "rank": pa.array(["SPECIES"] * 3),
         "contextLabel": pa.array(["Genus X", "Family Y", "Genus X"]),
     }), positions_path)
     with patch.object(main_module, "GLOBAL_STATS_DIR", tmp_path):

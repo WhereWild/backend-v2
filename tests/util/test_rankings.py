@@ -5,6 +5,7 @@
 """Tests for util/rankings.py."""
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -230,6 +231,24 @@ def test_batch_sample_counts_falls_back_to_nominal_total_samples(tmp_path, monke
     assert result == {"200": 17}
 
 
+def test_batch_sample_counts_of_many_taxa_match_those_of_few(tmp_path, monkeypatch):
+    monkeypatch.setattr(rk, "GLOBAL_STATS_DIR", tmp_path)
+    rng = np.random.default_rng(0)
+    keys = np.sort(rng.integers(0, 300, 2_000)).astype(str)
+    counts = pd.array(rng.integers(0, 4, len(keys)), dtype="Int64")
+    counts[::5] = pd.NA
+    pd.DataFrame({"taxon_key": keys, "count": counts}).to_parquet(tmp_path / rk.NUMERICAL_STATS_FILE, row_group_size=7)
+    keys = np.sort(rng.integers(200, 500, 2_000)).astype(str)
+    pd.DataFrame({
+        "taxon_key": keys, "metric": rng.choice(["total_samples", "class_1"], len(keys)), "value": rng.integers(0, 9, len(keys)) * 1.0,
+    }).to_parquet(tmp_path / rk.NOMINAL_STATS_FILE, row_group_size=7)
+    asked = [str(i) for i in range(600)]
+    one_by_one = rk._batch_sample_counts(asked)
+    monkeypatch.setattr(rk, "_MANY_TAXA", 10)
+    assert rk._batch_sample_counts(asked) == one_by_one
+    assert 300 < len(one_by_one) < 600
+
+
 def test_batch_sample_counts_empty_input():
     assert rk._batch_sample_counts([]) == {}
 
@@ -319,7 +338,7 @@ def test_resolve_context_label_public_matches_private():
 
 
 # ---------------------------------------------------------------------------
-# read_rank_context_groups / rank_value_against_group
+# iter_rank_context_groups / rank_value_against_group
 # (custom-upload parent-taxon ranking -- see util.upload.
 #  compute_relative_ranks_for_upload)
 # ---------------------------------------------------------------------------
@@ -339,7 +358,7 @@ def _write_rankings_file(tmp_path, rows: list[dict]):
     }), tmp_path / rk.RANKINGS_FILE)
 
 
-def test_read_rank_context_groups_groups_by_variable_and_metric(tmp_path, monkeypatch):
+def test_iter_rank_context_groups_groups_by_variable_and_metric(tmp_path, monkeypatch):
     monkeypatch.setattr(rk, "GLOBAL_STATS_DIR", tmp_path)
     _write_rankings_file(tmp_path, [
         {"variable": "bio1", "metric": "mean", "value": 5.0, "count": 3,
@@ -357,15 +376,44 @@ def test_read_rank_context_groups_groups_by_variable_and_metric(tmp_path, monkey
          "contextTaxonId": "42", "rank": "GENUS"},
     ])
 
-    groups = rk.read_rank_context_groups("42", "SPECIES")
+    groups = dict(rk.iter_rank_context_groups("42", "SPECIES"))
 
     assert set(groups.keys()) == {("bio1", "mean"), ("bio1", "std")}
     assert list(groups[("bio1", "mean")]["value"]) == [1.0, 3.0, 5.0]
 
 
-def test_read_rank_context_groups_no_file(tmp_path, monkeypatch):
+def test_reads_of_a_sorted_file_match_plain_filters(tmp_path, monkeypatch):
+    """Groups that start, end or go on for long across row groups."""
     monkeypatch.setattr(rk, "GLOBAL_STATS_DIR", tmp_path)
-    assert rk.read_rank_context_groups("42", "SPECIES") == {}
+    rows = [
+        {"variable": variable, "metric": metric, "value": float(i), "position": i, "count": size, "taxon_key": f"t{i}",
+         "contextTaxonId": context, "rank": rank}
+        for context, size in (("1", 3), ("10", 250), ("N", 40), ("NX", 7))
+        for rank in ("GENUS", "SPECIES") for variable in ("bio1", "bio12") for metric in ("max", "mean") for i in range(size)
+    ]
+    _write_rankings_file(tmp_path, rows)
+    path = tmp_path / rk.RANKINGS_FILE
+    pq.write_table(pq.read_table(path), path, row_group_size=16)
+    for context in ("0", "1", "10", "N", "NX", "Z"):
+        expected = [r for r in rows if (r["contextTaxonId"], r["rank"]) == (context, "SPECIES")]
+        read = rk._read_rank_positions(context, "SPECIES", "bio12", "max")
+        assert [r["taxon_key"] for r in read] == [
+            r["taxon_key"] for r in expected if (r["variable"], r["metric"]) == ("bio12", "max")
+        ]
+        with monkeypatch.context() as patched:
+            read_part = rk._storage.iter_sorted_table
+            patched.setattr(rk, "_storage", SimpleNamespace(iter_sorted_table=lambda *a, **k: read_part(*a, **k, row_groups=2)))
+            groups = list(rk.iter_rank_context_groups(context, "SPECIES"))
+        assert len(groups) == (4 if expected else 0)
+        for (variable, metric), group in groups:
+            assert list(group["value"]) == [
+                r["value"] for r in expected if (r["variable"], r["metric"]) == (variable, metric)
+            ]
+
+
+def test_iter_rank_context_groups_no_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(rk, "GLOBAL_STATS_DIR", tmp_path)
+    assert dict(rk.iter_rank_context_groups("42", "SPECIES")) == {}
 
 
 def test_rank_value_against_group_inserts_in_the_middle():

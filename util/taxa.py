@@ -4,8 +4,9 @@
 
 import os
 import pickle
-from collections.abc import Iterable
-from functools import lru_cache
+import threading
+from collections.abc import Callable, Iterable
+from functools import wraps
 from pathlib import Path
 from typing import Any, TypedDict
 
@@ -60,18 +61,41 @@ def taxon_slug(value: str | None) -> str:
     return "-".join(normalized.split())
 
 
-@lru_cache(maxsize=1)
+_load_lock = threading.RLock()
+
+
+def _loaded_once(load: Callable[[], Any]) -> Callable[[], Any]:
+    """lru_cache(maxsize=1), except that callers during the first call wait for
+    its result. The catalog takes over a gigabyte: a map's dozen simultaneous
+    requests must not each load one."""
+    kept: list = []
+
+    @wraps(load)
+    def get() -> Any:
+        try:
+            return kept[0]
+        except IndexError:
+            with _load_lock:
+                if not kept:
+                    kept.append(load())
+                return kept[0]
+
+    get.cache_clear = kept.clear
+    return get
+
+
+@_loaded_once
 def _load_payload() -> dict:
     with _storage.open_input_file(CATALOG_DIR / "taxon_catalog.pkl") as f:
         return pickle.load(f)
 
 
-@lru_cache(maxsize=1)
+@_loaded_once
 def load_catalog() -> dict[str, TaxonRecord]:
     return {str(k): v for k, v in _load_payload()["catalog"].items()}
 
 
-@lru_cache(maxsize=1)
+@_loaded_once
 def load_name_index() -> dict[str, list[str]]:
     return {
         str(k): [str(key) for key in v]
@@ -79,7 +103,7 @@ def load_name_index() -> dict[str, list[str]]:
     }
 
 
-@lru_cache(maxsize=1)
+@_loaded_once
 def _slug_index() -> dict[str, str]:
     index: dict[str, list[str]] = {}
     for taxon_key, taxon in load_catalog().items():
@@ -90,13 +114,13 @@ def _slug_index() -> dict[str, str]:
     return {slug: keys[0] for slug, keys in index.items() if len(keys) == 1}
 
 
-@lru_cache(maxsize=1)
+@_loaded_once
 def _path_index() -> dict[str, str]:
     """Map taxon path → taxon_key (built once from catalog)."""
     return {taxon["path"]: key for key, taxon in load_catalog().items()}
 
 
-@lru_cache(maxsize=1)
+@_loaded_once
 def _children_index() -> dict[str, list[str]]:
     """Map taxon_key → list of direct-child taxon_keys."""
     path_to_key = _path_index()
@@ -169,7 +193,7 @@ def get_taxon_by_slug(slug: str) -> TaxonRecord | None:
     return get_taxon_by_id(key) if key else None
 
 
-@lru_cache(maxsize=1)
+@_loaded_once
 def _inat_id_index() -> dict[str, str]:
     """Map iNaturalist taxon id -> our taxon_key (first-seen wins on collision)."""
     index: dict[str, str] = {}

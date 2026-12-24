@@ -207,7 +207,10 @@ def test_one_response_is_capped_however_fine_the_detail(index, filters, monkeypa
     assert len(df) <= max(1_000, counts[-ot.DETAILS.start])
 
 
-def test_the_index_answers_like_the_file(occurrences, tmp_path, monkeypatch):
+@pytest.mark.parametrize("large_from", [10**9, 100])
+def test_the_index_answers_like_the_file(occurrences, tmp_path, monkeypatch, large_from):
+    monkeypatch.setattr(ot, "_LARGE_TAXON_ROWS", large_from)
+    monkeypatch.setattr(ot, "_BLOCK_ROWS", 3_000)
     rng = np.random.default_rng(1)
     df = occurrences.copy()
     ids = rng.integers(1, 10**9, len(df))
@@ -260,6 +263,25 @@ def test_the_index_answers_like_the_file(occurrences, tmp_path, monkeypatch):
                     got, got_counts = ot.query_tile(taxon, *tile, filters, "bio1", detail)
                 assert got_counts == want_counts
                 pd.testing.assert_frame_equal(got.astype(object).where(got.notna(), None), want.astype(object).where(want.notna(), None))
+            if tile != (0, 0, 0):
+                continue
+            for filters, bounds, max_rows in (
+                (ot.OccurrenceFilters(slices=({"variable": "bio1", "min": 5, "max": 20},)), None, 10**6),
+                (ot.OccurrenceFilters(location_col="level0Gid", location="USA", start_ts=100), (-111, 34, -109, 90), 700),
+                (ot.OccurrenceFilters(end_ts=-1), None, 700),
+            ):
+                want_sample, want_total = ot.sample_rows(taxon, {"bio1", "rcs"}, filters, bounds, max_rows)
+                want_summary = ot.summarize(taxon, filters)
+                with monkeypatch.context() as with_index:
+                    with_index.setattr(ot, "_index", lambda: opened)
+                    got_sample, got_total = ot.sample_rows(taxon, {"bio1", "rcs"}, filters, bounds, max_rows)
+                    assert ot.summarize(taxon, filters) == want_summary
+                assert got_total == want_total
+                got_sample, want_sample = (
+                    f.sort_values("catalogNumber").reset_index(drop=True).sort_index(axis=1).astype(object)
+                    for f in (got_sample, want_sample)
+                )
+                pd.testing.assert_frame_equal(got_sample.where(got_sample.notna(), None), want_sample.where(want_sample.notna(), None))
     assert sum(len(df) for df, _ in answers) > 10_000
 
 

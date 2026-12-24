@@ -145,6 +145,7 @@ def test_finalize_rankings_sorts_in_parts_and_keeps_a_finished_file(monkeypatch,
         con.execute(
             f"""COPY (SELECT 'T' || (hash(range, {i}) % 40) AS taxon_key, 'bio' || (range % 3) AS variable,
             'mean' AS metric, range::DOUBLE AS value, (hash(range, {i}, 1) % 1000)::INT AS position,
+            (range % 7 * 10 + range % 3)::INT AS count,
             'C' || (range % 7) AS contextTaxonId, 'SPECIES' AS rank FROM range(3000))
             TO '{(staging / f"level_{i}.parquet").as_posix()}' (FORMAT PARQUET)"""
         )
@@ -169,7 +170,7 @@ def test_finalize_rankings_sorts_in_parts_and_keeps_a_finished_file(monkeypatch,
     pt._finalize_rankings(staging)
     assert (tmp_path / pt.POSITION_FILE).stat().st_mtime_ns == first_written
     assert not staging.exists()
-    assert sorted(p.name for p in tmp_path.iterdir()) == sorted([pt.POSITION_FILE, pt.RANKINGS_FILE])
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted([pt.POSITION_FILE, pt.RANKINGS_FILE, pt.RANKING_OPTIONS_FILE])
 
     def written(name):
         return con.execute(f"SELECT * FROM read_parquet('{(tmp_path / name).as_posix()}')").fetchall()
@@ -178,5 +179,7 @@ def test_finalize_rankings_sorts_in_parts_and_keeps_a_finished_file(monkeypatch,
     assert sorted(positions) == sorted(rankings) == sorted(rows)
     keys = [(r[0], r[1]) for r in positions]
     assert keys == sorted(keys)
-    keys = [(r[5], r[6], r[1], r[2], r[4]) for r in rankings]
+    keys = [(r[6], r[7], r[1], r[2], r[4]) for r in rankings]
     assert keys == sorted(keys)
+    options = [(r[6], r[7], r[1], r[2], r[5]) for r in rankings]
+    assert written(pt.RANKING_OPTIONS_FILE) == sorted(set(options))

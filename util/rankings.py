@@ -27,6 +27,7 @@ from typing import NamedTuple
 import numpy as np
 import pandas as pd
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from config.config import METRICS_BY_TYPE, ValueType, load_config
@@ -64,6 +65,9 @@ CONFIG = load_config("global")
 TREE_ROOT = Path(os.environ.get("WHEREWILD_DATA_ROOT", "data")) / "taxonomy" / "tree"
 POSITION_FILE = "relative_ranks_positions.parquet"
 RANKINGS_FILE = "relative_rankings.parquet"
+# What can be ranked per (contextTaxonId, rank): each (variable, metric) in
+# RANKINGS_FILE with its count. A kingdom has half a billion rows in there.
+RANKING_OPTIONS_FILE = "relative_ranking_options.parquet"
 # Same underlying rows as POSITION_FILE (one taxon's position within one ancestor
 # context), just re-sorted by (contextTaxonId, rank, variable, metric, position)
 # instead of (taxon_key, variable) — that sort order lets a scoped ranking browse
@@ -333,6 +337,43 @@ def preload_stats_cache(layers: list[dict]) -> None:
     print(f"[rankings] stats cache ready: {len(_stats_cache):,} taxa  {n_metrics:,} metrics  [{elapsed:.1f}s]")
 
 
+# Looking up this many by key takes longer than reading the counts of all taxa
+_MANY_TAXA = 5_000
+_all_counts: tuple[tuple, dict[str, int]] | None = None
+_all_counts_lock = threading.Lock()
+
+
+def _all_sample_counts() -> dict[str, int]:
+    """_batch_sample_counts of every taxon there is, kept until the files change."""
+    global _all_counts
+    paths = [GLOBAL_STATS_DIR / NUMERICAL_STATS_FILE, GLOBAL_STATS_DIR / NOMINAL_STATS_FILE]
+    version = tuple((str(p), p.stat().st_mtime_ns) for p in paths if p.exists())
+    with _all_counts_lock:
+        if _all_counts is None or _all_counts[0] != version:
+            counts: dict[str, int] = {}
+            for path, column, metric in zip(paths, ("count", "value"), (None, "total_samples")):
+                if not path.exists():
+                    continue
+                known = frozenset(counts)
+                with pq.ParquetFile(path, read_dictionary=["taxon_key"]) as file:
+                    columns = ["taxon_key", column, *(["metric"] if metric else [])]
+                    for start in range(0, file.num_row_groups, 100):
+                        groups = range(start, min(start + 100, file.num_row_groups))
+                        table = file.read_row_groups(groups, columns=columns)
+                        keep = pc.field(column).is_valid() & (pc.field("metric") == metric if metric else pc.field(column) > 0)
+                        table = table.filter(keep).unify_dictionaries().combine_chunks()
+                        if not len(table):
+                            continue
+                        keys = table["taxon_key"].chunk(0)
+                        codes, first = np.unique(keys.indices.to_numpy(), return_index=True)
+                        values = table[column].chunk(0).to_numpy()[first].tolist()
+                        for taxon_key, value in zip(keys.dictionary.take(pa.array(codes)).to_pylist(), values):
+                            if taxon_key not in known:
+                                counts.setdefault(taxon_key, int(value))
+            _all_counts = (version, counts)
+        return _all_counts[1]
+
+
 def _batch_sample_counts(taxon_keys: list[str]) -> dict[str, int]:
     """Approximate each taxon's observation count as the first available
     per-variable 'count' from the global numerical_stats.parquet, falling
@@ -343,6 +384,9 @@ def _batch_sample_counts(taxon_keys: list[str]) -> dict[str, int]:
     consolidated straight into the global files)."""
     if not taxon_keys:
         return {}
+    if len(taxon_keys) > _MANY_TAXA and not _storage.is_remote:
+        counts = _all_sample_counts()
+        return {tk: counts[tk] for tk in taxon_keys if tk in counts}
     result: dict[str, int] = {}
     try:
         tbl = _storage.read_table(
@@ -735,19 +779,24 @@ def _read_rank_positions(context_id: str, rank: str, variable: str, metric: str)
     if not path.exists():
         return []
     try:
-        tbl = _storage.read_table(
+        tbl = _storage.read_sorted_table(
             path,
             columns=["taxon_key", "value", "position", "count", "sampleCount"],
-            filters=[
-                ("contextTaxonId", "=", context_id),
-                ("rank", "=", rank),
-                ("variable", "=", variable),
-                ("metric", "=", metric),
-            ],
+            equal={"contextTaxonId": context_id, "rank": rank, "variable": variable, "metric": metric},
         )
         return tbl.to_pylist()
     except Exception:
         return []
+
+
+def read_ranking_options(context_id: str, rank: str) -> dict[tuple[str, str], int]:
+    """{(variable, metric): how many taxa it ranks} within a context."""
+    table = _storage.read_table(
+        GLOBAL_STATS_DIR / RANKING_OPTIONS_FILE,
+        columns=["variable", "metric", "count"],
+        filters=[("contextTaxonId", "=", context_id), ("rank", "=", rank)],
+    )
+    return {(variable, metric): count for variable, metric, count in zip(*(c.to_pylist() for c in table.columns))}
 
 
 def resolve_context_label(taxon: TaxonRecord) -> str:
@@ -759,38 +808,29 @@ def resolve_context_label(taxon: TaxonRecord) -> str:
     return _resolve_context_label(taxon)
 
 
-def read_rank_context_groups(
-    context_id: str, rank: str,
-) -> dict[tuple[str, str], pd.DataFrame]:
-    """One filtered read of EVERY (variable, metric) group ranked under this
-    (context_id, rank) pair at once, keyed by (variable, metric) -> that
-    group's existing member rows sorted ascending by value.
+def iter_rank_context_groups(context_id: str, rank: str) -> Iterator[tuple[tuple[str, str], pd.DataFrame]]:
+    """Every ((variable, metric), its member rows ascending by value) ranked
+    under this (context_id, rank) pair, for util.upload's parent-taxon ranking.
 
-    Pruned to the matching row group(s) via the same physical
-    (contextTaxonId, rank, variable, metric, position) sort _read_rank_positions
-    relies on, but withOUT a variable/metric filter -- a single ancestor
-    context can have dozens of rankable variables, and reading them all in
-    one predicate-pushed pass is far cheaper than one filtered read per
-    metric (see util.upload's parent-taxon ranking option, which needs
-    every metric a custom upload has data for, not just one)."""
+    One pass over the pair's stretch of the file is far cheaper than a filtered
+    read per metric. One group at a time, because a kingdom's species have half
+    a billion rows."""
     path = GLOBAL_STATS_DIR / RANKINGS_FILE
     if not path.exists():
-        return {}
-    try:
-        tbl = _storage.read_table(
-            path,
-            columns=["variable", "metric", "value", "count"],
-            filters=[("contextTaxonId", "=", context_id), ("rank", "=", rank)],
-        )
-    except Exception:
-        return {}
-    if tbl.num_rows == 0:
-        return {}
-    df = tbl.to_pandas()
-    groups: dict[tuple[str, str], pd.DataFrame] = {}
-    for key, group in df.groupby(["variable", "metric"], sort=False):
-        groups[key] = group.sort_values("value", kind="stable").reset_index(drop=True)
-    return groups
+        return
+    parts: dict[tuple[str, str], list[pd.DataFrame]] = {}
+
+    def finished(keys: list[tuple[str, str]]) -> Iterator[tuple[tuple[str, str], pd.DataFrame]]:
+        for key in keys:
+            yield key, pd.concat(parts.pop(key)).sort_values("value", kind="stable").reset_index(drop=True)
+
+    for table in _storage.iter_sorted_table(
+        path, columns=["variable", "metric", "value", "count"], equal={"contextTaxonId": context_id, "rank": rank},
+    ):
+        for key, group in table.to_pandas().groupby(["variable", "metric"], sort=False):
+            parts.setdefault(key, []).append(group)
+        yield from finished(list(parts)[:-1])  # the last one can go on in the next part
+    yield from finished(list(parts))
 
 
 def rank_value_against_group(value: float, group: pd.DataFrame) -> dict:

@@ -57,8 +57,8 @@ from util.rankings import (
     NOMINAL_SKIP_RANK_METRICS,
     ORDINAL_SKIP_RANK_METRICS,
     POSITION_FILE,
+    iter_rank_context_groups,
     rank_value_against_group,
-    read_rank_context_groups,
     resolve_context_label,
 )
 from util.stats import (
@@ -320,7 +320,7 @@ def build_description_profile_for_df(work_dir: Path, df: pd.DataFrame) -> dict:
 # a parent taxon in the upload UI, this treats the upload's own computed
 # stats as if they belonged to a new SPECIES-level child of that taxon, and
 # ranks them against that parent's real, already-precomputed sibling index
-# (util.rankings.read_rank_context_groups) via a cheap binary search per
+# (util.rankings.iter_rank_context_groups) via a cheap binary search per
 # metric -- no full tree rebuild, and nothing is written back to the real
 # index, so this is purely additive/read-only from the tree's perspective.
 # ---------------------------------------------------------------------------
@@ -489,19 +489,17 @@ def compute_relative_ranks_for_upload(
     for context_taxon in (selected, *get_ancestors(selected)):
         context_id = str(context_taxon["taxon_key"])
         context_label = resolve_context_label(context_taxon)
-        groups = read_rank_context_groups(context_id, _CONFIG.species_rank)
-        if not groups:
-            continue
-        for (variable, metric), (value, sample_count) in own_values.items():
-            group = groups.get((variable, metric))
-            if group is None or group.empty:
+        ranked = {
+            key: rank_value_against_group(own_values[key][0], group)
+            for key, group in iter_rank_context_groups(context_id, _CONFIG.species_rank) if key in own_values
+        }
+        for (variable, metric), (_, sample_count) in own_values.items():
+            if (variable, metric) not in ranked:
                 continue
-            ranked = rank_value_against_group(value, group)
             rows.append({
                 "variable": variable,
                 "metric": metric,
-                "position": ranked["position"],
-                "count": ranked["count"],
+                **ranked[variable, metric],
                 "sampleCount": sample_count,
                 "contextLabel": context_label,
             })

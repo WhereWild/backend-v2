@@ -2,6 +2,8 @@
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
+import time
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 import pytest
@@ -382,3 +384,21 @@ def test_get_ancestors_genus_returns_root_only(tree_catalog):
 def test_get_ancestors_root_returns_empty(tree_catalog):
     root = _TREE_CATALOG["1"]
     assert taxa.get_ancestors(root) == []
+
+
+def test_simultaneous_first_calls_load_once():
+    loads = []
+
+    @taxa._loaded_once
+    def load():
+        loads.append(1)
+        time.sleep(0.05)
+        return {}
+
+    with ThreadPoolExecutor(8) as pool:
+        results = list(pool.map(lambda _: load(), range(8)))
+    assert len(loads) == 1
+    assert all(r is results[0] for r in results)
+    load.cache_clear()
+    load()
+    assert len(loads) == 2

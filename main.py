@@ -38,7 +38,7 @@ import util.rankings as rankings
 from config.config import load_config
 from scripts.build_tree import _is_usable_license, _normalize_license_url
 from util import citations, descriptions, download, gis, occurrence_tiles, taxa, tiles, units, upload
-from util.rankings import POSITION_FILE, RANKINGS_FILE
+from util.rankings import POSITION_FILE
 from util.stats import (
     CATALOG_NUMBER_INDEX_FILE,
     CIRCULAR_STATS_FILE,
@@ -489,6 +489,8 @@ async def _cleanup_old_jobs() -> None:
 async def _lifespan(app: FastAPI):
     psutil.cpu_percent(interval=None)  # prime the delta tracker — see _status_server
     asyncio.create_task(run_in_threadpool(occurrence_tiles.preload))
+    if (taxa.CATALOG_DIR / "taxon_catalog.pkl").exists():
+        asyncio.create_task(run_in_threadpool(taxa.load_catalog))
     asyncio.create_task(_upload_consumer())
     asyncio.create_task(_cleanup_old_jobs())
     yield
@@ -1547,6 +1549,8 @@ def _cached_get_taxon(taxon_id: str, unit_system: str | None, data_version: str)
         # Whether the map can show this taxon through /occurrences/tiles even
         # though the whole-taxon /occurrences endpoint rejects it.
         "occurrence_tiles": occurrence_tiles.is_available(),
+        # Flowers and fruits: only plants are annotated with these
+        "has_phenology": str([taxon, *taxa.get_ancestors(taxon)][-1]["taxon_key"]) == "P",
     }
 
 
@@ -1764,9 +1768,10 @@ def _load_relative_ranks(
     if not positions_file.exists():
         return []
     try:
-        rows = _storage.read_table(
+        rows = _storage.read_sorted_table(
             positions_file,
-            filters=[("taxon_key", "=", taxon_key), ("variable", "=", variable_id)],
+            columns=["metric", "value", "position", "count", "sampleCount", "contextTaxonId", "rank", "contextLabel"],
+            equal={"taxon_key": taxon_key, "variable": variable_id},
         ).to_pylist()
     except Exception:
         return []
@@ -3172,22 +3177,7 @@ def _cached_list_taxa_ranking_options(within_taxon: str, descendant_rank: str, d
     rank_key = "SUBSPECIES" if norm_rank in _CONFIG.subspecies_equivalents else norm_rank
 
     try:
-        rows = _storage.read_table(
-            GLOBAL_STATS_DIR / RANKINGS_FILE,
-            columns=["variable", "metric", "count"],
-            filters=[
-                ("contextTaxonId", "=", str(resolved["taxon_key"])),
-                ("rank", "=", rank_key),
-            ],
-        ).to_pandas()
-        # `count` is the same for every row in a (variable, metric) group (the
-        # sort's full eligible population, computed once at build time — see
-        # util/rankings.py::_write_rank_positions) — group just to get one
-        # (variable, metric) -> count entry per option.
-        column_counts = {
-            (variable, metric): int(count)
-            for variable, metric, count in rows.groupby(["variable", "metric"], as_index=False)["count"].max().itertuples(index=False)
-        }
+        column_counts = rankings.read_ranking_options(str(resolved["taxon_key"]), rank_key)
     except Exception:
         return {"ancestor_taxon_id": resolved["taxon_key"], "rank": norm_rank, "options": []}
 

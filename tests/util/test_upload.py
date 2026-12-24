@@ -936,7 +936,7 @@ def test_compute_relative_ranks_for_upload_writes_position_file(tmp_path):
 
     with patch("util.upload.get_taxon_by_id", return_value=ancestor), \
          patch("util.upload.get_ancestors", return_value=[]), \
-         patch("util.upload.read_rank_context_groups", return_value={("bio1", "mean"): group}):
+         patch("util.upload.iter_rank_context_groups", return_value=[(("bio1", "mean"), group)]):
         result = up.compute_relative_ranks_for_upload(tmp_path, _RATIO_LAYER_META, "42")
 
     assert result == [{
@@ -973,8 +973,8 @@ def test_compute_relative_ranks_for_upload_ranks_against_every_ancestor_up_the_t
     with patch("util.upload.get_taxon_by_id", return_value=genus), \
          patch("util.upload.get_ancestors", return_value=[family, order]), \
          patch(
-             "util.upload.read_rank_context_groups",
-             side_effect=lambda context_id, _rank: groups_by_context[context_id],
+             "util.upload.iter_rank_context_groups",
+             side_effect=lambda context_id, _rank: groups_by_context[context_id].items(),
          ):
         result = up.compute_relative_ranks_for_upload(tmp_path, _RATIO_LAYER_META, "42")
 
@@ -1005,7 +1005,7 @@ def test_compute_relative_ranks_for_upload_ranks_nominal_class_metric(tmp_path):
 
     with patch("util.upload.get_taxon_by_id", return_value=ancestor), \
          patch("util.upload.get_ancestors", return_value=[]), \
-         patch("util.upload.read_rank_context_groups", return_value={("kg2", "class_5"): group}):
+         patch("util.upload.iter_rank_context_groups", return_value=[(("kg2", "class_5"), group)]):
         result = up.compute_relative_ranks_for_upload(tmp_path, _NOMINAL_LAYER_META, "42")
 
     assert result == [{
@@ -1032,7 +1032,7 @@ def test_compute_relative_ranks_for_upload_skips_metrics_with_no_sibling_group(t
 
     with patch("util.upload.get_taxon_by_id", return_value=ancestor), \
          patch("util.upload.get_ancestors", return_value=[]), \
-         patch("util.upload.read_rank_context_groups", return_value={("bio1", "mean"): group}):
+         patch("util.upload.iter_rank_context_groups", return_value=[(("bio1", "mean"), group)]):
         result = up.compute_relative_ranks_for_upload(tmp_path, _RATIO_LAYER_META, "42")
 
     assert len(result) == 1
@@ -1049,7 +1049,7 @@ def test_compute_relative_ranks_for_upload_returns_none_when_ancestor_has_no_gro
     ancestor = {"taxon_key": "42", "scientific_name": "Testaceae"}
     with patch("util.upload.get_taxon_by_id", return_value=ancestor), \
          patch("util.upload.get_ancestors", return_value=[]), \
-         patch("util.upload.read_rank_context_groups", return_value={}):
+         patch("util.upload.iter_rank_context_groups", return_value=[]):
         result = up.compute_relative_ranks_for_upload(tmp_path, _RATIO_LAYER_META, "42")
 
     assert result is None

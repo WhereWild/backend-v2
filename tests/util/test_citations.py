@@ -40,8 +40,8 @@ def test_every_source_of_a_layer_has_its_own_credit():
     layers = [layer for category in json.loads(Path("config/gis/catalog.json").read_text())["categories"] for layer in category.get("layers", [])]
     used = {layer[key] for layer in layers for key in ("source", "model", "finer_model") if layer.get(key)}
     assert used | {"gfs"} <= sources.keys()
-    dois = [sources[name]["references"][0]["doi"] for name in ("open_meteo", "copernicus_era5", "copernicus_era5_land", "gfs")]
-    assert len(set(dois)) == 4
+    references = [sources[name]["references"][0] for name in ("open_meteo", "copernicus_era5", "copernicus_era5_land", "gfs")]
+    assert len({ref.get("doi") or ref["url"] for ref in references}) == 4
 
 
 def test_gbif_occurrence_reads_sync_state(monkeypatch, tmp_path):

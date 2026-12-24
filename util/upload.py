@@ -19,7 +19,6 @@ import io
 import json
 import logging
 import math
-import os
 import re
 import shutil
 import tempfile
@@ -68,11 +67,9 @@ from util.taxa import get_ancestors, get_taxon_by_id
 from util.temporal import (
     SeriesReader,
     TemporalLayer,
-    build_chunk_index,
     fetch_file,
     layer_indices,
     layer_parts,
-    layer_variables,
     load_temporal_layers,
     locate,
     plan_files,
@@ -844,33 +841,7 @@ def _apply_temporal_updates(
     return result
 
 
-# Blocks of weather files an upload may read per weather variable. This many take
-# about half a minute in all. A year back is 18 files per place, so an upload with
-# more places than that allows gets the shorter windows only.
-_UPLOAD_MAX_REQUESTS = int(os.environ.get("UPLOAD_MAX_WEATHER_REQUESTS", "6000"))
-_UPLOAD_MIN_WINDOW_H = 168
 _UPLOAD_FILES_AT_ONCE = 4
-
-
-def _affordable_windows(occ_table: pa.Table, layer: TemporalLayer) -> list[int]:
-    """The layer's windows that this many observations can have."""
-    windows = sorted(layer.windows)
-    variable = layer_variables(layer)[0]
-    parts = [
-        ({variable: index}, locate(occ_table, part, index.resolution))
-        for part in layer_parts(layer) for index in [build_chunk_index(part.model, variable)]
-    ]
-    while len(windows) > 1 and windows[-1] > _UPLOAD_MIN_WINDOW_H:
-        needs = [
-            need for indices, obs in parts
-            for need in plan_files(indices, [(
-                obs, split_units(obs, max(window_steps(indices[variable].resolution, tuple(windows)).values())),
-            )])
-        ]
-        if sum(len(need.blocks) for need in needs) <= _UPLOAD_MAX_REQUESTS:
-            break
-        windows.pop()
-    return windows
 
 
 def _process_one_layer(
@@ -926,12 +897,6 @@ def enrich_with_temporal(df: pd.DataFrame) -> pd.DataFrame:
     if occ_table.num_rows == 0:
         return df
 
-    try:
-        windows = _affordable_windows(occ_table, active_layers[0])
-    except Exception:
-        logger.exception("upload: no weather index")
-        return df
-
     all_updates: dict[str, dict[str, list[tuple[np.ndarray, np.ndarray]]]] = {}
 
     def _collect(futures: dict) -> None:
@@ -950,7 +915,7 @@ def enrich_with_temporal(df: pd.DataFrame) -> pd.DataFrame:
     with tempfile.TemporaryDirectory(prefix="upload_weather_") as cache_dir:
         for layers in (base_layers, composite_layers):
             with ThreadPoolExecutor(max_workers=_UPLOAD_TEMPORAL_WORKERS) as pool:
-                _collect({pool.submit(_process_one_layer, layer, occ_table, cache_dir, windows): layer for layer in layers})
+                _collect({pool.submit(_process_one_layer, layer, occ_table, cache_dir): layer for layer in layers})
 
     return _apply_temporal_updates(df, all_updates)
 

@@ -1292,7 +1292,7 @@ def weather_files(monkeypatch):
             self.value = 5.0 if "wind_u_component_10m" in name else 0.0
 
         def __getitem__(self, key):
-            return np.full(np.empty((1440, 500), dtype=bool)[key[1:]].shape, self.value, dtype=np.float32)
+            return np.full(np.empty((3600, 500), dtype=bool)[key[1:]].shape, self.value, dtype=np.float32)
 
     fetched, folders = {}, set()
 
@@ -1305,7 +1305,6 @@ def weather_files(monkeypatch):
     ranges = [tu.ChunkRange(n, n * 500 * 3600.0, (n * 500 + 499) * 3600.0, 500, "chunk") for n in range(40)]
     index = tu.ChunkIndex(ranges[-1].end, 3600.0, ranges)
     monkeypatch.setattr(tu, "build_chunk_index", lambda *a, **kw: index)
-    monkeypatch.setattr(up, "build_chunk_index", lambda *a, **kw: index)
     monkeypatch.setattr(tu, "fetch_blocks", fetch)
     monkeypatch.setattr(tu, "open_blocks", lambda name, cache_dir: (File(name), fetched[name]))
     return folders
@@ -1334,12 +1333,13 @@ def test_uploads_get_wind(weather_files, tmp_path):
                 assert np.concatenate([values for _, values in pairs]).tolist() == pytest.approx([want] * 2)
 
 
-def test_uploads_of_many_places_go_without_the_longest_windows(weather_files, monkeypatch):
-    monkeypatch.setattr(up, "_UPLOAD_MAX_REQUESTS", 400)
-    layer = next(lyr for lyr in up.load_temporal_layers(up._CATALOG_PATH) if lyr.id == "precipitation")
-    assert up._affordable_windows(_places(2), layer)[-1] == 8760
-    assert 168 <= up._affordable_windows(_places(100), layer)[-1] < 8760
-    assert up._affordable_windows(_places(480), layer)[-1] == 168
+def test_uploads_of_many_places_get_every_window(weather_files):
+    n = 480
+    df = up.enrich_with_temporal(pd.DataFrame({
+        "decimalLatitude": np.linspace(-60, 60, n), "decimalLongitude": 10.0, "eventTimestamp": 19_000 * 3600.0}))
+    for layer in up.load_temporal_layers(up._CATALOG_PATH):
+        for window in layer.windows:
+            assert df[f"{layer.id}_{layer.agg}_{window}h"].notna().all()
 
 
 # ---------------------------------------------------------------------------

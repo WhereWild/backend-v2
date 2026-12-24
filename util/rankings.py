@@ -19,6 +19,7 @@ import csv
 import math
 import os
 import threading
+from collections.abc import Iterable, Iterator
 from functools import lru_cache
 from pathlib import Path
 from typing import NamedTuple
@@ -61,7 +62,6 @@ def _build_rankings_mask() -> None:
 CONFIG = load_config("global")
 
 TREE_ROOT = Path(os.environ.get("WHEREWILD_DATA_ROOT", "data")) / "taxonomy" / "tree"
-_CACHE_FILE = TREE_ROOT.parent / "stats_cache.pkl.gz"
 POSITION_FILE = "relative_ranks_positions.parquet"
 RANKINGS_FILE = "relative_rankings.parquet"
 # Same underlying rows as POSITION_FILE (one taxon's position within one ancestor
@@ -169,182 +169,105 @@ def _metrics_for_vtype(layer: dict, vtype: ValueType) -> tuple[str, ...]:
             return ()
 
 
-def _wide_seen_and_counts(
-    path: Path, kind: str, ids: set[str],
-) -> tuple[set[str], pd.Series | None]:
-    """Cheap structural pass over a wide-format stats file (numerical or
-    circular): which taxa have >=1 row for a variable in `ids`, and —
-    numerical only — each taxon's sample count from the `count` column.
-
-    Reads only taxon_key/variable/(count) via Arrow column selection, never
-    the metric-value columns — those are the bulk of numerical_stats.parquet
-    (~1.8GB on disk for the real catalog) and aren't needed for this pass.
-    """
-    if not path.exists():
-        return set(), None
-    tbl = pq.read_table(path)
-    col_names = set(tbl.schema.names)
-    if "taxon_key" not in col_names or "variable" not in col_names:
-        return set(), None
-    select_cols = ["taxon_key", "variable"]
-    has_count = kind == "numerical" and "count" in col_names
-    if has_count:
-        select_cols.append("count")
-    df = tbl.select(select_cols).to_pandas()
-    df = df[df["variable"].isin(ids)]
-    if df.empty:
-        return set(), None
-    seen = set(df["taxon_key"].unique())
-    sample_counts = None
-    if has_count:
-        cnt = df.loc[df["count"].fillna(0) > 0, ["taxon_key", "count"]]
-        if not cnt.empty:
-            sample_counts = cnt.groupby("taxon_key")["count"].first().astype("int64")
-    return seen, sample_counts
+# Row groups of a stats file read at a time (of 50,000 rows each)
+_ROW_GROUPS_AT_ONCE = 16
 
 
-def _wide_fill(
-    values: np.ndarray, taxon_pos: pd.Series, metric_pos: pd.Series,
-    path: Path, kind: str, ids: set[str], metrics_by_var: dict[str, tuple[str, ...]] | None,
-    circ_metrics: tuple[str, ...] = (),
-) -> None:
-    """Fill `values` (shape n_taxa x n_metrics) from a wide-format stats
-    file, one metric COLUMN at a time via vectorized numpy/pandas ops.
-
-    Deliberately does *not* reshape the file into a taxon*metric "long"
-    table (melt): that reshape multiplies row count by metric count, and on
-    the real numerical_stats.parquet (~1.8GB, many metric columns) that
-    intermediate ended up *larger* than the old per-row Python-dict
-    accumulation it was meant to replace — confirmed by an actual rebuild
-    OOMing faster than before. Filling column-by-column keeps every
-    intermediate proportional to the file's own row count, never multiplied
-    by metric count, and only pulls in the metric columns this call needs
-    (via Arrow column selection) rather than the whole table.
-    """
+def _stats_batches(path: Path, columns: Iterable[str]) -> Iterator[dict[str, tuple[np.ndarray, list[str]] | np.ndarray]]:
+    """The given columns of a stats file, a stretch of rows at a time: names as
+    (codes, words), numbers as floats. The files have ~100M rows with all
+    kingdoms, so they are never held as a whole, let alone as strings."""
     if not path.exists():
         return
-    tbl = pq.read_table(path)
-    col_names = set(tbl.schema.names)
-    if "taxon_key" not in col_names:
+    names = ("taxon_key", "variable", "metric")
+    file = pq.ParquetFile(path, read_dictionary=[c for c in names if c in pq.read_schema(path).names])
+    present = [c for c in columns if c in file.schema_arrow.names]
+    if "taxon_key" not in present:
         return
-
-    if kind == "numerical":
-        needed_metrics: set[str] = set()
-        for var, metrics in (metrics_by_var or {}).items():
-            if var in ids:
-                needed_metrics.update(metrics)
-        metric_cols = [m for m in needed_metrics if m in col_names]
-    else:
-        metric_cols = [m for m in circ_metrics if m in col_names]
-    if not metric_cols:
-        return
-
-    df = tbl.select(["taxon_key", "variable", *metric_cols]).to_pandas()
-    df = df[df["variable"].isin(ids)]
-    if df.empty:
-        return
-    variable_codes, variables = pd.factorize(df["variable"].astype(str))
-    row_pos_all = taxon_pos.reindex(df["taxon_key"]).to_numpy()
-
-    for m in metric_cols:
-        col_vals = pd.to_numeric(df[m], errors="coerce").to_numpy()
-        finite = np.isfinite(col_vals)
-        if not finite.any():
-            continue
-        # The metric's column in values for each variable, -1 where it doesn't
-        # apply (RATIO and INTERVAL variables can have different metrics).
-        # Looked up per variable: building a key per row took minutes at 26M rows.
-        columns = np.array([
-            metric_pos.get(f"{v}::{m}", -1)
-            if kind != "numerical" or m in (metrics_by_var or {}).get(v, ()) else -1
-            for v in variables
-        ], dtype=np.int64)[variable_codes]
-        valid = finite & (columns >= 0)
-        values[row_pos_all[valid], columns[valid]] = col_vals[valid]
+    groups = range(file.metadata.num_row_groups)
+    for first in range(0, len(groups), _ROW_GROUPS_AT_ONCE):
+        table = file.read_row_groups(groups[first:first + _ROW_GROUPS_AT_ONCE], present).unify_dictionaries()
+        batch = {}
+        for name in present:
+            column = table.column(name).combine_chunks()
+            if name in names:
+                batch[name] = (column.indices.to_numpy(), [str(w) for w in column.dictionary.to_pylist()])
+            else:
+                batch[name] = column.cast(pa.float64()).to_numpy(zero_copy_only=False)
+        yield batch
 
 
-def _tall_seen_counts_and_vocab(
-    path: Path, ids: set[str], metrics: set[str],
-) -> tuple[set[str], pd.Series | None, set[str]]:
-    """Structural + sample-count pass over a tall-format stats file
-    (nominal/ordinal). Unlike the wide-format files, these are already
-    one-value-per-row and much smaller in practice (tens of MB vs
-    numerical's ~1.8GB), so reading variable+metric+value together here is
-    fine — no separate cheap/heavy split needed, and no melt is involved
-    since the file is already in long form."""
-    if not path.exists():
-        return set(), None, set()
-    tbl = pq.read_table(path)
-    if "taxon_key" not in tbl.schema.names:
-        return set(), None, set()
-    df = tbl.to_pandas()
-    variable = df["variable"].astype(str)
-    metric = df["metric"].astype(str)
-    mask = variable.isin(ids) & (metric.isin(metrics) | metric.str.startswith("class_"))
-    df = df.loc[mask]
-    if df.empty:
-        return set(), None, set()
-    variable = variable.loc[mask]
-    metric = metric.loc[mask]
-    seen = set(df["taxon_key"].unique())
-    vocab = set((variable + "::" + metric).unique())
-
-    # First non-zero total_samples row per taxon, in file row order — same
-    # "only set once" semantics as the old entry["__sample_count__"] == 0 guard.
-    sample_counts = None
-    ts_mask = (metric == "total_samples").to_numpy()
-    if ts_mask.any():
-        ts_val = pd.to_numeric(df.loc[ts_mask, "value"], errors="coerce").fillna(0)
-        nonzero = ts_val > 0
-        if nonzero.any():
-            sample_counts = (
-                pd.Series(ts_val[nonzero].to_numpy(), index=df.loc[ts_mask, "taxon_key"].to_numpy()[nonzero.to_numpy()])
-                .groupby(level=0).first().astype("int64")
-            )
-    return seen, sample_counts, vocab
+def _metric_rows(batch: dict, ids: set[str], metrics: set[str]) -> tuple[np.ndarray, np.ndarray, list[str]]:
+    """Which rows of a tall file are rankable, and per row the code of its
+    "variable::metric" in the returned list."""
+    (variable, variables), (metric, all_metrics) = batch["variable"], batch["metric"]
+    known = np.array([v in ids for v in variables], dtype=bool)[variable]
+    known &= np.array([m in metrics or m.startswith("class_") for m in all_metrics], dtype=bool)[metric]
+    found, codes = np.unique(variable.astype(np.int64) * len(all_metrics) + metric, return_inverse=True)
+    names = [f"{variables[v]}::{all_metrics[m]}" for v, m in (divmod(c, len(all_metrics)) for c in found.tolist())]
+    return known, codes, names
 
 
-def _tall_fill(values: np.ndarray, taxon_pos: pd.Series, metric_pos: pd.Series,
-               path: Path, ids: set[str], metrics: set[str]) -> None:
-    """Fill `values` from a tall-format stats file. No melt needed (already
-    long-form); see _tall_seen_counts_and_vocab for why a single full read
-    is fine for these smaller files."""
-    if not path.exists():
-        return
-    tbl = pq.read_table(path)
-    if "taxon_key" not in tbl.schema.names:
-        return
-    df = tbl.to_pandas()
-    variable = df["variable"].astype(str)
-    metric = df["metric"].astype(str)
-    mask = variable.isin(ids) & (metric.isin(metrics) | metric.str.startswith("class_"))
-    df = df.loc[mask]
-    if df.empty:
-        return
-    variable = variable.loc[mask]
-    metric = metric.loc[mask]
-    value = pd.to_numeric(df["value"], errors="coerce")
-    finite = np.isfinite(value)
-    if not finite.any():
-        return
-    metric_key = (variable[finite] + "::" + metric[finite]).to_numpy()
-    r = taxon_pos.reindex(df.loc[finite, "taxon_key"]).to_numpy()
-    c = metric_pos.reindex(metric_key).to_numpy()
-    valid = ~np.isnan(c)
-    if not valid.any():
-        return
-    values[r[valid], c[valid].astype(np.int64)] = value[finite].to_numpy(dtype=np.float32)[valid]
+def _scan_stats(path: Path, ids: set[str], tall_metrics: set[str] | None = None) -> tuple[dict[str, int], set[str]]:
+    """({taxon with a row of these variables: its sample count, 0 if unknown},
+    vocabulary). A tall file (nominal, ordinal) has a row per metric, and only
+    that tells which there are; a wide one has a column per metric. The sample
+    count is the first above zero in file order."""
+    counts: dict[str, int] = {}
+    vocab: set[str] = set()
+    for batch in _stats_batches(path, ("taxon_key", "variable", *(("metric", "value") if tall_metrics else ("count",)))):
+        taxon, taxa = batch["taxon_key"]
+        if tall_metrics:
+            known, codes, names = _metric_rows(batch, ids, tall_metrics)
+            vocab.update(names[c] for c in np.unique(codes[known]).tolist())
+            is_total = np.array([m == "total_samples" for m in batch["metric"][1]], dtype=bool)[batch["metric"][0]]
+            count = np.where(is_total, batch["value"], 0.0)
+        else:
+            variable, variables = batch["variable"]
+            known = np.array([v in ids for v in variables], dtype=bool)[variable]
+            count = batch.get("count", np.zeros(len(taxon)))
+        for t in np.unique(taxon[known]).tolist():
+            counts.setdefault(taxa[t], 0)
+        rows = np.flatnonzero(known & (count > 0))
+        seen, first = np.unique(taxon[rows], return_index=True)
+        for t, n in zip(seen.tolist(), count[rows[first]].tolist()):
+            counts[taxa[t]] = counts[taxa[t]] or int(n)
+    return counts, vocab
+
+
+def _fill_wide(values: np.ndarray, taxon_row: dict[str, int], path: Path, metrics_by_var: dict[str, tuple[str, ...]]) -> None:
+    """Fill `values` (taxa x _metric_vocab) from a file with a column per metric."""
+    metrics = sorted({m for of_var in metrics_by_var.values() for m in of_var})
+    for batch in _stats_batches(path, ("taxon_key", "variable", *metrics)):
+        (taxon, taxa), (variable, variables) = batch["taxon_key"], batch["variable"]
+        rows = np.array([taxon_row.get(t, -1) for t in taxa], dtype=np.int64)[taxon]
+        for m in metrics:
+            if m not in batch:
+                continue
+            # RATIO and INTERVAL variables can have different metrics
+            columns = np.array([
+                _metric_to_idx.get(f"{v}::{m}", -1) if m in metrics_by_var.get(v, ()) else -1 for v in variables
+            ], dtype=np.int64)[variable]
+            valid = np.isfinite(batch[m]) & (columns >= 0)
+            values[rows[valid], columns[valid]] = batch[m][valid]
+
+
+def _fill_tall(values: np.ndarray, taxon_row: dict[str, int], path: Path, ids: set[str], metrics: set[str]) -> None:
+    """Fill `values` from a file with a row per metric."""
+    for batch in _stats_batches(path, ("taxon_key", "variable", "metric", "value")):
+        taxon, taxa = batch["taxon_key"]
+        known, codes, names = _metric_rows(batch, ids, metrics)
+        valid = known & np.isfinite(batch["value"])
+        rows = np.array([taxon_row.get(t, -1) for t in taxa], dtype=np.int64)[taxon[valid]]
+        columns = np.array([_metric_to_idx.get(name, -1) for name in names], dtype=np.int64)[codes[valid]]
+        values[rows, columns] = batch["value"][valid]
 
 
 def preload_stats_cache(layers: list[dict]) -> None:
-    """Read the (already-consolidated) global stats files once and populate
-    the module-level cache.
+    """Read the global stats files and populate the module-level cache.
 
     Call this before the rankings pass so every lookup is an O(1) dict access
-    instead of a disk read. Since scripts/process_tree.py::run_stats() now
-    streams stats straight into one sorted global file per type instead of
-    thousands of per-taxon files, this is four bulk column reads instead of
-    a thread pool scanning one file per taxon.
+    instead of a disk read.
     """
     import time as _time
 
@@ -371,28 +294,6 @@ def preload_stats_cache(layers: list[dict]) -> None:
             circular_ids.add(lid)
     circ_metrics = METRICS_BY_TYPE[ValueType.CIRCULAR]
 
-    import gzip as _gzip
-    import pickle as _pickle
-
-    # Fast path: load from disk cache if it exists
-    if _CACHE_FILE.exists():
-        print(f"[rankings] loading stats cache from disk ({_CACHE_FILE.name})...")
-        t0 = _time.monotonic()
-        try:
-            with _gzip.open(_CACHE_FILE, "rb") as f:
-                saved = _pickle.load(f)
-            _metric_vocab[:] = saved["vocab"]
-            _metric_to_idx.update({k: i for i, k in enumerate(_metric_vocab)})
-            _stats_cache.update(saved["cache"])
-            _build_rankings_mask()
-            print(f"[rankings] cache loaded from disk: {len(_stats_cache):,} taxa  [{_time.monotonic()-t0:.1f}s]")
-            return
-        except Exception as e:
-            print(f"[rankings] disk cache load failed ({e}), rebuilding...")
-            _stats_cache.clear()
-            _metric_vocab.clear()
-            _metric_to_idx.clear()
-
     t0 = _time.monotonic()
     print("[rankings] preloading stats cache from global stats files...")
     numerical_path = GLOBAL_STATS_DIR / NUMERICAL_STATS_FILE
@@ -400,73 +301,36 @@ def preload_stats_cache(layers: list[dict]) -> None:
     ordinal_path = GLOBAL_STATS_DIR / ORDINAL_STATS_FILE
     circular_path = GLOBAL_STATS_DIR / CIRCULAR_STATS_FILE
 
-    # Pass 1 (cheap): seen-taxa + sample counts via lightweight column
-    # selections — never touches the wide files' metric-value columns, the
-    # bulk of their size. Numerical/circular vocab is config-driven (every
-    # variable::metric the layer catalog says is possible for that value
-    # type), not data-driven, so it costs nothing to compute; nominal/
-    # ordinal vocab still needs the (cheap, small-file) "class_N" scan since
-    # those labels are data-dependent.
-    seen_num, sc_num = _wide_seen_and_counts(numerical_path, "numerical", ratio_interval_ids)
-    seen_circ, _ = _wide_seen_and_counts(circular_path, "circular", circular_ids)
-    seen_nom, sc_nom, vocab_nom = _tall_seen_counts_and_vocab(nominal_path, nominal_ids, nominal_metrics)
-    seen_ord, sc_ord, vocab_ord = _tall_seen_counts_and_vocab(ordinal_path, ordinal_ids, ordinal_metrics)
+    # First which taxa and metrics there are, then the values.
+    numerical, _ = _scan_stats(numerical_path, ratio_interval_ids)
+    circular, _ = _scan_stats(circular_path, circular_ids)
+    nominal, vocab_nom = _scan_stats(nominal_path, nominal_ids, nominal_metrics)
+    ordinal, vocab_ord = _scan_stats(ordinal_path, ordinal_ids, ordinal_metrics)
 
     vocab_num = {f"{v}::{m}" for v, metrics in layer_metrics.items() for m in metrics}
     vocab_circ = {f"{v}::{m}" for v in circular_ids for m in circ_metrics}
     _metric_vocab[:] = sorted(vocab_num | vocab_circ | vocab_nom | vocab_ord)
+    _metric_to_idx.clear()
     _metric_to_idx.update({k: i for i, k in enumerate(_metric_vocab)})
     _build_rankings_mask()
     n_metrics = len(_metric_vocab)
 
-    sample_counts: pd.Series | None = None
-    for sc in (sc_num, sc_nom, sc_ord):  # priority order: numerical, nominal, ordinal
-        if sc is not None:
-            sample_counts = sc if sample_counts is None else sample_counts.combine_first(sc)
+    taxa = sorted(numerical.keys() | circular.keys() | nominal.keys() | ordinal.keys())
+    taxon_row = {taxon: i for i, taxon in enumerate(taxa)}
+    values = np.full((len(taxa), n_metrics), np.nan, dtype=np.float32)
+    _fill_wide(values, taxon_row, numerical_path, layer_metrics)
+    _fill_tall(values, taxon_row, nominal_path, nominal_ids, nominal_metrics)
+    _fill_tall(values, taxon_row, ordinal_path, ordinal_ids, ordinal_metrics)
+    _fill_wide(values, taxon_row, circular_path, dict.fromkeys(circular_ids, tuple(circ_metrics)))
 
-    taxon_union = seen_num | seen_circ | seen_nom | seen_ord
-    if sample_counts is not None:
-        taxon_union |= set(sample_counts.index)
-    row_idx = pd.Index(sorted(taxon_union))
-
-    values = np.full((len(row_idx), n_metrics), np.nan, dtype=np.float32)
-    if n_metrics and len(row_idx):
-        taxon_pos = pd.Series(np.arange(len(row_idx)), index=row_idx)
-        metric_pos = pd.Series(np.arange(n_metrics), index=_metric_vocab)
-        # Pass 2: fill the matrix directly, one metric column at a time —
-        # see _wide_fill's docstring for why this replaced an earlier
-        # melt-based version that made memory use worse, not better.
-        _wide_fill(values, taxon_pos, metric_pos, numerical_path, "numerical", ratio_interval_ids, layer_metrics)
-        _tall_fill(values, taxon_pos, metric_pos, nominal_path, nominal_ids, nominal_metrics)
-        _tall_fill(values, taxon_pos, metric_pos, ordinal_path, ordinal_ids, ordinal_metrics)
-        _wide_fill(values, taxon_pos, metric_pos, circular_path, "circular", circular_ids, None,
-                   circ_metrics=circ_metrics)
-
-    sc_full = (
-        sample_counts.reindex(row_idx).fillna(0).astype("int64")
-        if sample_counts is not None else pd.Series(0, index=row_idx, dtype="int64")
-    )
-    sc_values = sc_full.to_numpy()
     # values[i] is a view into the shared `values` matrix, not a per-taxon
-    # copy — one contiguous allocation for all taxa instead of ~213k small
-    # numpy allocations, and no further mutation happens after this point.
-    for i, taxon_key in enumerate(row_idx):
-        _stats_cache[taxon_key] = (int(sc_values[i]), values[i])
+    # copy: one contiguous allocation for all taxa.
+    for taxon, i in taxon_row.items():
+        count = numerical.get(taxon) or nominal.get(taxon) or ordinal.get(taxon) or 0
+        _stats_cache[taxon] = (count, values[i])
 
     elapsed = _time.monotonic() - t0
     print(f"[rankings] stats cache ready: {len(_stats_cache):,} taxa  {n_metrics:,} metrics  [{elapsed:.1f}s]")
-
-    # Phase 3: persist to disk for fast restart
-    print("[rankings] saving cache to disk...")
-    try:
-        _CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        tmp = _CACHE_FILE.with_suffix(".tmp")
-        with _gzip.open(tmp, "wb", compresslevel=1) as f:
-            _pickle.dump({"vocab": list(_metric_vocab), "cache": dict(_stats_cache)}, f, protocol=5)
-        tmp.replace(_CACHE_FILE)
-        print(f"[rankings] cache saved ({_CACHE_FILE.stat().st_size / 1e9:.2f}GB)  [{_time.monotonic()-t0:.1f}s total]")
-    except Exception as e:
-        print(f"[rankings] cache save failed (non-fatal): {e}")
 
 
 def _batch_sample_counts(taxon_keys: list[str]) -> dict[str, int]:

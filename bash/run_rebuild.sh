@@ -13,6 +13,14 @@ LOG_DIR="$REPO_DIR/logs"
 mkdir -p "$LOG_DIR"
 exec >> "$LOG_DIR/rebuild.log" 2>&1
 
+# One rebuild at a time: the monthly cron must not start on top of a long run.
+LOCK_FILE="$LOG_DIR/rebuild.lock"
+exec 9>"$LOCK_FILE"
+if ! flock -n 9; then
+    echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) [run_rebuild] already running, skipping"
+    exit 0
+fi
+
 docker compose -f "$REPO_DIR/docker-compose.yml" up -d gdal
 docker compose -f "$REPO_DIR/docker-compose.yml" exec -T --user ubuntu -e PYTHONUNBUFFERED=1 gdal \
     bash -lc ". /etc/wherewild_aliases.sh; cd /workspace && uv run --env-file /workspace/.env python -u -m scripts.rebuild $*"

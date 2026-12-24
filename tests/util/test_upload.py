@@ -1327,19 +1327,27 @@ def weather_files(monkeypatch):
     import util.temporal as tu
 
     class File:
-        shape, chunks = (721, 1440, 500), (1, 6, 500)
-
-        def __init__(self, var):
-            self.value = {"wind_u_component_10m": 5.0}.get(var, 0.0)
+        def __init__(self, name):
+            self.value = 5.0 if "wind_u_component_10m" in name else 0.0
 
         def __getitem__(self, key):
-            return np.full(np.empty((1440, 500), dtype=bool)[key[1]].shape, self.value, dtype=np.float32)
+            return np.full(np.empty((1440, 500), dtype=bool)[key[1:]].shape, self.value, dtype=np.float32)
+
+    fetched, folders = {}, set()
+
+    def fetch(name, path, blocks, cache_dir):
+        assert Path(cache_dir).is_dir()
+        folders.add(cache_dir)
+        fetched[name] = blocks
+        return 0
 
     ranges = [tu.ChunkRange(n, n * 500 * 3600.0, (n * 500 + 499) * 3600.0, 500, "chunk") for n in range(40)]
     index = tu.ChunkIndex(ranges[-1].end, 3600.0, ranges)
     monkeypatch.setattr(tu, "build_chunk_index", lambda *a, **kw: index)
     monkeypatch.setattr(up, "build_chunk_index", lambda *a, **kw: index)
-    monkeypatch.setattr(tu, "_open_chunk_s3", lambda entry, model, var: File(var))
+    monkeypatch.setattr(tu, "fetch_blocks", fetch)
+    monkeypatch.setattr(tu, "open_blocks", lambda name, cache_dir: (File(name), fetched[name]))
+    return folders
 
 
 def _places(n: int):
@@ -1347,17 +1355,26 @@ def _places(n: int):
         "decimalLatitude": np.linspace(-60, 60, n), "decimalLongitude": 10.0, "eventTimestamp": 19_000 * 3600.0}))
 
 
-def test_uploads_get_wind(weather_files):
+def test_uploads_leave_no_weather_files_behind(weather_files):
+    df = up.enrich_with_temporal(pd.DataFrame({
+        "decimalLatitude": [10.0], "decimalLongitude": [10.0], "eventTimestamp": [19_000 * 3600.0]}))
+    assert df["precipitation_sum_24h"].tolist() == [0.0]
+    [folder] = weather_files
+    assert not Path(folder).exists()
+
+
+def test_uploads_get_wind(weather_files, tmp_path):
     for layer in up.load_temporal_layers(up._CATALOG_PATH):
         if layer.id in ("wind_speed_10m", "wind_direction_10m"):
-            got = up._process_one_layer(layer, _places(2), windows=[1, 24])["__upload__"]
+            got = up._process_one_layer(layer, _places(2), str(tmp_path), windows=[1, 24])["__upload__"]
             want = 5.0 if layer.id == "wind_speed_10m" else 270.0
             assert len(got) == 2
             for pairs in got.values():
                 assert np.concatenate([values for _, values in pairs]).tolist() == pytest.approx([want] * 2)
 
 
-def test_uploads_of_many_places_go_without_the_longest_windows(weather_files):
+def test_uploads_of_many_places_go_without_the_longest_windows(weather_files, monkeypatch):
+    monkeypatch.setattr(up, "_UPLOAD_MAX_REQUESTS", 400)
     layer = next(lyr for lyr in up.load_temporal_layers(up._CATALOG_PATH) if lyr.id == "precipitation")
     assert up._affordable_windows(_places(2), layer)[-1] == 8760
     assert 168 <= up._affordable_windows(_places(100), layer)[-1] < 8760

@@ -184,7 +184,7 @@ def layer_run(monkeypatch):
     monkeypatch.setattr(et, "_free_gb", lambda _: 1e6)
     monkeypatch.setattr("util.temporal.build_chunk_index", lambda *a, **kw: _hours_index((0, 99), (100, 199)))
     fetched, staged = [], []
-    monkeypatch.setattr(et, "fetch_file", lambda need, *a: fetched.append(need))
+    monkeypatch.setattr(et, "fetch_file", lambda need, *a: fetched.append(need) or 0)
     monkeypatch.setattr("util.temporal.SeriesReader.read", lambda self, var, lat, lons, first, last: np.ones((len(lons), last - first + 1)))
     monkeypatch.setattr(et, "stage_updates", staged.append)
     yield fetched, staged
@@ -356,7 +356,7 @@ class TestMain:
 
 def _one_file_plan(*a, **kw):
     entry = ChunkRange(chunk_num=10, start=0.0, end=1.0, time_len=1, source="chunk")
-    return et._Plan({}, {}, [FileNeed("precipitation", entry, None)])
+    return et._Plan({}, {}, [FileNeed("precipitation", entry, np.array([1]))])
 
 
 def _empty_plan(*a, **kw):
@@ -402,32 +402,7 @@ class TestStartPrefetcher:
 # Disk bounds: per-layer chunk drop, gate, floors, emergency watchdog
 # ---------------------------------------------------------------------------
 
-def _touch_chunks(cache: Path, names: list[str]) -> None:
-    (cache / "chunks").mkdir(parents=True, exist_ok=True)
-    for n in names:
-        (cache / "chunks" / n).write_bytes(b"x" * 10)
-
-
 class TestDiskBounds:
-    def test_drop_var_chunks_only_named_vars(self, tmp_path: Path) -> None:
-        _touch_chunks(tmp_path, [
-            "copernicus_era5_temperature_2m_year_2019.om",
-            "copernicus_era5_temperature_2m_chunk_5.tmp",
-            "copernicus_era5_soil_temperature_0_to_7cm_year_2019.om",
-            "copernicus_era5_precipitation_chunk_7.om",
-        ])
-        et._drop_var_chunks(str(tmp_path), "copernicus_era5", {"temperature_2m"})
-        left = sorted(p.name for p in (tmp_path / "chunks").iterdir())
-        assert left == [
-            "copernicus_era5_precipitation_chunk_7.om",
-            "copernicus_era5_soil_temperature_0_to_7cm_year_2019.om",
-        ]
-
-    def test_remove_tmp_partials(self, tmp_path: Path) -> None:
-        _touch_chunks(tmp_path, ["a_chunk_1.tmp", "a_chunk_2.om"])
-        et._remove_tmp_partials(str(tmp_path))
-        assert [p.name for p in (tmp_path / "chunks").iterdir()] == ["a_chunk_2.om"]
-
     def test_layer_vars(self) -> None:
         assert et._layer_vars(_make_layer("precipitation")) == {"precipitation"}
         vpd = TemporalLayer(id="vapor_pressure_deficit", model="copernicus_era5", grid_mode="g",
@@ -471,7 +446,9 @@ class TestDiskBounds:
         assert planned == ["precipitation", "cloud_cover", "temperature_2m"]
 
     def test_watchdog_clears_cache_and_interrupts(self, monkeypatch, tmp_path: Path) -> None:
-        _touch_chunks(tmp_path, ["copernicus_era5_precipitation_chunk_7.om"])
+        for folder in ("chunks", "blocks"):
+            (tmp_path / folder).mkdir()
+            (tmp_path / folder / "copernicus_era5_precipitation_chunk_7.om").write_bytes(b"x")
         monkeypatch.setattr(et, "_EMERGENCY_USED_PCT", 0.0)
         interrupted = threading.Event()
         monkeypatch.setattr(et._thread, "interrupt_main", interrupted.set)
@@ -481,7 +458,7 @@ class TestDiskBounds:
         stop.set()
         t.join(timeout=5)
         assert tripped.is_set()
-        assert list((tmp_path / "chunks").iterdir()) == []
+        assert not [p for p in tmp_path.rglob("*") if p.is_file()]
 
     def test_watchdog_quiet_below_threshold(self, monkeypatch, tmp_path: Path) -> None:
         monkeypatch.setattr(et, "_EMERGENCY_USED_PCT", 101.0)
@@ -494,17 +471,19 @@ class TestDiskBounds:
 
 
 class TestMainDiskBounds(TestMain):
-    def test_drops_chunks_not_needed_by_next_layer(self, monkeypatch, tmp_path: Path) -> None:
+    def test_drops_a_variable_after_its_last_layer(self, monkeypatch, tmp_path: Path) -> None:
         monkeypatch.setattr(et, "CLEAR_CACHE", False)
         self._patch_base(monkeypatch, tmp_path, _make_occ_table())
         dropped: list[set[str]] = []
-        monkeypatch.setattr("scripts.enrich_temporal._drop_var_chunks",
-                            lambda d, m, v: dropped.append(set(v)))
+        monkeypatch.setattr("scripts.enrich_temporal.drop_blocks", lambda d, m, v: dropped.append(set(v)) or 0)
         monkeypatch.setattr("scripts.enrich_temporal._run_layer", lambda *a, **kw: None)
         et.main()
-        ids = [lyr.id for lyr in _all_layers() if not lyr.derived]
-        assert len(dropped) == len(ids)
-        assert dropped[-1] == et._layer_vars([lyr for lyr in _all_layers() if not lyr.derived][-1])
+        layers = [lyr for lyr in _all_layers() if not lyr.derived]
+        assert len(dropped) == len(layers)
+        for i, gone in enumerate(dropped):
+            later = set().union(*(et._layer_vars(lyr) for lyr in layers[i + 1:]))
+            assert gone == et._layer_vars(layers[i]) - later
+        assert set().union(*dropped) == set().union(*(et._layer_vars(lyr) for lyr in layers))
 
     def test_disk_emergency_raises(self, monkeypatch, tmp_path: Path) -> None:
         self._patch_base(monkeypatch, tmp_path, _make_occ_table())

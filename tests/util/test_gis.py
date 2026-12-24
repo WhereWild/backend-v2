@@ -309,6 +309,16 @@ def test_elevation_correction_model_elev_nan(tmp_path):
     assert result == 15.0
 
 
+def test_elevation_correction_model_elev_unreadable(tmp_path):
+    (tmp_path / "elevation.tif").touch()
+    with patch.object(gis, "LAYERS_DIR", tmp_path), \
+         patch("util.gis.rasterio.open", _make_elev_rasterio_mock(obs_elev=1749.9)), \
+         patch("util.gis._read_model_elevation", side_effect=OSError("no s3")), \
+         patch("util.gis.grid_indices", return_value=(280, 300)):
+        result = gis._apply_point_elevation_correction(15.0, 40.0, -105.0, "copernicus_era5", 0.25, "lat_asc_lon_pm180")
+    assert result == 15.0
+
+
 def test_elevation_correction_applies_lapse_rate(tmp_path):
     from util.temporal import _LAPSE_RATE
     elev = tmp_path / "elevation.tif"

@@ -298,11 +298,6 @@ def run_consolidation() -> None:
         shutil.rmtree(TREE_ROOT)
         print("[consolidate] removed TREE_ROOT (all per-node intermediate state)")
 
-    cache_file = GLOBAL_STATS_DIR.parent / "stats_cache.pkl.gz"
-    if cache_file.exists():
-        cache_file.unlink()
-        print(f"[consolidate] removed {cache_file.name}")
-
     print(f"[consolidate] done — {time.monotonic() - t0:.1f}s total")
 
 

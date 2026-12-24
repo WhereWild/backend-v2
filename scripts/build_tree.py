@@ -36,15 +36,22 @@ import io
 import json
 import os
 import pickle
+import shutil
 import subprocess
 import sys
 import time
 import zipfile
+from array import array
 from collections import Counter, defaultdict
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import contextmanager
+from multiprocessing import get_context
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
+
+import numpy as np
 
 from config.config import load_config
 from util.atomic import write_json_atomic
@@ -59,6 +66,7 @@ INAT_DWCA_CACHE = CACHE_DIR / "inat_dwca.zip"
 OCCURRENCE_PATH = Path("data/occurrences/occurrence.txt")
 MULTIMEDIA_PATH = Path("data/occurrences/multimedia.txt")
 SYNC_STATE_PATH = Path("data/sync_state.json")
+SCAN_DIR = Path("data/tmp/occurrence_scan")
 
 INAT_DWCA_URL = "https://www.inaturalist.org/taxa/inaturalist-taxonomy.dwca.zip"
 INAT_TAXA_FILENAME = "taxa.csv"
@@ -137,6 +145,29 @@ _MARKER_RANKS = {
 }
 
 
+# Lowercase words that begin an author ("Sympetrum fonscolombii de Selys"), or
+# otherwise aren't an epithet.
+_NOT_EPITHETS = frozenset(
+    "x and auct da das de del della den der des di do dos du el et ex f in la le nec non sensu ten ter und van vom von y zu zum zur".split()
+)
+
+
+def _is_epithet(word: str) -> bool:
+    return word[:1].islower() and word.replace("-", "").isalpha() and word not in _NOT_EPITHETS
+
+
+def strip_subgenus(name: str) -> str:
+    """"Sciurus (Sciurus) carolinensis" -> "Sciurus carolinensis".
+
+    COL writes many animal names with the subgenus. It isn't part of the species
+    name, iNaturalist doesn't use it, and cut to two words it would give every
+    species of the subgenus the same name."""
+    parts = name.split()
+    if len(parts) > 2 and parts[1].startswith("(") and parts[1].endswith(")") and parts[2][:1].islower():
+        return " ".join([parts[0], *parts[2:]])
+    return name
+
+
 def name_rank(name: str, reported_rank: str) -> str:
     """The rank a scientific name actually has, from its infraspecific marker.
 
@@ -148,30 +179,37 @@ def name_rank(name: str, reported_rank: str) -> str:
     the real species, the name index turns ambiguous, and populate_tree drops
     every occurrence of that species. Leaf ranks are always recoverable from
     the botanical name itself, so trust the name over the reported rank.
+
+    Zoological names have no marker: "Apis mellifera ligustica" (synonym of the
+    species, so reported as SPECIES) is a subspecies because of its third word.
     """
     if reported_rank != CONFIG.species_rank and reported_rank not in CONFIG.subspecies_equivalents:
         return reported_rank
-    parts = (name or "").split()
+    parts = strip_subgenus(name or "").split()
     epithet_end = _species_end(parts)
     # Case-sensitive on purpose: rank markers are always lowercase, while an
     # author initial right after the binomial ("Puccinia liberta F. Kern") isn't.
     marker = parts[epithet_end] if len(parts) > epithet_end + 1 else ""
     if marker in _MARKER_RANKS:
         return _MARKER_RANKS[marker]
-    if reported_rank in CONFIG.subspecies_equivalents and len(parts) >= 2:
-        # No marker: an infra rank is only plausible for a bare lowercase
-        # epithet after the binomial ("Genus species epithet"); a binomial
-        # followed by an author ("Opuntia tortispina Engelm.") is a species.
-        nxt = parts[epithet_end] if len(parts) > epithet_end else ""
-        if not (nxt[:1].islower() and nxt.replace("-", "").isalpha()):  # "d'Urv." is an author
-            return CONFIG.species_rank
+    # No marker: an infra rank needs a bare lowercase epithet after the binomial
+    # ("Genus species epithet"); a binomial followed by an author ("Opuntia
+    # tortispina Engelm.", "Oxalis debilis d'Urv.") is a species.
+    has_epithet = len(parts) > epithet_end and _is_epithet(parts[epithet_end])
+    if reported_rank in CONFIG.subspecies_equivalents and len(parts) >= 2 and not has_epithet:
+        return CONFIG.species_rank
+    if reported_rank == CONFIG.species_rank and has_epithet:
+        return "SUBSPECIES"
     return reported_rank
 
 
 def _with_name_rank(row: dict) -> dict:
-    """Species-list row with taxonRank replaced by name_rank (see there)."""
+    """Species-list row with taxonRank replaced by name_rank (see there), and
+    no subgenus in the names."""
     rank = row.get("taxonRank") or ""
     fixed = name_rank(row.get("scientificName") or "", rank)
+    if rank in CONFIG.leaf_rank_set and "(" in (row.get("scientificName") or ""):
+        row = {**row, "scientificName": strip_subgenus(row["scientificName"])}
     if fixed != rank:
         row = {**row, "taxonRank": fixed, "reportedTaxonRank": rank}
     return row
@@ -197,6 +235,8 @@ def _species_end(parts: list[str]) -> int:
 def clean_name(name: str, rank: str) -> str:
     if not name:
         return ""
+    if rank in CONFIG.leaf_rank_set:
+        name = strip_subgenus(name)
     parts = name.split()
 
     if rank == CONFIG.species_rank:
@@ -234,6 +274,25 @@ def _collect_genus_synonymy(csv_path: Path) -> dict[str, set[str]]:
     return dict(genus_synonym_map)
 
 
+def _missing_lineages(csv_path: Path) -> dict[str, dict]:
+    """Species name -> its lineage columns, for the subspecies, varieties and
+    forms whose own row has no species ("Anas platyrhynchos f. domesticus")."""
+    lineage = [c for level in TAXONOMY_LEVELS for c in (level, level + "Key")]
+    wanted: set[str] = set()
+    found: dict[str, dict] = {}
+    for collect in (False, True):
+        with open(csv_path, newline="", encoding="utf-8") as f:
+            for row in csv.DictReader(f, delimiter=TSV_DELIMITER):
+                if not collect:
+                    if not row.get("speciesKey") and name_rank(row["scientificName"], row["taxonRank"]) in INFRA_RANKS:
+                        wanted.add(clean_name(row["scientificName"], CONFIG.species_rank))
+                elif row.get("speciesKey") and row.get("genusKey"):
+                    name = clean_name(row["species"], CONFIG.species_rank)
+                    if name in wanted:
+                        found.setdefault(name, {c: row.get(c, "") for c in lineage})
+    return found
+
+
 def _csv_row_filters(row: dict) -> bool:
     """Shared row-filter predicate used by both CSV passes in build_catalog."""
     if row["taxonRank"] not in CONFIG.leaf_rank_set:
@@ -242,18 +301,11 @@ def _csv_row_filters(row: dict) -> bool:
         return False
     if not row.get("genus") or not row.get("genusKey"):
         return False
-    if row["taxonRank"] in CONFIG.subspecies_equivalents and row.get("taxonomicStatus") != "SYNONYM":
-        # Only required for ACCEPTED infra rows, which need it to nest under
-        # their parent species. SYNONYM infra rows whose accepted target is
-        # itself infraspecific (e.g. "Escobaria sneedii var. sneedii" ->
-        # "Pelecyphora sneedii subsp. sneedii") can have this blank in COL's
-        # export — build_catalog's across-genus-synonym branch below doesn't
-        # need it, it just places the entry directly under genus, same as
-        # every other synonym that can't cleanly nest under an accepted
-        # species. Dropping these here silently lost real occurrence data
-        # (confirmed: 131 for the sneedii var. sneedii case).
-        if not row.get("species") or not row.get("speciesKey"):
-            return False
+    # Infra rows can have no species: SYNONYM ones whose accepted target is itself
+    # infraspecific ("Escobaria sneedii var. sneedii" -> "Pelecyphora sneedii
+    # subsp. sneedii") and some ACCEPTED ones. build_catalog looks the species up
+    # by name (_missing_lineages) and otherwise places them directly under the
+    # genus. Dropping them silently lost real occurrence data.
     return True
 
 
@@ -261,7 +313,8 @@ def build_catalog(csv_path: Path) -> tuple[dict, dict]:
     """Parse species list CSV and return (catalog, combined_name_index).
 
     SYNONYM species handling:
-    - Same-epithet across-genus rename (e.g. Escobaria vivipara → Pelecyphora vivipara):
+    - Same epithet, i.e. an across-genus rename (e.g. Escobaria vivipara → Pelecyphora vivipara)
+      or the same name by another author:
       collapsed into the accepted entry; synonym taxon key goes into gbif_synonym_keys
       for occurrence routing, old name into gbif_synonym_names for search.
     - All other SYNONYM species (within-genus like Opuntia tortispina, or cross-taxon
@@ -271,6 +324,7 @@ def build_catalog(csv_path: Path) -> tuple[dict, dict]:
     the accepted genus so pages display the correct accepted name.
     """
     genus_synonym_map = _collect_genus_synonymy(csv_path)
+    lineages = _missing_lineages(csv_path)
 
     catalog: dict = {}
     scientific_index: dict = {}
@@ -280,6 +334,8 @@ def build_catalog(csv_path: Path) -> tuple[dict, dict]:
         reader = csv.DictReader(f, delimiter=TSV_DELIMITER)
         for row in reader:
             row = _with_name_rank(row)
+            if row["taxonRank"] in INFRA_RANKS and not row.get("speciesKey"):
+                row = {**row, **lineages.get(clean_name(row["scientificName"], CONFIG.species_rank), {})}
             if not _csv_row_filters(row):
                 continue
 
@@ -321,8 +377,9 @@ def build_catalog(csv_path: Path) -> tuple[dict, dict]:
                 if taxon_key == species_key:
                     # ACCEPTED species: path already ends at this node from the loop.
                     cleaned_name = clean_name(row["scientificName"], row["taxonRank"])
-                elif is_across_genus_synonym and same_epithet:
-                    # Pure genus-rename synonym (e.g. Escobaria vivipara → Pelecyphora vivipara):
+                elif same_epithet:
+                    # Pure genus-rename synonym (e.g. Escobaria vivipara → Pelecyphora vivipara),
+                    # or the accepted name itself by another author (Fuligo septica):
                     # collapse into the accepted entry so there is one page, not two.
                     old_sci_name = clean_name(row["scientificName"], row["taxonRank"])
                     accepted_entry = catalog.get(str(species_key))
@@ -350,7 +407,8 @@ def build_catalog(csv_path: Path) -> tuple[dict, dict]:
                         accepted_name = row["scientificName"]
                     cleaned_name = clean_name(accepted_name, row["taxonRank"])
                     # path_parts currently ends at the accepted species node; back up to genus.
-                    path_parts = path_parts[:-1]
+                    if species_key:
+                        path_parts = path_parts[:-1]
                     path_parts.append(f"{cleaned_name}_{taxon_key}")
                     rel_path = "/".join(path_parts)
 
@@ -408,8 +466,9 @@ def build_catalog(csv_path: Path) -> tuple[dict, dict]:
 # ---------------------------------------------------------------------------
 
 # Distinct leaf taxa sharing one scientific name make that name ambiguous in
-# the name index, and populate_tree drops every occurrence filed under it.
-# Healthy exports sit around 0.02-0.03% (Nov 2026: 63, Dec 2026 fixed: 43);
+# the name index. Occurrences are filed by taxon key first (see TaxonRouter), so
+# this no longer loses them, but many such names still mean that names are cut
+# or ranked wrongly, and their pages can't be told apart. Healthy exports sit around 0.02-0.03% (Nov 2026: 63, Dec 2026 fixed: 43);
 # the Dec 2026 synonym-rank change pushed it to 1.29% (2,561 names, ~10M
 # occurrences lost) before name_rank existed.
 MAX_LEAF_NAME_COLLISION_FRACTION = 0.0025
@@ -430,8 +489,7 @@ def check_leaf_name_collisions(catalog: dict) -> None:
         sample = ", ".join(f"{n} {k}" for n, k in list(dupes.items())[:10])
         raise RuntimeError(
             f"{len(dupes):,} leaf scientific names map to more than one taxon "
-            f"({fraction:.2%} > {MAX_LEAF_NAME_COLLISION_FRACTION:.2%}); their occurrences would be "
-            f"dropped as ambiguous. Likely a GBIF export format change (check taxonRank vs "
+            f"({fraction:.2%} > {MAX_LEAF_NAME_COLLISION_FRACTION:.2%}). Likely a GBIF export format change (check taxonRank vs "
             f"scientificName in species_list.csv). Examples: {sample}"
         )
 
@@ -1068,6 +1126,7 @@ INAT_OBS_ENDPOINT = "https://api.inaturalist.org/v1/observations"
 INAT_PHOTO_BASE_URL = "https://www.inaturalist.org/photos"
 INAT_BATCH_SIZE = 200
 INAT_RATE_LIMIT = 1.0  # requests per second
+INAT_ATTEMPTS = 3
 OCCURRENCE_PARQUET_FILENAME = "occurrence.parquet"
 
 
@@ -1214,12 +1273,17 @@ def run_inat_preferred(catalog: dict) -> tuple[int, int]:
 
     for i in range(0, len(all_ids), INAT_BATCH_SIZE):
         batch = all_ids[i : i + INAT_BATCH_SIZE]
-        try:
-            results = fetch_taxa_batch(batch)
-        except Exception as exc:
-            print(f"  Batch error: {exc}", flush=True)
+        results = None
+        for attempt in range(INAT_ATTEMPTS):
+            started = time.monotonic()
+            try:
+                results = fetch_taxa_batch(batch)
+                break
+            except Exception as exc:
+                print(f"  Batch error: {exc}", flush=True)
+                time.sleep(2**attempt * 5 / INAT_RATE_LIMIT if attempt < INAT_ATTEMPTS - 1 else 1.0 / INAT_RATE_LIMIT)
+        if results is None:
             errors += 1
-            time.sleep(1.0 / INAT_RATE_LIMIT)
             continue
         n, im = apply_inat_preferred(catalog, combined_map, results)
         names_updated += n
@@ -1232,7 +1296,7 @@ def run_inat_preferred(catalog: dict) -> tuple[int, int]:
                 f"images={images_updated:,} errors={errors:,} remaining={remaining:,}",
                 flush=True,
             )
-        time.sleep(1.0 / INAT_RATE_LIMIT)
+        time.sleep(max(0.0, 1.0 / INAT_RATE_LIMIT - (time.monotonic() - started)))
 
     return names_updated, images_updated
 
@@ -1309,7 +1373,9 @@ def _is_usable_license(s: str) -> bool:
     return n == "pd" or any(p in n for p in _USABLE_LICENSES)
 
 
-def _image_quality(license_str: str, vitality: str, evidence: str, rcs: str) -> tuple:
+def _occurrence_quality(vitality: str, evidence: str, rcs: str) -> int:
+    """How well an observation shows its taxon, lower is better: alive first,
+    then by evidence, then by phenology."""
     v = 0 if vitality == "alive" else (2 if vitality == "dead" else 1)
     if evidence == "organism":
         e = 0
@@ -1324,7 +1390,106 @@ def _image_quality(license_str: str, vitality: str, evidence: str, rcs: str) -> 
     r = (0 if rcs == "flowers" else
          1 if rcs in {"fruits or seeds", "fruits", "seeds"} else
          2 if rcs == "flower buds" else 3)
-    return (v, e, r, _license_score(license_str))
+    return v * 16 + e * 4 + r
+
+
+# occurrence.txt has a row per observation with ~220 columns (240 GB at 178M rows),
+# so both files are parsed by several processes, each a stretch of bytes at a time.
+PARSE_WORKERS = int(os.environ.get("WW_PARSE_WORKERS") or min(8, max(1, (os.cpu_count() or 2) // 2)))
+_PART_BYTES = 1 << 30
+
+
+def file_parts(path: Path) -> list[tuple[int, int]]:
+    size = path.stat().st_size
+    return [(start, min(start + _PART_BYTES, size)) for start in range(0, size, _PART_BYTES)]
+
+
+def read_export(path: Path, columns: tuple[str, ...], part: tuple[int, int] | None = None):
+    """(byte position, values of the given columns) of every row of a GBIF text
+    file that begins within `part`. Columns the file doesn't have are "".
+
+    These files have no quoting: a value may begin with a quotation mark, which a
+    csv reader would take as the start of a value that spans rows. Rows with the
+    wrong number of columns are left out and counted."""
+    start, end = part or (0, path.stat().st_size)
+    malformed = 0
+    with open(path, "rb", buffering=1 << 22) as f:
+        header = f.readline()
+        names = header.decode("utf-8").rstrip("\r\n").split("\t")
+        width = len(names)
+        at = [names.index(c) if c in names else -1 for c in columns]
+        if start > len(header):
+            f.seek(start - 1)
+            position = start - 1 + len(f.readline())  # the rest of a row of the part before
+        else:
+            position = len(header)
+        while position < end:
+            line = f.readline()
+            if not line:
+                break
+            fields = line.rstrip(b"\r\n").split(b"\t")
+            if len(fields) == width:
+                yield position, [fields[i].decode("utf-8").strip() if i >= 0 else "" for i in at]
+            else:
+                malformed += 1
+            position += len(line)
+    if malformed:
+        print(f"  {path.name} [{start:,}, {end:,}): {malformed:,} malformed rows left out", flush=True)
+
+
+@contextmanager
+def parse_pool(initializer, *args):
+    """A map that keeps the order, over PARSE_WORKERS processes which each ran initializer(*args)."""
+    if PARSE_WORKERS <= 1:
+        initializer(*args)
+        yield map
+        return
+    with ProcessPoolExecutor(
+        PARSE_WORKERS, mp_context=get_context("spawn"), initializer=initializer, initargs=args,
+    ) as pool:
+        yield pool.map
+
+
+class TaxonRouter:
+    """The catalog taxon that an occurrence belongs to.
+
+    By taxonKey: since Dec 2026 the exports have it in this catalog's own keys
+    (sync_gbif asks for them with a top-level checklistKey), which is exact. A
+    name isn't: homonyms exist, and the name index has common names too, some of
+    which are another species' scientific name ("Boa constrictor").
+
+    By name when the key is not in the catalog, as in older exports, whose keys
+    are of the GBIF Backbone. Several matches are not guessed between.
+    """
+
+    AMBIGUOUS = ""
+
+    def __init__(self, catalog: dict, name_index: dict[str, list[str]]) -> None:
+        self._names = name_index
+        self._keys = {key: key for key in catalog}
+        for key, taxon in catalog.items():
+            for synonym in taxon.get("gbif_synonym_keys") or []:
+                self._keys.setdefault(str(synonym), key)
+        self._known: dict[tuple[str, str, str], tuple[str, str | None]] = {}
+
+    def route(self, taxon_key: str, name: str, reported_rank: str) -> tuple[str, str | None]:
+        """(rank of the name, catalog key), the key None without a match and
+        AMBIGUOUS with several."""
+        query = (taxon_key, name, reported_rank)
+        known = self._known.get(query)
+        if known is None:
+            known = self._known[query] = self._route(*query)
+        return known
+
+    def _route(self, taxon_key: str, name: str, reported_rank: str) -> tuple[str, str | None]:
+        rank = name_rank(name, reported_rank)
+        key = self._keys.get(taxon_key)
+        if key is not None:
+            return rank, key
+        matches = [m for m in self._names.get(normalize_name(clean_name(name, rank)), []) if m in self._keys]
+        if len(matches) > 1:
+            return rank, self.AMBIGUOUS
+        return rank, matches[0] if matches else None
 
 
 def _build_scientific_name_index(catalog: dict) -> dict[str, list[str]]:
@@ -1347,106 +1512,129 @@ def _build_scientific_name_index(catalog: dict) -> dict[str, list[str]]:
     return dict(index)
 
 
-def _build_gbif_to_taxon(
-    catalog: dict,
-    unmatched_inat_keys: set[str] | None = None,
-    obs_id_out: dict[str, str] | None = None,
-) -> dict[str, tuple]:
-    """Stream occurrence.txt → gbifID: (taxon_key, vitality, evidence, rcs).
+_SCAN_COLUMNS = (
+    "gbifID", "scientificName", "taxonRank", "taxonKey", "catalogNumber", "vitality", "reproductiveCondition", "dynamicProperties",
+)
+_IMAGE_COLUMNS = ("gbifID", "license", "type", "format", "identifier", "creator", "rightsHolder", "references")
+_IMAGE_BATCH = 200_000
 
-    Matched by scientificName (+ taxonRank), not occurrence.txt's own taxonKey
-    column: even when a download's TAXON_KEY predicate is scoped via
-    checklistKey (Catalogue of Life Extended Release, the alphanumeric IDs
-    this catalog is keyed by), each occurrence row's own
-    taxonKey/familyKey/etc. columns still report the legacy numeric GBIF
-    Backbone classification — checklistKey only affects how the predicate's
-    filter value is resolved, not the taxonomy baked into exported rows.
-    Confirmed against a live GBIF occurrence record. See also
-    populate_tree.py's module docstring, which hit the same issue.
-
-    If unmatched_inat_keys and obs_id_out are provided, also collects the first
-    iNat catalogNumber per unmatched taxon in the same pass.
-    """
-    name_index = _build_scientific_name_index(catalog)
-
-    mapping: dict[str, tuple] = {}
-    rows = 0
-    with open(OCCURRENCE_PATH, encoding="utf-8") as f:
-        for row in csv.DictReader(f, delimiter="\t"):
-            rows += 1
-            if rows % 1_000_000 == 0:  # pragma: no cover
-                print(f"  {rows:,} rows, {len(mapping):,} matched...", flush=True)
-            gbif_id = (row.get("gbifID") or "").strip()
-            if not gbif_id:
-                continue
-            sci_name = (row.get("scientificName") or "").strip()
-            if not sci_name:
-                continue
-            rank = name_rank(sci_name, (row.get("taxonRank") or "").strip())
-            name_key = normalize_name(clean_name(sci_name, rank))
-            matches = name_index.get(name_key)
-            # Skip unmatched and ambiguous (homonym) names rather than guess.
-            if not matches or len(matches) != 1:
-                continue
-            key = matches[0]
-            # Opportunistically collect an obs ID for iNat ID resolution.
-            if unmatched_inat_keys and obs_id_out is not None and key in unmatched_inat_keys and key not in obs_id_out:
-                catalog_num = (row.get("catalogNumber") or "").strip()
-                obs_id = _extract_observation_id([catalog_num])
-                if obs_id:
-                    obs_id_out[key] = obs_id
-            vitality = (row.get("vitality") or "").strip().lower()
-            rcs = (row.get("reproductiveCondition") or "").strip().lower()
-            evidence = ""
-            dp = row.get("dynamicProperties") or ""
-            if dp:
-                try:
-                    obj = json.loads(dp)
-                    ev = obj.get("evidenceOfPresence", "")
-                    evidence = (",".join(ev) if isinstance(ev, list) else (ev or "")).lower()
-                except (json.JSONDecodeError, TypeError):
-                    pass
-            mapping[gbif_id] = (key, vitality, evidence, rcs)
-    print(f"  {rows:,} rows scanned, {len(mapping):,} gbifIDs mapped", flush=True)
-    return mapping
+_scan: dict = {}
 
 
-def _build_gbif_images(gbif_to_taxon: dict[str, tuple]) -> dict[str, dict]:
-    """Stream multimedia.txt → taxon_key: best image record."""
-    best: dict[str, tuple] = {}
-    rows = 0
-    with open(MULTIMEDIA_PATH, encoding="utf-8") as f:
-        for row in csv.DictReader(f, delimiter="\t"):
-            rows += 1
-            if rows % 5_000_000 == 0:  # pragma: no cover
-                print(f"  {rows:,} rows, {len(best):,} taxa covered...", flush=True)
-            gbif_id = (row.get("gbifID") or "").strip()
-            info = gbif_to_taxon.get(gbif_id)
-            if not info:
+def _start_scan(path: Path, catalog_names: dict, unmatched: set[str]) -> None:
+    _scan.update(
+        path=path, router=TaxonRouter(catalog_names, _build_scientific_name_index(catalog_names)),
+        numbers={key: i for i, key in enumerate(catalog_names)}, unmatched=unmatched,
+    )
+
+
+def _evidence(dynamic_properties: str) -> str:
+    if not dynamic_properties:
+        return ""
+    try:
+        evidence = json.loads(dynamic_properties).get("evidenceOfPresence", "")
+    except (json.JSONDecodeError, TypeError, AttributeError):
+        return ""
+    return (",".join(evidence) if isinstance(evidence, list) else (evidence or "")).lower()
+
+
+def _scan_part(part: tuple[int, int]) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, str]]:
+    """gbifID, catalog position and quality of every routable occurrence of a part,
+    and an observation id for each of the unmatched taxa it has."""
+    router, numbers, unmatched = _scan["router"], _scan["numbers"], _scan["unmatched"]
+    ids, taxa, quality, observations = array("q"), array("i"), array("B"), {}
+    for _, (gbif_id, name, rank, taxon_key, catalog_number, vitality, rcs, properties) in read_export(_scan["path"], _SCAN_COLUMNS, part):
+        if not gbif_id or not name:
+            continue
+        _, key = router.route(taxon_key, name, rank)
+        if not key:
+            continue
+        if key in unmatched and key not in observations:
+            observation = _extract_observation_id([catalog_number])
+            if observation:
+                observations[key] = observation
+        ids.append(int(gbif_id))
+        taxa.append(numbers[key])
+        quality.append(_occurrence_quality(vitality.lower(), _evidence(properties), rcs.lower()))
+    return np.array(ids, dtype=np.int64), np.array(taxa, dtype=np.int32), np.array(quality, dtype=np.uint8), observations
+
+
+def _scan_occurrences(catalog: dict, unmatched: set[str], folder: Path) -> dict[str, str]:
+    """Write which taxon each gbifID is of, and how good its photo would be, to
+    sorted arrays in `folder` (13 bytes per observation; a dict took ~400).
+    Returns {taxon key: observation id} for the unmatched taxa."""
+    names = {k: {f: t[f] for f in ("scientific_name", "gbif_synonym_names", "gbif_synonym_keys") if f in t} for k, t in catalog.items()}
+    observations: dict[str, str] = {}
+    parts = file_parts(OCCURRENCE_PATH)
+    found = []
+    with parse_pool(_start_scan, OCCURRENCE_PATH, names, unmatched) as run:
+        for i, (*arrays, first_seen) in enumerate(run(_scan_part, parts), 1):
+            found.append(arrays)
+            observations = first_seen | observations
+            if i % 10 == 0 or i == len(parts):
+                print(f"  {i}/{len(parts)} parts, {sum(len(a[0]) for a in found):,} gbifIDs mapped", flush=True)
+    ids, taxa, quality = (np.concatenate(column) for column in zip(*found))
+    del found
+    order = np.argsort(ids, kind="stable")
+    for name, values in (("ids", ids), ("taxa", taxa), ("quality", quality)):
+        np.save(folder / f"{name}.npy", values[order])
+    return observations
+
+
+def _start_images(path: Path, folder: Path) -> None:
+    _scan.update(path=path, **{name: np.load(folder / f"{name}.npy", mmap_mode="r") for name in ("ids", "taxa", "quality")})
+
+
+def _images_part(part: tuple[int, int]) -> dict[int, tuple]:
+    """catalog position: (quality, license, byte position, image fields) of the
+    best image of each taxon in a part of multimedia.txt."""
+    ids, taxa, quality = _scan["ids"], _scan["taxa"], _scan["quality"]
+    best: dict[int, tuple] = {}
+
+    def choose(rows: list) -> None:
+        wanted = np.array([row[0] for row in rows], dtype=np.int64)
+        at = np.minimum(np.searchsorted(ids, wanted), len(ids) - 1)
+        hits = np.flatnonzero(ids[at] == wanted)
+        for i, taxon, q in zip(hits.tolist(), taxa[at[hits]].tolist(), quality[at[hits]].tolist()):
+            _, position, (_, license_str, _, _, url, creator, holder, references) = rows[i]
+            score = (q, _license_score(license_str), position)
+            if taxon in best and score >= best[taxon][:3]:
                 continue
-            taxon_key, vitality, evidence, rcs = info
-            license_str = row.get("license") or ""
-            if not _is_usable_license(license_str):
-                continue
-            media_type = (row.get("type") or "").strip().lower()
-            media_format = (row.get("format") or "").strip().lower()
-            if not (media_type in {"stillimage", "image"} or media_format.startswith("image/")):
-                continue
-            url = (row.get("identifier") or "").strip()
-            if not url:
-                continue
-            score = _image_quality(license_str, vitality, evidence, rcs)
-            if taxon_key in best and score >= best[taxon_key][0]:
-                continue
-            best[taxon_key] = (score, {
+            best[taxon] = (*score, {
                 "gbif_backup_image": url,
                 "gbif_backup_image_license": _normalize_license_url(license_str),
-                "gbif_backup_image_creator": _clean(row.get("creator")),
-                "gbif_backup_image_attribution": _clean(row.get("rightsHolder")),
-                "gbif_backup_image_references": _clean(row.get("references")),
+                "gbif_backup_image_creator": _clean(creator),
+                "gbif_backup_image_attribution": _clean(holder),
+                "gbif_backup_image_references": _clean(references),
             })
-    print(f"  {rows:,} rows scanned, {len(best):,} taxa with images", flush=True)
-    return {k: v[1] for k, v in best.items()}
+
+    rows: list = []
+    for position, fields in read_export(_scan["path"], _IMAGE_COLUMNS, part):
+        gbif_id, license_str, media_type, media_format, url, *_ = fields
+        if not gbif_id or not url or not _is_usable_license(license_str):
+            continue
+        if not (media_type.lower() in {"stillimage", "image"} or media_format.lower().startswith("image/")):
+            continue
+        rows.append((int(gbif_id), position, fields))
+        if len(rows) >= _IMAGE_BATCH:
+            choose(rows)
+            rows = []
+    if rows and len(ids):
+        choose(rows)
+    return best
+
+
+def _build_gbif_images(folder: Path) -> dict[int, dict]:
+    """catalog position: best image record, from the arrays of _scan_occurrences.
+    The first of equally good images wins."""
+    best: dict[int, tuple] = {}
+    with parse_pool(_start_images, MULTIMEDIA_PATH, folder) as run:
+        for found in run(_images_part, file_parts(MULTIMEDIA_PATH)):
+            for taxon, image in found.items():
+                if taxon not in best or image[:3] < best[taxon][:3]:
+                    best[taxon] = image
+    print(f"  {len(best):,} taxa with images", flush=True)
+    return {taxon: image[3] for taxon, image in best.items()}
 
 
 def run_gbif_backup(catalog: dict) -> tuple[int, int]:
@@ -1464,21 +1652,18 @@ def run_gbif_backup(catalog: dict) -> tuple[int, int]:
         if not _clean(taxon.get("inat_id"))
         and (taxon.get("rank") or "").upper() in MAPPING_RANKS
     }
-    obs_id_out: dict[str, str] = {}
-    gbif_to_taxon = _build_gbif_to_taxon(
-        catalog,
-        unmatched_inat_keys, obs_id_out,
-    )
-    print(f"  Collected obs IDs for {len(obs_id_out):,} unmatched taxa", flush=True)
-    obs_resolved = _resolve_obs_inat_ids(catalog, obs_id_out)
-    taxon_images = _build_gbif_images(gbif_to_taxon)
-    updated = 0
-    for taxon_key, fields in taxon_images.items():
-        entry = catalog.get(taxon_key)
-        if entry is not None:
-            entry.update(fields)
-            updated += 1
-    return updated, obs_resolved
+    SCAN_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        obs_ids = _scan_occurrences(catalog, unmatched_inat_keys, SCAN_DIR)
+        print(f"  Collected obs IDs for {len(obs_ids):,} unmatched taxa", flush=True)
+        taxon_images = _build_gbif_images(SCAN_DIR)
+    finally:
+        shutil.rmtree(SCAN_DIR, ignore_errors=True)
+    obs_resolved = _resolve_obs_inat_ids(catalog, obs_ids)
+    entries = list(catalog.values())
+    for position, fields in taxon_images.items():
+        entries[position].update(fields)
+    return len(taxon_images), obs_resolved
 
 
 # ---------------------------------------------------------------------------

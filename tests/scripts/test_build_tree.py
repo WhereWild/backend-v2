@@ -10,6 +10,7 @@ import zipfile
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pytest
 
 import scripts.build_tree as build_tree
@@ -134,8 +135,7 @@ SUBSPECIES_NO_SPECIES_ROW = {
 # sneedii" -> "Pelecyphora sneedii subsp. sneedii") can have blank
 # species/speciesKey in COL's GBIF checklist-scoped export, even though the
 # row itself carries real occurrence data. Unlike SUBSPECIES_NO_SPECIES_ROW
-# (an ACCEPTED row, which should still be dropped — there's no parent
-# species to nest it under), this SYNONYM row should be kept and placed
+# (an ACCEPTED row), this SYNONYM row should be kept and placed
 # directly under its genus, same as any other synonym that can't cleanly
 # nest under an accepted species.
 SYNONYM_VARIETY_NO_SPECIES_ROW = {
@@ -268,10 +268,12 @@ def test_build_catalog_skips_missing_genus(tmp_path):
     assert "0000002" not in catalog
 
 
-def test_build_catalog_skips_subspecies_missing_species(tmp_path):
-    csv_path = _make_csv([SUBSPECIES_NO_SPECIES_ROW], tmp_path)
-    catalog, _ = build_tree.build_catalog(csv_path)
-    assert "0000003" not in catalog
+def test_build_catalog_keeps_subspecies_missing_species(tmp_path):
+    """Under the genus, or under its species if another row has that."""
+    catalog, _ = build_tree.build_catalog(_make_csv([SUBSPECIES_NO_SPECIES_ROW], tmp_path))
+    assert catalog["0000003"]["path"].split("/")[-2] == "Opuntia_2923968"
+    catalog, _ = build_tree.build_catalog(_make_csv([SUBSPECIES_NO_SPECIES_ROW, SPECIES_ROW], tmp_path))
+    assert catalog["0000003"]["path"].split("/")[-2] == "Opuntia_humifusa_2923970"
 
 
 def test_build_catalog_keeps_synonym_infra_missing_species(tmp_path):
@@ -397,28 +399,21 @@ def _make_dwca_bytes(taxa_rows: list[dict], fieldnames=None) -> bytes:
     return buf.getvalue()
 
 
+def _make_export(columns: list[str], rows: list[dict]) -> str:
+    """GBIF's text files have no quoting."""
+    return "".join("\t".join(line) + "\n" for line in [columns, *([row.get(c, "") for c in columns] for row in rows)])
+
+
 def _make_occurrence_tsv(rows: list[dict]) -> str:
     fieldnames = [
         "gbifID", "taxonKey", "speciesKey", "taxonRank", "scientificName",
-        "vitality", "reproductiveCondition", "dynamicProperties",
+        "vitality", "reproductiveCondition", "dynamicProperties", "catalogNumber",
     ]
-    buf = io.StringIO()
-    w = csv.DictWriter(buf, fieldnames=fieldnames, delimiter="\t")
-    w.writeheader()
-    for row in rows:
-        w.writerow({f: row.get(f, "") for f in fieldnames})
-    return buf.getvalue()
+    return _make_export(fieldnames, rows)
 
 
 def _make_multimedia_tsv(rows: list[dict]) -> str:
-    fieldnames = ["gbifID", "type", "format", "identifier", "license",
-                  "creator", "rightsHolder", "references"]
-    buf = io.StringIO()
-    w = csv.DictWriter(buf, fieldnames=fieldnames, delimiter="\t")
-    w.writeheader()
-    for row in rows:
-        w.writerow({f: row.get(f, "") for f in fieldnames})
-    return buf.getvalue()
+    return _make_export(["gbifID", "type", "format", "identifier", "license", "creator", "rightsHolder", "references"], rows)
 
 
 # ===========================================================================
@@ -1282,7 +1277,7 @@ def test_update_name_index_no_duplicate():
 
 
 # ===========================================================================
-# _license_score / _is_usable_license / _image_quality
+# _license_score / _is_usable_license / _occurrence_quality
 # ===========================================================================
 
 def test_license_score_cc0():
@@ -1325,213 +1320,264 @@ def test_is_usable_license_proprietary():
     assert build_tree._is_usable_license("all rights reserved") is False
 
 
-def test_image_quality_best():
-    assert build_tree._image_quality("cc0", "alive", "organism", "flowers") == (0, 0, 0, 0)
+@pytest.mark.parametrize(("better", "worse"), [
+    (("alive", "", ""), ("", "organism", "flowers")),
+    (("", "", ""), ("dead", "organism", "flowers")),
+    (("alive", "organism", ""), ("alive", "cast", "flowers")),
+    (("alive", "", ""), ("alive", "gall", "flowers")),
+    (("alive", "gall", ""), ("alive", "track", "flowers")),
+    (("alive", "organism", "flowers"), ("alive", "organism", "fruits")),
+    (("alive", "organism", "fruits"), ("alive", "organism", "flower buds")),
+    (("alive", "organism", "flower buds"), ("alive", "organism", "vegetative")),
+])
+def test_occurrence_quality_order(better, worse):
+    assert build_tree._occurrence_quality(*better) < build_tree._occurrence_quality(*worse)
 
 
-def test_image_quality_dead():
-    score = build_tree._image_quality("cc0", "dead", "organism", "flowers")
-    assert score[0] == 2
-
-
-def test_image_quality_unknown_vitality():
-    score = build_tree._image_quality("cc0", "", "organism", "flowers")
-    assert score[0] == 1
-
-
-def test_image_quality_bad_evidence():
-    assert build_tree._image_quality("cc0", "alive", "track", "")[1] == 3
-
-
-def test_image_quality_okay_evidence():
-    assert build_tree._image_quality("cc0", "alive", "gall", "")[1] == 2
-
-
-def test_image_quality_other_evidence():
-    assert build_tree._image_quality("cc0", "alive", "cast", "")[1] == 1
-
-
-def test_image_quality_empty_evidence():
-    assert build_tree._image_quality("cc0", "alive", "", "")[1] == 1
-
-
-def test_image_quality_rcs_fruits():
-    assert build_tree._image_quality("cc0", "alive", "", "fruits")[2] == 1
-
-
-def test_image_quality_rcs_flower_buds():
-    assert build_tree._image_quality("cc0", "alive", "", "flower buds")[2] == 2
-
-
-def test_image_quality_rcs_other():
-    assert build_tree._image_quality("cc0", "alive", "", "vegetative")[2] == 3
+def test_occurrence_quality_range():
+    assert build_tree._occurrence_quality("alive", "organism", "flowers") == 0
+    assert build_tree._occurrence_quality("dead", "track", "") < 256  # stored in a byte
 
 
 # ===========================================================================
-# _build_gbif_to_taxon / _build_gbif_images / run_gbif_backup
+# read_export / TaxonRouter
 # ===========================================================================
 
-SPECIES_CATALOG = {"123": {"scientific_name": "Foo_bar"}}
-SUBSPECIES_CATALOG = {"456": {"scientific_name": "Foo_bar_subsp._baz"}}
+def test_read_export_parts_cover_every_row_once(tmp_path):
+    path = tmp_path / "occurrence.txt"
+    path.write_text("gbifID\tname\n" + "".join(f"{i}\t{'ü' * (i % 5)}\n" for i in range(50)))
+    size = path.stat().st_size
+    whole = list(build_tree.read_export(path, ("gbifID",)))
+    assert [values for _, values in whole] == [[str(i)] for i in range(50)]
+    for step in (1, 7, 64, 1000):
+        parts = [(start, min(start + step, size)) for start in range(0, size, step)]
+        assert [row for part in parts for row in build_tree.read_export(path, ("gbifID",), part)] == whole
 
 
-def test_build_gbif_to_taxon_species(tmp_path, monkeypatch):
-    occ = tmp_path / "occurrence.txt"
-    occ.write_text(_make_occurrence_tsv([
-        {"gbifID": "g1", "scientificName": "Foo bar", "taxonRank": "SPECIES"},
-    ]))
-    monkeypatch.setattr(build_tree, "OCCURRENCE_PATH", occ)
-    result = build_tree._build_gbif_to_taxon(SPECIES_CATALOG)
-    assert "g1" in result
-    assert result["g1"][0] == "123"
+def test_read_export_quotes_missing_columns_and_malformed_rows(tmp_path, capsys):
+    path = tmp_path / "occurrence.txt"
+    path.write_text('gbifID\tname\n1\t"unclosed\n2\n3\t ok \n4\tlast')
+    rows = [values for _, values in build_tree.read_export(path, ("name", "absent", "gbifID"))]
+    assert rows == [['"unclosed', "", "1"], ["ok", "", "3"], ["last", "", "4"]]
+    assert "1 malformed" in capsys.readouterr().out
 
 
-def test_build_gbif_to_taxon_subspecies_uses_taxon_key(tmp_path, monkeypatch):
-    occ = tmp_path / "occurrence.txt"
-    occ.write_text(_make_occurrence_tsv([
-        {"gbifID": "g2", "scientificName": "Foo bar subsp. baz", "taxonRank": "SUBSPECIES"},
-    ]))
-    monkeypatch.setattr(build_tree, "OCCURRENCE_PATH", occ)
-    result = build_tree._build_gbif_to_taxon(SUBSPECIES_CATALOG)
-    assert result["g2"][0] == "456"
+def test_file_parts(tmp_path, monkeypatch):
+    monkeypatch.setattr(build_tree, "_PART_BYTES", 4)
+    path = tmp_path / "x"
+    path.write_bytes(b"0123456789")
+    assert build_tree.file_parts(path) == [(0, 4), (4, 8), (8, 10)]
 
 
-def test_build_gbif_to_taxon_skips_uncatalogued(tmp_path, monkeypatch):
-    occ = tmp_path / "occurrence.txt"
-    occ.write_text(_make_occurrence_tsv([
-        {"gbifID": "g3", "scientificName": "Unmatched species", "taxonRank": "SPECIES"},
-    ]))
-    monkeypatch.setattr(build_tree, "OCCURRENCE_PATH", occ)
-    assert "g3" not in build_tree._build_gbif_to_taxon(SPECIES_CATALOG)
+def _square(x):
+    return x * x
 
 
-def test_build_gbif_to_taxon_skips_empty_gbifid(tmp_path, monkeypatch):
-    occ = tmp_path / "occurrence.txt"
-    occ.write_text(_make_occurrence_tsv([
-        {"gbifID": "", "scientificName": "Foo bar", "taxonRank": "SPECIES"},
-    ]))
-    monkeypatch.setattr(build_tree, "OCCURRENCE_PATH", occ)
-    assert len(build_tree._build_gbif_to_taxon(SPECIES_CATALOG)) == 0
+def _no_setup():
+    pass
 
 
-def test_build_gbif_to_taxon_skips_ambiguous_homonym(tmp_path, monkeypatch):
-    occ = tmp_path / "occurrence.txt"
-    occ.write_text(_make_occurrence_tsv([
-        {"gbifID": "g1", "scientificName": "Foo bar", "taxonRank": "SPECIES"},
-    ]))
-    monkeypatch.setattr(build_tree, "OCCURRENCE_PATH", occ)
-    ambiguous_catalog = {
-        "123": {"scientific_name": "Foo_bar"},
-        "789": {"scientific_name": "Foo_bar"},
-    }
-    assert "g1" not in build_tree._build_gbif_to_taxon(ambiguous_catalog)
+@pytest.mark.parametrize("workers", [1, 2])
+def test_parse_pool_keeps_order(monkeypatch, workers):
+    monkeypatch.setattr(build_tree, "PARSE_WORKERS", workers)
+    with build_tree.parse_pool(_no_setup) as run:
+        assert list(run(_square, range(5))) == [0, 1, 4, 9, 16]
 
 
-def test_build_gbif_to_taxon_parses_dynamic_properties(tmp_path, monkeypatch):
-    occ = tmp_path / "occurrence.txt"
-    dp = json.dumps({"evidenceOfPresence": "organism"})
-    occ.write_text(_make_occurrence_tsv([
-        {"gbifID": "g1", "scientificName": "Foo bar",
-         "taxonRank": "SPECIES", "dynamicProperties": dp},
-    ]))
-    monkeypatch.setattr(build_tree, "OCCURRENCE_PATH", occ)
-    result = build_tree._build_gbif_to_taxon(SPECIES_CATALOG)
-    assert result["g1"][2] == "organism"
+class TestTaxonRouter:
+    CATALOG = {"A": {"gbif_synonym_keys": ["S"]}, "B": {}, "C": {}}
+    ROUTER = build_tree.TaxonRouter(CATALOG, {"foo bar": ["A"], "two names": ["B", "C"], "gone away": ["Z"]})
+
+    def test_key_wins_over_name(self):
+        assert self.ROUTER.route("B", "Foo bar", "SPECIES") == ("SPECIES", "B")
+
+    def test_synonym_key(self):
+        assert self.ROUTER.route("S", "Whatever else", "SPECIES") == ("SPECIES", "A")
+
+    def test_name_when_key_unknown(self):
+        assert self.ROUTER.route("123", "Foo bar L.", "SPECIES") == ("SPECIES", "A")
+
+    def test_key_settles_an_ambiguous_name(self):
+        assert self.ROUTER.route("C", "Two names", "SPECIES")[1] == "C"
+        assert self.ROUTER.route("", "Two names", "SPECIES")[1] == self.ROUTER.AMBIGUOUS
+
+    def test_no_match(self):
+        assert self.ROUTER.route("", "Nothing here", "SPECIES") == ("SPECIES", None)
+        assert self.ROUTER.route("", "Gone away", "SPECIES")[1] is None  # indexed, not in the catalog
 
 
-def test_build_gbif_to_taxon_parses_evidence_list(tmp_path, monkeypatch):
-    occ = tmp_path / "occurrence.txt"
-    dp = json.dumps({"evidenceOfPresence": ["organism", "track"]})
-    occ.write_text(_make_occurrence_tsv([
-        {"gbifID": "g1", "scientificName": "Foo bar",
-         "taxonRank": "SPECIES", "dynamicProperties": dp},
-    ]))
-    monkeypatch.setattr(build_tree, "OCCURRENCE_PATH", occ)
-    result = build_tree._build_gbif_to_taxon(SPECIES_CATALOG)
-    assert "organism" in result["g1"][2]
+# ===========================================================================
+# Animal names
+# ===========================================================================
+
+@pytest.mark.parametrize(("name", "stripped"), [
+    ("Sciurus (Sciurus) carolinensis Gmelin, 1788", "Sciurus carolinensis Gmelin, 1788"),
+    ("Opuntia humifusa (Raf.) Raf.", "Opuntia humifusa (Raf.) Raf."),
+    ("Sciurus (Sciurus)", "Sciurus (Sciurus)"),
+    ("Boletus (Fr.) Smith", "Boletus (Fr.) Smith"),
+])
+def test_strip_subgenus(name, stripped):
+    assert build_tree.strip_subgenus(name) == stripped
 
 
-def test_build_gbif_images_basic(tmp_path, monkeypatch):
-    mm = tmp_path / "multimedia.txt"
-    mm.write_text(_make_multimedia_tsv([
-        {"gbifID": "g1", "type": "StillImage",
-         "identifier": "https://img.example.com/1.jpg", "license": "CC0"},
-    ]))
-    monkeypatch.setattr(build_tree, "MULTIMEDIA_PATH", mm)
-    result = build_tree._build_gbif_images({"g1": ("123", "alive", "organism", "flowers")})
-    assert "123" in result
-    assert result["123"]["gbif_backup_image"] == "https://img.example.com/1.jpg"
+@pytest.mark.parametrize(("name", "reported", "rank"), [
+    ("Apis mellifera ligustica Spinola, 1806", "SPECIES", "SUBSPECIES"),
+    ("Apis mellifera Linnaeus, 1758", "SPECIES", "SPECIES"),
+    ("Sciurus (Sciurus) carolinensis Gmelin, 1788", "SPECIES", "SPECIES"),
+    ("Sympetrum fonscolombii de Selys", "SPECIES", "SPECIES"),
+    ("Salvia pratensis x nemorosa", "SPECIES", "SPECIES"),
+    ("Oxalis debilis d'Urv.", "SPECIES", "SPECIES"),
+])
+def test_name_rank_of_unmarked_names(name, reported, rank):
+    assert build_tree.name_rank(name, reported) == rank
 
 
-def test_build_gbif_images_skips_unusable_license(tmp_path, monkeypatch):
-    mm = tmp_path / "multimedia.txt"
-    mm.write_text(_make_multimedia_tsv([
-        {"gbifID": "g1", "type": "StillImage",
-         "identifier": "https://img.example.com/1.jpg", "license": "all rights reserved"},
-    ]))
-    monkeypatch.setattr(build_tree, "MULTIMEDIA_PATH", mm)
-    assert "123" not in build_tree._build_gbif_images({"g1": ("123", "", "", "")})
+def test_clean_name_drops_subgenus():
+    assert build_tree.clean_name("Sciurus (Sciurus) carolinensis Gmelin, 1788", "SPECIES") == \
+        build_tree.clean_name("Sciurus carolinensis", "SPECIES")
 
 
-def test_build_gbif_images_skips_non_image(tmp_path, monkeypatch):
-    mm = tmp_path / "multimedia.txt"
-    mm.write_text(_make_multimedia_tsv([
-        {"gbifID": "g1", "type": "Sound",
-         "identifier": "https://audio.example.com/1.mp3", "license": "CC0"},
-    ]))
-    monkeypatch.setattr(build_tree, "MULTIMEDIA_PATH", mm)
-    assert "123" not in build_tree._build_gbif_images({"g1": ("123", "", "", "")})
+def test_missing_lineages(tmp_path):
+    species = _base_row(taxonRank="SPECIES", taxonKey="1", speciesKey="1", scientificName="Opuntia humifusa Raf.", species="Opuntia humifusa")
+    form = {"taxonRank": "FORM", "taxonKey": "2", "scientificName": "Opuntia humifusa f. alba", "taxonomicStatus": "ACCEPTED"}
+    found = build_tree._missing_lineages(_make_csv([form, species], tmp_path))
+    [lineage] = found.values()
+    assert (lineage["species"], lineage["speciesKey"], lineage["genusKey"]) == ("Opuntia humifusa", "1", "2923968")
+    assert build_tree._missing_lineages(_make_csv([species], tmp_path)) == {}
 
 
-def test_build_gbif_images_accepts_image_format(tmp_path, monkeypatch):
-    mm = tmp_path / "multimedia.txt"
-    mm.write_text(_make_multimedia_tsv([
-        {"gbifID": "g1", "type": "", "format": "image/jpeg",
-         "identifier": "https://img.example.com/1.jpg", "license": "CC0"},
-    ]))
-    monkeypatch.setattr(build_tree, "MULTIMEDIA_PATH", mm)
-    result = build_tree._build_gbif_images({"g1": ("123", "", "", "")})
-    assert "123" in result
+# ===========================================================================
+# _scan_occurrences / _build_gbif_images / run_gbif_backup
+# ===========================================================================
+
+SPECIES_CATALOG = {"999": {"scientific_name": "Other_thing"}, "123": {"scientific_name": "Foo_bar"}}
 
 
-def test_build_gbif_images_keeps_better_score(tmp_path, monkeypatch):
-    mm = tmp_path / "multimedia.txt"
-    mm.write_text(_make_multimedia_tsv([
-        {"gbifID": "g1", "type": "StillImage",
-         "identifier": "https://img.example.com/bysa.jpg", "license": "CC BY-SA"},
-        {"gbifID": "g2", "type": "StillImage",
-         "identifier": "https://img.example.com/cc0.jpg", "license": "CC0"},
-    ]))
-    monkeypatch.setattr(build_tree, "MULTIMEDIA_PATH", mm)
-    gbif_to_taxon = {
-        "g1": ("123", "alive", "organism", "flowers"),
-        "g2": ("123", "alive", "organism", "flowers"),
-    }
-    result = build_tree._build_gbif_images(gbif_to_taxon)
-    assert result["123"]["gbif_backup_image"] == "https://img.example.com/cc0.jpg"
-
-
-def test_run_gbif_backup_no_files(tmp_path, monkeypatch):
+@pytest.fixture
+def gbif_files(tmp_path, monkeypatch):
+    """scan(occurrences, unmatched) and images(media rows), after one another."""
+    folder = tmp_path / "scan"
+    folder.mkdir()
+    monkeypatch.setattr(build_tree, "PARSE_WORKERS", 1)
+    monkeypatch.setattr(build_tree, "SCAN_DIR", tmp_path / "backup_scan")
     monkeypatch.setattr(build_tree, "OCCURRENCE_PATH", tmp_path / "occurrence.txt")
     monkeypatch.setattr(build_tree, "MULTIMEDIA_PATH", tmp_path / "multimedia.txt")
+
+    class Files:
+        def write(self, occurrences=None, media=None):
+            if occurrences is not None:
+                build_tree.OCCURRENCE_PATH.write_text(_make_occurrence_tsv(
+                    [{"scientificName": "Foo bar", "taxonRank": "SPECIES", **row} for row in occurrences]))
+            if media is not None:
+                build_tree.MULTIMEDIA_PATH.write_text(_make_multimedia_tsv(
+                    [{"type": "StillImage", "license": "CC0", "identifier": "https://img.example.com/1.jpg", **row} for row in media]))
+
+        def scan(self, occurrences, catalog=SPECIES_CATALOG, unmatched=frozenset()):
+            self.write(occurrences)
+            self.observations = build_tree._scan_occurrences(catalog, set(unmatched), folder)
+            ids, taxa, quality = (np.load(folder / f"{n}.npy").tolist() for n in ("ids", "taxa", "quality"))
+            keys = list(catalog)
+            return {i: (keys[t], q) for i, t, q in zip(ids, taxa, quality)}
+
+        def images(self, media, occurrences=({"gbifID": "1"},)):
+            self.scan(list(occurrences))
+            self.write(media=media)
+            keys = list(SPECIES_CATALOG)
+            return {keys[t]: fields["gbif_backup_image"] for t, fields in build_tree._build_gbif_images(folder).items()}
+
+    return Files()
+
+
+def test_scan_sorts_by_gbifid(gbif_files):
+    assert list(gbif_files.scan([{"gbifID": "7"}, {"gbifID": "2"}])) == [2, 7]
+
+
+def test_scan_routes_by_name_and_key(gbif_files):
+    found = gbif_files.scan([
+        {"gbifID": "1"}, {"gbifID": "2", "taxonKey": "999"},
+        {"gbifID": "3", "scientificName": "Unmatched species"}, {"gbifID": "", "taxonKey": "999"},
+    ])
+    assert {i: key for i, (key, _) in found.items()} == {1: "123", 2: "999"}
+
+
+def test_scan_subspecies(gbif_files):
+    catalog = {"456": {"scientific_name": "Foo_bar_subsp._baz"}}
+    found = gbif_files.scan([{"gbifID": "2", "scientificName": "Foo bar subsp. baz", "taxonRank": "SUBSPECIES"}], catalog)
+    assert found[2][0] == "456"
+
+
+def test_scan_skips_ambiguous_homonym(gbif_files):
+    catalog = {"123": {"scientific_name": "Foo_bar"}, "789": {"scientific_name": "Foo_bar"}}
+    assert gbif_files.scan([{"gbifID": "1"}], catalog) == {}
+
+
+@pytest.mark.parametrize(("properties", "evidence"), [
+    ("", ""), ("not-json", ""), ("[1]", ""),
+    (json.dumps({"evidenceOfPresence": "Organism"}), "organism"),
+    (json.dumps({"evidenceOfPresence": ["organism", "track"]}), "organism,track"),
+    (json.dumps({"evidenceOfPresence": None}), ""),
+])
+def test_evidence(properties, evidence):
+    assert build_tree._evidence(properties) == evidence
+
+
+def test_scan_collects_an_observation_id_for_unmatched_taxa(gbif_files):
+    gbif_files.scan([{"gbifID": "1", "catalogNumber": "55"}, {"gbifID": "2", "catalogNumber": "66"},
+                     {"gbifID": "3", "catalogNumber": "77", "taxonKey": "999"}], unmatched={"123"})
+    assert gbif_files.observations == {"123": "55"}
+
+
+def test_images_basic(gbif_files):
+    assert gbif_files.images([{"gbifID": "1"}]) == {"123": "https://img.example.com/1.jpg"}
+
+
+@pytest.mark.parametrize("row", [
+    {"gbifID": "1", "license": "all rights reserved"},
+    {"gbifID": "1", "type": "Sound"},
+    {"gbifID": "1", "identifier": ""},
+    {"gbifID": "404"},
+    {"gbifID": "0"},
+])
+def test_images_skips(gbif_files, row):
+    assert gbif_files.images([row]) == {}
+
+
+def test_images_accepts_image_format(gbif_files):
+    assert "123" in gbif_files.images([{"gbifID": "1", "type": "", "format": "image/jpeg"}])
+
+
+def test_images_of_no_occurrences(gbif_files):
+    assert gbif_files.images([{"gbifID": "1"}], occurrences=()) == {}
+
+
+@pytest.mark.parametrize(("batch", "part_bytes"), [(200_000, 1 << 30), (1, 1 << 30), (200_000, 60)])
+def test_images_keeps_the_best(gbif_files, monkeypatch, batch, part_bytes):
+    monkeypatch.setattr(build_tree, "_IMAGE_BATCH", batch)
+    monkeypatch.setattr(build_tree, "_PART_BYTES", part_bytes)
+    good, bad = {"vitality": "alive"}, {"vitality": "dead"}
+    url = "https://img.example.com/{}.jpg".format
+    # A living one first, then the better license, then the first
+    media = [
+        {"gbifID": "1", "identifier": url("dead_cc0")},
+        {"gbifID": "2", "identifier": url("alive_bysa"), "license": "CC BY-SA"},
+        {"gbifID": "3", "identifier": url("alive_cc0")},
+        {"gbifID": "4", "identifier": url("alive_cc0_later")},
+    ]
+    occurrences = [{"gbifID": "1", **bad}, {"gbifID": "2", **good}, {"gbifID": "3", **good}, {"gbifID": "4", **good}]
+    assert gbif_files.images(media, occurrences) == {"123": url("alive_cc0")}
+
+
+def test_run_gbif_backup_no_files(gbif_files):
     assert build_tree.run_gbif_backup({"123": {}}) == (0, 0)
 
 
-def test_run_gbif_backup_updates_catalog(tmp_path, monkeypatch):
-    occ = tmp_path / "occurrence.txt"
-    mm = tmp_path / "multimedia.txt"
-    occ.write_text(_make_occurrence_tsv([
-        {"gbifID": "g1", "scientificName": "Foo bar", "taxonRank": "SPECIES"},
-    ]))
-    mm.write_text(_make_multimedia_tsv([
-        {"gbifID": "g1", "type": "StillImage",
-         "identifier": "https://img.example.com/1.jpg", "license": "CC0"},
-    ]))
-    monkeypatch.setattr(build_tree, "OCCURRENCE_PATH", occ)
-    monkeypatch.setattr(build_tree, "MULTIMEDIA_PATH", mm)
-    catalog = {"123": {"scientific_name": "Foo_bar"}}
+def test_run_gbif_backup_updates_catalog(gbif_files):
+    gbif_files.write([{"gbifID": "1"}], [{"gbifID": "1", "rightsHolder": "Jane Doe"}])
+    catalog = {"999": {"scientific_name": "Other_thing"}, "123": {"scientific_name": "Foo_bar"}}
     assert build_tree.run_gbif_backup(catalog) == (1, 0)
-    assert "gbif_backup_image" in catalog["123"]
+    assert catalog["123"]["gbif_backup_image_attribution"] == "Jane Doe"
+    assert "gbif_backup_image" not in catalog["999"]
+    assert not build_tree.SCAN_DIR.exists()
 
 
 # ===========================================================================
@@ -1575,54 +1621,6 @@ def test_update_name_index_skips_empty_normalized_key():
         "combined_name_index": {},
     }
     assert build_tree.update_name_index(payload) == 0
-
-
-def test_build_gbif_to_taxon_invalid_dynamic_properties(tmp_path, monkeypatch):
-    occ = tmp_path / "occurrence.txt"
-    occ.write_text(_make_occurrence_tsv([
-        {"gbifID": "g1", "scientificName": "Foo bar",
-         "taxonRank": "SPECIES", "dynamicProperties": "not-json"},
-    ]))
-    monkeypatch.setattr(build_tree, "OCCURRENCE_PATH", occ)
-    result = build_tree._build_gbif_to_taxon(SPECIES_CATALOG)
-    assert result["g1"][2] == ""  # evidence remains empty on parse error
-
-
-def test_build_gbif_images_skips_unmatched_gbifid(tmp_path, monkeypatch):
-    mm = tmp_path / "multimedia.txt"
-    mm.write_text(_make_multimedia_tsv([
-        {"gbifID": "unmatched", "type": "StillImage",
-         "identifier": "https://img.example.com/x.jpg", "license": "CC0"},
-    ]))
-    monkeypatch.setattr(build_tree, "MULTIMEDIA_PATH", mm)
-    result = build_tree._build_gbif_images({})  # empty mapping → nothing matches
-    assert result == {}
-
-
-def test_build_gbif_images_skips_empty_identifier(tmp_path, monkeypatch):
-    mm = tmp_path / "multimedia.txt"
-    mm.write_text(_make_multimedia_tsv([
-        {"gbifID": "g1", "type": "StillImage", "identifier": "", "license": "CC0"},
-    ]))
-    monkeypatch.setattr(build_tree, "MULTIMEDIA_PATH", mm)
-    assert "123" not in build_tree._build_gbif_images({"g1": ("123", "", "", "")})
-
-
-def test_build_gbif_images_keeps_first_when_second_worse(tmp_path, monkeypatch):
-    mm = tmp_path / "multimedia.txt"
-    mm.write_text(_make_multimedia_tsv([
-        {"gbifID": "g1", "type": "StillImage",
-         "identifier": "https://img.example.com/cc0.jpg", "license": "CC0"},
-        {"gbifID": "g2", "type": "StillImage",
-         "identifier": "https://img.example.com/bysa.jpg", "license": "CC BY-SA"},
-    ]))
-    monkeypatch.setattr(build_tree, "MULTIMEDIA_PATH", mm)
-    gbif_to_taxon = {
-        "g1": ("123", "alive", "organism", "flowers"),
-        "g2": ("123", "alive", "organism", "flowers"),
-    }
-    result = build_tree._build_gbif_images(gbif_to_taxon)
-    assert result["123"]["gbif_backup_image"] == "https://img.example.com/cc0.jpg"
 
 
 # ===========================================================================

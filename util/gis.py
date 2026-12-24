@@ -260,6 +260,10 @@ def sample_vector_batch(path: Path, field: str, lats: np.ndarray, lons: np.ndarr
     x, y = wgs84_to_mercator(lons, lats)
     geoms = gdf.geometry.values
     field_vals = gdf[field].to_numpy(dtype=np.float64)
+    # Prepared polygons (indexed edges) test many points ~20x faster. Copies:
+    # preparing changes a geometry in place, and the layer's own are shared
+    # between threads in the API.
+    prepared: dict = {}
 
     for start in range(0, n, _VECTOR_BATCH_CHUNK_SIZE):
         end = min(start + _VECTOR_BATCH_CHUNK_SIZE, n)
@@ -275,7 +279,10 @@ def sample_vector_batch(path: Path, field: str, lats: np.ndarray, lons: np.ndarr
         for cand_idx in candidates:
             if not unresolved.any():
                 break
-            hit = shapely.intersects(geoms[cand_idx], chunk_pts) & unresolved
+            if cand_idx not in prepared:
+                prepared[cand_idx] = shapely.from_wkb(shapely.to_wkb(geoms[cand_idx]))
+                shapely.prepare(prepared[cand_idx])
+            hit = shapely.intersects(prepared[cand_idx], chunk_pts) & unresolved
             if hit.any():
                 chunk_out[hit] = field_vals[cand_idx]
                 unresolved &= ~hit
@@ -375,7 +382,10 @@ def _apply_point_elevation_correction(
     li, lo = grid_indices(lat, lon, ny, nx, mode, step)
     lat_arr = np.array([li], dtype=np.int32)
     lon_arr = np.array([lo], dtype=np.int32)
-    model_elev = float(_read_model_elevation(model, lat_arr, lon_arr)[0])
+    try:
+        model_elev = float(_read_model_elevation(model, lat_arr, lon_arr)[0])
+    except Exception:
+        return val
     if not np.isfinite(model_elev):
         return val
 

@@ -14,18 +14,14 @@ A layer without a local file can be read from another machine
 Missing values: NaN in a layer column means "sampled, no data here" (ocean,
 outside the raster) and is never looked at again, because carry_forward keeps
 it. NULL means "not sampled yet" and is retried by the next run. So a read
-that fails must never give NaN: it raises, the stage stops before anything is
-written to occurrences.parquet, and `rebuild.py --stage enrich_tree` redoes
-it. A layer whose file doesn't exist at all is left NULL.
+that fails must never give NaN: it raises, the stage stops, and `rebuild.py
+--stage enrich_tree` keeps the batches that were finished and does the rest. A layer whose file doesn't exist at all is left NULL.
 
-Rows needing enrichment are streamed directly out of occurrences.parquet via
-one DuckDB query (rather than opened file-by-file per taxon), in row_limit-
-sized batches ordered by hilbertIdx. Each batch's sampled values are staged
-to a small parquet file instead of being written back immediately; once all
-batches are processed, one DuckDB pass joins every staged update into
-occurrences.parquet and rewrites it — replacing what used to be a
-read-modify-atomic-rewrite of every taxon's file, once per batch it
-appeared in.
+The rows that need anything are first written to a worklist, ordered by
+hilbertIdx, and sampled ROW_LIMIT at a time. A batch's values are staged with the
+rows' positions in occurrences.parquet; once all batches are through, the file is
+rewritten with them in one pass (util.temporal.apply_staged_updates), a row group
+at a time.
 """
 
 from __future__ import annotations
@@ -61,7 +57,7 @@ from util.isolation import run_isolated
 from util.memory import DUCKDB_MEMORY_LIMIT
 from util.remote_layers import retry_reads, serve_remote_layers
 from util.taxa import load_catalog
-from util.temporal import apply_staged_updates, has_staged_updates
+from util.temporal import ROW_COL, apply_staged_updates, has_staged_updates, stage_table
 from util.tiles import resolve_layer_path
 
 CONFIG = load_config("global")
@@ -72,13 +68,7 @@ LAYERS_DIR = Path("data/gis/layers")
 CATALOG_PATH = Path("config/gis/catalog.json")
 ROW_LIMIT = 2_500_000
 
-# _finalize_enrichment's LEFT JOIN + ORDER BY over the full occurrences
-# table (tens of millions of rows) OOM-killed at ~58GB RSS with a bare
-# duckdb.connect() — the same failure mode fixed in scripts/carry_forward.py
-# and scripts/populate_tree.py's _duckdb_connect. memory_limit/temp_directory
-# let it spill instead of crashing; preserve_insertion_order=false drops the
-# default per-thread row-order buffering that isn't needed since the query
-# already has its own explicit ORDER BY.
+# Writing the worklist sorts up to every row: let DuckDB spill, not grow.
 _DUCKDB_SPILL_DIR = Path("data/tmp/duckdb_spill")
 _DUCKDB_MEMORY_LIMIT = DUCKDB_MEMORY_LIMIT
 
@@ -165,7 +155,7 @@ def _existing_columns(occurrences_file: Path | None = None) -> set[str]:
     call time), not `= OCCURRENCES_FILE` — a literal default is bound once
     at function-definition time, so it would never see a later
     patch.object(et, "OCCURRENCES_FILE", ...) override and every caller that
-    calls this bare (e.g. _iter_worklist_batches) would silently read
+    calls this bare (e.g. _write_worklist) would silently read
     whatever OCCURRENCES_FILE pointed at when this module was first
     imported instead of the current value.
     """
@@ -220,123 +210,84 @@ def _scope_taxon_keys(root_keys: str | int | Iterable[str | int]) -> list[str] |
     return list(keys) if found_any else None
 
 
+_NEEDS_BITS = 62  # layers per needs_* column of the worklist
+_WORKLIST_ROW_GROUP = 250_000
+
+
 def _write_worklist(
     layer_ids: list[str],
     root_keys: str | int | Iterable[str | int],
     *,
-    row_limit: int,
     worklist_path: Path,
-) -> tuple[list[str], list[str]] | None:
-    """Write the worklist (rows missing >=1 target layer) to worklist_path, sorted
-    by hilbertIdx in row groups of row_limit rows. Returns (present, absent)
-    layer ids, or None when there's nothing in scope.
+) -> int:
+    """Write the worklist to worklist_path: the rows missing one of the layers,
+    sorted by hilbertIdx. Returns how many there are.
 
-    Runs a single DuckDB scan over occurrences.parquet instead of opening one
-    file per leaf taxon. Layers with no column yet in the file are treated as
-    entirely missing (every in-scope row needs them) — same semantics as the
-    old per-taxon "column absent" case, just evaluated once globally instead
-    of file-by-file, since the schema is now shared by every row.
+    Which layers a row misses is a bit each, in layer_ids' order, in the columns
+    needs_0, needs_1, ... A layer that has no column in the file yet is missing
+    for every row. The sort carries nothing else but coordinates and the row's
+    position: with the layers' own columns it was several times the size.
     """
     if not layer_ids or not OCCURRENCES_FILE.exists():
-        return None
+        return 0
     scope_keys = _scope_taxon_keys(root_keys)
     if scope_keys is None:
-        return None
+        return 0
 
     existing = _existing_columns()
-    present_layer_ids = [lid for lid in layer_ids if lid in existing]
-    absent_layer_ids = [lid for lid in layer_ids if lid not in existing]
-
-    select_cols = ["catalogNumber", "hilbertIdx", "decimalLatitude", "decimalLongitude", *present_layer_ids]
-    col_list = ", ".join(f'"{c}"' for c in select_cols)
-
-    where = '"taxon_key" IN (SELECT "taxon_key" FROM scope_keys)'
-    if present_layer_ids and not absent_layer_ids:
-        null_check = " OR ".join(f'"{lid}" IS NULL' for lid in present_layer_ids)
-        where += f" AND ({null_check})"
-    # If any layer is entirely absent, every in-scope row is missing it —
-    # no null-check predicate needed, the scope filter alone selects everything.
-
-    sql = (
-        f"SELECT {col_list} FROM read_parquet('{OCCURRENCES_FILE.as_posix()}') "
-        f"WHERE {where} ORDER BY hilbertIdx"
-    )
-    # The ORDER BY has to finish before the first row comes out, and streaming
-    # it straight from DuckDB kept the whole sorted result (every pending row
-    # with every layer column) in memory until the last batch: 21.6 GB before
-    # any raster was loaded at 11.6M pending rows (Dec 2026). Writing it to a
-    # file lets DuckDB spill within its limit and free everything; batches
-    # are then read back one at a time.
+    masks = [
+        " | ".join(
+            f"((\"{lid}\" IS NULL)::BIGINT << {bit})" if lid in existing else f"(1::BIGINT << {bit})"
+            for bit, lid in enumerate(layer_ids[first:first + _NEEDS_BITS])
+        )
+        for first in range(0, len(layer_ids), _NEEDS_BITS)
+    ]
+    needs = [f"needs_{i}" for i in range(len(masks))]
+    # To a file, not streamed: DuckDB can then spill within its limit and free
+    # everything before the first raster is loaded.
     con = _duckdb_connect()
     try:
         con.register("scope_keys", pa.table({"taxon_key": pa.array(scope_keys, type=pa.string())}))
-        con.execute(
-            f"COPY ({sql}) TO '{worklist_path.as_posix()}' "
-            f"(FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE {row_limit})"
-        )
+        con.execute(f"""
+            COPY (
+                SELECT * FROM (
+                    SELECT file_row_number AS "{ROW_COL}", "hilbertIdx", "decimalLatitude", "decimalLongitude",
+                           {", ".join(f"{mask} AS {name}" for mask, name in zip(masks, needs))}
+                    FROM read_parquet('{OCCURRENCES_FILE.as_posix()}', file_row_number=true)
+                    WHERE "taxon_key" IN (SELECT "taxon_key" FROM scope_keys)
+                ) WHERE {" OR ".join(f"{name} <> 0" for name in needs)}
+                ORDER BY "hilbertIdx"
+            ) TO '{worklist_path.as_posix()}' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE {_WORKLIST_ROW_GROUP})
+        """)
     finally:
         con.close()
-    return present_layer_ids, absent_layer_ids
+    return pq.read_metadata(worklist_path).num_rows
 
 
 def _worklist_path() -> Path:
     return OCCURRENCES_FILE.parent / ".enrich_worklist.tmp.parquet"
 
 
-def _iter_worklist_batches(
-    layer_ids: list[str],
-    root_keys: str | int | Iterable[str | int],
-    *,
-    row_limit: int,
-) -> Iterable[pa.Table]:
-    """Stream worklist batches (rows missing >=1 target layer), row_limit rows at a time.
-
-    Runs a single DuckDB scan over occurrences.parquet instead of opening one
-    file per leaf taxon. Layers with no column yet in the file are treated as
-    entirely missing (every in-scope row needs them).
-    """
-    worklist_path = _worklist_path()
-    try:
-        layer_split = _write_worklist(layer_ids, root_keys, row_limit=row_limit, worklist_path=worklist_path)
-        if layer_split is None:
-            return
-        present_layer_ids, absent_layer_ids = layer_split
-        batch_count = 0
-        for record_batch in pq.ParquetFile(worklist_path).iter_batches(batch_size=row_limit):
-            table = pa.Table.from_batches([record_batch])
-            if table.num_rows == 0:
-                continue
-            batch_count += 1
-            print(f"[worklist] batch {batch_count}: {table.num_rows} rows pending GIS lookup")
-            yield _build_worklist_chunk(table, present_layer_ids, absent_layer_ids)
-    finally:
-        worklist_path.unlink(missing_ok=True)
-
-
-def _build_worklist_chunk(
-    table: pa.Table, present_layer_ids: list[str], absent_layer_ids: list[str]
-) -> pa.Table:
-    """Attach a per-row missingLayers list, derived from null present-layer values
-    plus every absent layer (which is missing for every row by definition)."""
-    n = table.num_rows
-    all_ids = present_layer_ids + absent_layer_ids
-    needs = np.ones((n, len(all_ids)), dtype=bool)
-    for i, lid in enumerate(present_layer_ids):
-        needs[:, i] = np.asarray(pc.is_null(table.column(lid)))
+def _read_worklist(worklist_path: Path, first: int, n: int, layer_ids: list[str]) -> pa.Table:
+    """n rows of the worklist from row `first` on, with a list per row of the
+    layers it misses."""
+    file = pq.ParquetFile(worklist_path)
+    ends = np.cumsum([file.metadata.row_group(i).num_rows for i in range(file.metadata.num_row_groups)])
+    groups = range(int(np.searchsorted(ends, first, side="right")), int(np.searchsorted(ends, first + n)) + 1)
+    groups = [g for g in groups if g < len(ends)]
+    before = int(ends[groups[0] - 1]) if groups and groups[0] else 0
+    table = file.read_row_groups(groups).slice(first - before, n)
+    needs = np.column_stack([
+        (table.column(f"needs_{i // _NEEDS_BITS}").to_numpy() >> (i % _NEEDS_BITS)) & 1 for i in range(len(layer_ids))
+    ]).astype(bool)
     # Dictionary-encoded: this can be hundreds of millions of entries.
     missing_layers = pa.ListArray.from_arrays(
         pa.array(np.r_[0, np.cumsum(needs.sum(axis=1))], type=pa.int32()),
         pa.DictionaryArray.from_arrays(
-            pa.array(np.nonzero(needs)[1], type=pa.int32()), pa.array(all_ids, type=pa.string()),
+            pa.array(np.nonzero(needs)[1], type=pa.int32()), pa.array(layer_ids, type=pa.string()),
         ),
     )
-    return pa.table({
-        "catalogNumber":    table.column("catalogNumber"),
-        "hilbertIdx":       table.column("hilbertIdx"),
-        "decimalLatitude":  table.column("decimalLatitude"),
-        "decimalLongitude": table.column("decimalLongitude"),
-        "missingLayers":    missing_layers,
-    })
+    return table.select([ROW_COL, "hilbertIdx", "decimalLatitude", "decimalLongitude"]).append_column("missingLayers", missing_layers)
 
 
 def _sample_cog_batch(
@@ -366,11 +317,10 @@ def _sample_cog_batch(
 def _process_batch(worklist: pa.Table, layers: list[dict]) -> pa.Table | None:
     """Sample all layers for every row in the worklist.
 
-    Returns a staging table of (catalogNumber, <sampled layer columns...>) for
-    rows that received at least one value, or None if nothing was sampled.
-    Columns are null for any row/layer combination this batch didn't touch,
-    so a later ``COALESCE(update, existing)`` join leaves untouched values
-    alone instead of clobbering them.
+    Returns a staging table of (ROW_COL, <sampled layer columns...>), in file
+    order, for rows that received at least one value, or None if nothing was
+    sampled. Columns are null for any row/layer combination this batch didn't
+    touch, which leaves the value there alone.
     """
     print(f"[process] batch start  rss={_rss_mb():.0f}MB  rows={worklist.num_rows}")
     if worklist.num_rows == 0:
@@ -379,7 +329,7 @@ def _process_batch(worklist: pa.Table, layers: list[dict]) -> pa.Table | None:
 
     lats = worklist["decimalLatitude"].to_numpy().astype(float)
     lons = worklist["decimalLongitude"].to_numpy().astype(float)
-    catalogs = worklist["catalogNumber"].cast(pa.string())
+    positions = worklist[ROW_COL].to_numpy()
 
     # Determine which rows need each layer
     missing = worklist["missingLayers"].combine_chunks()
@@ -487,7 +437,7 @@ def _process_batch(worklist: pa.Table, layers: list[dict]) -> pa.Table | None:
         layer_mask[lid] = m
 
     # Build one staging column per sampled layer, null everywhere this batch
-    # didn't sample that row (so the later COALESCE join leaves those alone —
+    # didn't sample that row (so what the row has is left alone —
     # NaN is a real "sampled, no coverage" value and must stay distinguishable
     # from "not touched this batch").
     row_has_update = np.zeros(n_worklist, dtype=bool)
@@ -504,9 +454,11 @@ def _process_batch(worklist: pa.Table, layers: list[dict]) -> pa.Table | None:
         pa.default_memory_pool().release_unused()
         return None
 
-    idx = pa.array(np.where(row_has_update)[0])
+    updated = np.flatnonzero(row_has_update)
+    updated = updated[np.argsort(positions[updated])]
+    idx = pa.array(updated)
     staging = pa.table({
-        "catalogNumber": pa.array(catalogs, type=pa.string()).take(idx),
+        ROW_COL: pa.array(positions[updated], type=pa.int64()),
         **{lid: arr.take(idx) for lid, arr in update_arrays.items()},
     })
 
@@ -529,111 +481,17 @@ def _sample_cog(
     return [None if np.isnan(v) else float(v) for v in arr]
 
 
-def _write_staging_batch(batch_idx: int, table: pa.Table | None, staging_dir: Path | None = None) -> None:
-    if table is None or table.num_rows == 0:
-        return
-    if staging_dir is None:
-        staging_dir = STAGING_DIR
-    staging_dir.mkdir(parents=True, exist_ok=True)
-    pq.write_table(table, staging_dir / f"batch_{batch_idx:05d}.parquet")
-
-
-def _finalize_enrichment(
-    layer_ids: list[str],
-    occurrences_file: Path | None = None,
-    staging_dir: Path | None = None,
-) -> None:
-    """Join every staged batch's updates into occurrences.parquet in one pass,
-    and drop any GIS/temporal columns no longer in the layer catalog.
-
-    Replaces what used to be a read-modify-atomic-rewrite of every taxon's
-    file, once per worklist batch it appeared in, with a single rewrite of
-    the whole consolidated file.
-
-    occurrences_file/staging_dir default to None (resolved to the module
-    globals below, at call time) rather than being bound as literal default
-    values — Python evaluates a `= OCCURRENCES_FILE`-style default exactly
-    once, at function-definition time, so it would freeze whatever the
-    global was at import time and never see a later `patch.object(et,
-    "OCCURRENCES_FILE", ...)` override, breaking every existing caller that
-    relies on patching the module global and calling with just layer_ids.
-
-    Explicit parameters (rather than only reading the globals directly) still
-    matter because main() runs this in a spawned subprocess (see its call
-    site) — spawn re-imports this module fresh in the child, so any runtime
-    override of the OCCURRENCES_FILE/STAGING_DIR globals (tests patch them;
-    a future caller might too) would silently be lost and this would
-    operate on the wrong file. Confirmed by test_main_processes_batch_and_finalizes
-    failing exactly this way before this fix — bio1 never landed because the
-    child fell back to the real default path instead of the patched one.
-    """
-    if occurrences_file is None:
-        occurrences_file = OCCURRENCES_FILE
-    if staging_dir is None:
-        staging_dir = STAGING_DIR
-    staged = list(staging_dir.glob("*.parquet")) if staging_dir.exists() else []
-    existing = _existing_columns(occurrences_file)
-    stale = _stale_gis_columns(layer_ids, existing)
-    if not staged and not stale:
-        return
-
-    con = _duckdb_connect()
-    try:
-        base_cols = [
-            r[0] for r in con.execute(
-                f"DESCRIBE SELECT * FROM read_parquet('{occurrences_file.as_posix()}') LIMIT 0"
-            ).fetchall()
-        ]
-
-        update_cols: list[str] = []
-        if staged:
-            staging_glob = (staging_dir / "*.parquet").as_posix()
-            update_cols = [
-                r[0] for r in con.execute(
-                    f"DESCRIBE SELECT * FROM read_parquet('{staging_glob}', union_by_name=True) LIMIT 0"
-                ).fetchall()
-                if r[0] != "catalogNumber"
-            ]
-            # A catalogNumber should only appear in one batch's staging output
-            # (each worklist row is scanned once per run), but dedupe defensively.
-            con.execute(f"""
-                CREATE OR REPLACE TEMP VIEW updates AS
-                SELECT * FROM read_parquet('{staging_glob}', union_by_name=True)
-                QUALIFY row_number() OVER (PARTITION BY "catalogNumber") = 1
-            """)
-
-        overlapping = [c for c in update_cols if c in base_cols]
-        new_cols = [c for c in update_cols if c not in base_cols]
-        exclude_cols = sorted(set(overlapping) | set(stale))
-
-        select_parts = ["o.*"]
-        if exclude_cols:
-            select_parts[0] += " EXCLUDE (" + ", ".join(f'"{c}"' for c in exclude_cols) + ")"
-        if overlapping:
-            select_parts.append(", ".join(f'COALESCE(u."{c}", o."{c}") AS "{c}"' for c in overlapping))
-        if new_cols:
-            select_parts.append(", ".join(f'u."{c}"' for c in new_cols))
-        select_clause = ", ".join(select_parts)
-
-        from_clause = f"read_parquet('{occurrences_file.as_posix()}') o"
-        if staged:
-            from_clause += ' LEFT JOIN updates u USING ("catalogNumber")'
-
-        tmp_dest = occurrences_file.with_suffix(".parquet.tmp")
-        con.execute(f"""
-            COPY (
-                SELECT {select_clause} FROM {from_clause} ORDER BY taxon_key
-            ) TO '{tmp_dest.as_posix()}' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 50000)
-        """)
-    finally:
-        con.close()
-    tmp_dest.replace(occurrences_file)
+def _finalize_enrichment(layer_ids: list[str], occurrences_file: Path, staging_dir: Path) -> None:
+    """Put every staged batch into occurrences.parquet in one pass, and drop any
+    GIS/temporal columns no longer in the layer catalog."""
+    stale = _stale_gis_columns(layer_ids, _existing_columns(occurrences_file))
+    apply_staged_updates(occurrences_file, staging_dir, drop=stale)
     if stale:
         print(f"[finalize] dropped stale columns: {stale}")
 
 
-def _sample_batches(layers: list[dict], staging_dir: Path) -> None:
-    """Stream the worklist and stage every batch's sampled values to staging_dir."""
+def _sample_batches(layers: list[dict], occurrences_file: Path, staging_dir: Path) -> None:
+    """Write the worklist, then sample it and stage the values batch by batch."""
     layer_ids = [layer["id"] for layer in layers]
     catalog = load_catalog()
     missing_roots = [r for r in CONFIG.taxonomy_roots if str(r) not in catalog]
@@ -647,52 +505,28 @@ def _sample_batches(layers: list[dict], staging_dir: Path) -> None:
     # instead of ~12 GB (Dec 2026).
     worklist_path = _worklist_path()
     try:
-        layer_split = _write_worklist(
-            layer_ids, CONFIG.taxonomy_roots, row_limit=ROW_LIMIT, worklist_path=worklist_path
-        )
-        if layer_split is None:
-            return
-        present_layer_ids, absent_layer_ids = layer_split
-        # Batch boundaries come from iter_batches (row groups can't be relied
-        # on: DuckDB doesn't split below its own minimum). Counting reads one
-        # small column; each child re-reads the same stream to its batch.
-        n_batches = sum(
-            1 for _ in pq.ParquetFile(worklist_path).iter_batches(batch_size=ROW_LIMIT, columns=["catalogNumber"])
-        )
+        n_rows = _write_worklist(layer_ids, CONFIG.taxonomy_roots, worklist_path=worklist_path)
+        print(f"[worklist] {n_rows:,} rows need values", flush=True)
+        n_batches = -(-n_rows // ROW_LIMIT)
         for i in range(n_batches):
+            t0 = time.monotonic()
             peak_mb = run_isolated(
-                _sample_worklist_batch,
-                worklist_path, i, ROW_LIMIT, present_layer_ids, absent_layer_ids, layers, staging_dir,
+                _sample_worklist_batch, worklist_path, i * ROW_LIMIT, ROW_LIMIT, layers, occurrences_file, staging_dir,
             )
-            print(f"[memory] batch {i + 1}/{n_batches}: peak RSS {peak_mb / 1024:.1f} GB", flush=True)
+            print(f"[memory] batch {i + 1}/{n_batches}: peak RSS {peak_mb / 1024:.1f} GB, {time.monotonic() - t0:.0f}s", flush=True)
     finally:
         worklist_path.unlink(missing_ok=True)
 
 
 def _sample_worklist_batch(
-    worklist_path: Path,
-    batch_idx: int,
-    row_limit: int,
-    present_layer_ids: list[str],
-    absent_layer_ids: list[str],
-    layers: list[dict],
-    staging_dir: Path,
+    worklist_path: Path, first: int, n: int, layers: list[dict], occurrences_file: Path, staging_dir: Path,
 ) -> None:
-    """Sample worklist batch batch_idx and stage the result. Runs in its own process."""
-    record_batch = None
-    for i, rb in enumerate(pq.ParquetFile(worklist_path).iter_batches(batch_size=row_limit)):
-        if i == batch_idx:
-            record_batch = rb
-            break
-    if record_batch is None or record_batch.num_rows == 0:
-        return
-    table = pa.Table.from_batches([record_batch])
-    del record_batch
-    print(f"[worklist] processing batch {batch_idx + 1}: {table.num_rows} rows pending GIS lookup", flush=True)
-    batch = _build_worklist_chunk(table, present_layer_ids, absent_layer_ids)
-    del table
+    """Sample n rows of the worklist and stage the result. Runs in its own process."""
+    batch = _read_worklist(worklist_path, first, n, [layer["id"] for layer in layers])
+    print(f"[worklist] processing batch: {batch.num_rows} rows from {first} on pending GIS lookup", flush=True)
     staging = _process_batch(batch, layers)
-    _write_staging_batch(batch_idx + 1, staging, staging_dir)
+    if staging is not None:
+        stage_table(occurrences_file, staging_dir, staging)
 
 
 def main() -> None:
@@ -701,18 +535,16 @@ def main() -> None:
         layers = [layer for layer in layers if layer["id"] in VARS_TO_ENRICH]
     layer_ids = [layer["id"] for layer in layers]
 
-    # Both phases run isolated (see util.isolation). Sampling
-    # ends holding ~35GB RSS (worklist DuckDB scan, rasterio/GDAL buffers,
-    # in-RAM raster arrays). Finalize used to be the only spawned phase, but
-    # the parent then sat in join() still holding all of that, stacked on top
-    # of finalize's own 28GB DuckDB limit — OOM-killed (parent at 38.5GB
-    # RSS+swap, child at 26.5GB) once occurrences.parquet grew past ~67M rows.
-    shutil.rmtree(STAGING_DIR, ignore_errors=True)
-    # Refer to rows by position, and finalize reorders them.
+    # Both phases run isolated (see util.isolation): what sampling leaves in
+    # memory must not add to the rewrite.
+    # Batches that a stopped run had finished: with these in, the worklist only
+    # has what is still missing. (Dropped if they are of another file.)
+    if STAGING_DIR.exists():
+        run_isolated(apply_staged_updates, OCCURRENCES_FILE, STAGING_DIR)
     if has_staged_updates(OCCURRENCES_FILE):
         run_isolated(apply_staged_updates, OCCURRENCES_FILE)
     with serve_remote_layers():
-        run_isolated(_sample_batches, layers, STAGING_DIR)
+        run_isolated(_sample_batches, layers, OCCURRENCES_FILE, STAGING_DIR)
 
     print("[finalize] merging staged updates into occurrences.parquet...")
     run_isolated(_finalize_enrichment, layer_ids, OCCURRENCES_FILE, STAGING_DIR)

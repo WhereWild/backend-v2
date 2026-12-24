@@ -909,10 +909,10 @@ def _apply_temporal_updates(
     return result
 
 
-# Requests an upload may make per weather variable, about a minute in all for
-# files of many places. A year back is 18 files per place, so an upload with
+# Blocks of weather files an upload may read per weather variable. This many take
+# about half a minute in all. A year back is 18 files per place, so an upload with
 # more places than that allows gets the shorter windows only.
-_UPLOAD_MAX_REQUESTS = int(os.environ.get("UPLOAD_MAX_WEATHER_REQUESTS", "400"))
+_UPLOAD_MAX_REQUESTS = int(os.environ.get("UPLOAD_MAX_WEATHER_REQUESTS", "6000"))
 _UPLOAD_MIN_WINDOW_H = 168
 _UPLOAD_FILES_AT_ONCE = 4
 
@@ -925,8 +925,8 @@ def _affordable_windows(occ_table: pa.Table, layer: TemporalLayer) -> list[int]:
     obs = locate(occ_table, layer, index.resolution)
     while len(windows) > 1 and windows[-1] > _UPLOAD_MIN_WINDOW_H:
         reach = max(window_steps(index.resolution, tuple(windows)).values())
-        needs = plan_files({variable: index}, [(obs, split_units(obs, reach))], float("inf"))
-        if sum(len(need.cells) for need in needs) <= _UPLOAD_MAX_REQUESTS:
+        needs = plan_files({variable: index}, [(obs, split_units(obs, reach))])
+        if sum(len(need.blocks) for need in needs) <= _UPLOAD_MAX_REQUESTS:
             break
         windows.pop()
     return windows
@@ -935,23 +935,21 @@ def _affordable_windows(occ_table: pa.Table, layer: TemporalLayer) -> list[int]:
 def _process_one_layer(
     layer: TemporalLayer,
     occ_table: pa.Table,
-    raw_cache: dict | None = None,
+    cache_dir: str,
     windows: list[int] | None = None,
 ) -> dict[str, dict[str, list[tuple[np.ndarray, np.ndarray]]]]:
-    """The updates of a single temporal layer, only reading the grid cells it
-    needs. Layers are independent and run at the same time; raw_cache holds
-    what they have read, by file."""
-    memory = {} if raw_cache is None else raw_cache
+    """The updates of a single temporal layer. Layers are independent and run at
+    the same time; cache_dir has the parts of weather files they got."""
     indices = layer_indices(layer)
     index = next(iter(indices.values()))
     steps = window_steps(index.resolution, tuple(windows or layer.windows))
     obs = locate(occ_table, layer, index.resolution)
     units = split_units(obs, max(steps.values()))
-    needs = plan_files(indices, [(obs, units)], float("inf"))
+    needs = plan_files(indices, [(obs, units)])
     with ThreadPoolExecutor(max_workers=_UPLOAD_FILES_AT_ONCE) as pool:
-        for future in [pool.submit(fetch_file, need, layer.model, "", memory) for need in needs]:
+        for future in [pool.submit(fetch_file, need, layer.model, cache_dir) for need in needs]:
             future.result()
-    reader = SeriesReader(indices, needs, layer.model, "", memory)
+    reader = SeriesReader(indices, layer.model, cache_dir)
     return {"__upload__": window_values(layer, obs, units, reader, steps, index.resolution, index.latest_end_time)}
 
 
@@ -961,7 +959,8 @@ _UPLOAD_TEMPORAL_WORKERS = 9
 
 
 def enrich_with_temporal(df: pd.DataFrame) -> pd.DataFrame:
-    """Add ERA5 time-windowed statistics via HTTP range requests (no local cache).
+    """Add ERA5 time-windowed statistics. Fetches the needed parts of the weather
+    files like the rebuild does, into a folder that is removed at the end.
 
     Skipped silently if eventTimestamp is absent or entirely null. Rows with
     null timestamps get NaN in all temporal output columns.
@@ -981,12 +980,6 @@ def enrich_with_temporal(df: pd.DataFrame) -> pd.DataFrame:
     occ_table = _df_to_occ_table(df)
     if occ_table.num_rows == 0:
         return df
-
-    # Shared raw cell data cache, by weather file.
-    # Base layers populate it; composite layers (weather_code, VPD) reuse it to avoid
-    # re-fetching variables they share with base layers. Upload-only — never passed in the
-    # batch enrich_temporal script where it would grow unbounded.
-    raw_cell_cache: dict = {}
 
     try:
         windows = _affordable_windows(occ_table, active_layers[0])
@@ -1008,18 +1001,11 @@ def enrich_with_temporal(df: pd.DataFrame) -> pd.DataFrame:
                 for col, pairs in col_map.items():
                     all_updates[tpath].setdefault(col, []).extend(pairs)
 
-    with ThreadPoolExecutor(max_workers=min(_UPLOAD_TEMPORAL_WORKERS, len(base_layers) or 1)) as pool:
-        _collect({
-            pool.submit(_process_one_layer, layer, occ_table, raw_cell_cache, windows): layer
-            for layer in base_layers
-        })
-
-    if composite_layers:
-        with ThreadPoolExecutor(max_workers=min(_UPLOAD_TEMPORAL_WORKERS, len(composite_layers))) as pool:
-            _collect({
-                pool.submit(_process_one_layer, layer, occ_table, raw_cell_cache, windows): layer
-                for layer in composite_layers
-            })
+    # Composite layers (weather_code, VPD) go last: they share variables with base layers.
+    with tempfile.TemporaryDirectory(prefix="upload_weather_") as cache_dir:
+        for layers in (base_layers, composite_layers):
+            with ThreadPoolExecutor(max_workers=_UPLOAD_TEMPORAL_WORKERS) as pool:
+                _collect({pool.submit(_process_one_layer, layer, occ_table, cache_dir, windows): layer for layer in layers})
 
     return _apply_temporal_updates(df, all_updates)
 

@@ -82,7 +82,6 @@ def _seed_stats_cache(monkeypatch, tmp_path, layers, *, numerical=None, nominal=
     require _stats_cache to be populated (no per-taxon-directory disk fallback
     exists any more), so this is the standard setup for testing them."""
     monkeypatch.setattr(rk, "GLOBAL_STATS_DIR", tmp_path)
-    monkeypatch.setattr(rk, "_CACHE_FILE", tmp_path / "stats_cache.pkl.gz")
     if numerical is not None:
         pq.write_table(pa.Table.from_pylist(numerical), tmp_path / rk.NUMERICAL_STATS_FILE)
     if nominal is not None:
@@ -961,132 +960,75 @@ def test_load_gid_levels_bad_level_value(tmp_path, monkeypatch):
 # stats straight into one sorted file per type.
 # ---------------------------------------------------------------------------
 
-def test_wide_seen_and_counts_numerical(tmp_path):
-    path = tmp_path / "numerical_stats.parquet"
-    pq.write_table(pa.table({
-        "taxon_key": ["100", "200"],
-        "variable": ["bio1", "bio1"],
-        "count": [10, 20],
-        "mean": [5.0, 7.5],
-    }), path)
-    seen, sample_counts = rk._wide_seen_and_counts(path, "numerical", {"bio1"})
-    assert seen == {"100", "200"}
-    assert sample_counts["100"] == 10
-    assert sample_counts["200"] == 20
+def _write_stats(path, rows, **options):
+    pq.write_table(pa.Table.from_pylist(rows), path, **options)
+    return path
 
 
-def test_wide_seen_and_counts_ignores_unknown_variable(tmp_path):
-    path = tmp_path / "numerical_stats.parquet"
-    pq.write_table(pa.table({
-        "taxon_key": ["100"],
-        "variable": ["not_a_configured_layer"],
-        "count": [10],
-        "mean": [5.0],
-    }), path)
-    seen, sample_counts = rk._wide_seen_and_counts(path, "numerical", {"bio1"})
-    assert seen == set()
-    assert sample_counts is None
+def test_scan_wide_stats(tmp_path):
+    path = _write_stats(tmp_path / "x.parquet", [
+        {"taxon_key": "100", "variable": "other", "count": 99.0},
+        {"taxon_key": "100", "variable": "bio1", "count": 0.0},
+        {"taxon_key": "100", "variable": "bio2", "count": 10.0},
+        {"taxon_key": "100", "variable": "bio1", "count": 20.0},
+        {"taxon_key": "200", "variable": "bio1", "count": None},
+        {"taxon_key": "300", "variable": "other", "count": 5.0},
+    ])
+    assert rk._scan_stats(path, {"bio1", "bio2"}) == ({"100": 10, "200": 0}, set())
 
 
-def test_wide_seen_and_counts_missing_file_is_noop(tmp_path):
-    seen, sample_counts = rk._wide_seen_and_counts(tmp_path / "nope.parquet", "numerical", {"bio1"})
-    assert seen == set()
-    assert sample_counts is None
+def test_scan_wide_stats_without_counts(tmp_path):
+    path = _write_stats(tmp_path / "x.parquet", [{"taxon_key": "100", "variable": "aspect", "rbar": 0.5}])
+    assert rk._scan_stats(path, {"aspect"}) == ({"100": 0}, set())
 
 
-def test_wide_fill_numerical(tmp_path):
-    path = tmp_path / "numerical_stats.parquet"
-    pq.write_table(pa.table({
-        "taxon_key": ["100", "200"],
-        "variable": ["bio1", "bio1"],
-        "count": [10, 20],
-        "mean": [5.0, 7.5],
-    }), path)
-    row_idx = pd.Index(["100", "200"])
-    taxon_pos = pd.Series([0, 1], index=row_idx)
-    metric_pos = pd.Series([0], index=["bio1::mean"])
-    values = np.full((2, 1), np.nan, dtype=np.float32)
-    rk._wide_fill(values, taxon_pos, metric_pos, path, "numerical", {"bio1"}, {"bio1": ("mean",)})
-    assert values[0, 0] == pytest.approx(5.0)
-    assert values[1, 0] == pytest.approx(7.5)
+def test_scan_tall_stats(tmp_path):
+    path = _write_stats(tmp_path / "x.parquet", [
+        {"taxon_key": "100", "variable": "kg2", "metric": "class_1", "value": 0.6},
+        {"taxon_key": "100", "variable": "kg2", "metric": "total_samples", "value": 50.0},
+        {"taxon_key": "200", "variable": "kg2", "metric": "mode", "value": 1.0},
+        {"taxon_key": "300", "variable": "other", "metric": "total_samples", "value": 7.0},
+    ])
+    assert rk._scan_stats(path, {"kg2"}, {"total_samples"}) == ({"100": 50}, {"kg2::total_samples", "kg2::class_1"})
 
 
-def test_wide_fill_missing_file_is_noop(tmp_path):
-    row_idx = pd.Index(["100"])
-    taxon_pos = pd.Series([0], index=row_idx)
-    metric_pos = pd.Series([0], index=["bio1::mean"])
+def test_scan_and_fill_missing_file(tmp_path):
+    assert rk._scan_stats(tmp_path / "nope.parquet", {"bio1"}) == ({}, set())
     values = np.full((1, 1), np.nan, dtype=np.float32)
-    rk._wide_fill(values, taxon_pos, metric_pos, tmp_path / "nope.parquet", "numerical", {"bio1"}, {})
-    assert np.isnan(values[0, 0])
+    rk._fill_wide(values, {"100": 0}, tmp_path / "nope.parquet", {"bio1": ("mean",)})
+    rk._fill_tall(values, {"100": 0}, tmp_path / "nope.parquet", {"kg2"}, {"total_samples"})
+    assert np.isnan(values).all()
 
 
-def test_wide_fill_circular(tmp_path):
-    path = tmp_path / "circular_stats.parquet"
-    pq.write_table(pa.table({
-        "taxon_key": ["100"],
-        "variable": ["aspect_deg"],
-        "circular_mean": [180.0],
-        "rbar": [0.9],
-    }), path)
-    row_idx = pd.Index(["100"])
-    taxon_pos = pd.Series([0], index=row_idx)
-    metric_pos = pd.Series([0, 1], index=["aspect_deg::circular_mean", "aspect_deg::rbar"])
-    values = np.full((1, 2), np.nan, dtype=np.float32)
-    rk._wide_fill(values, taxon_pos, metric_pos, path, "circular", {"aspect_deg"}, None,
-                  circ_metrics=("circular_mean", "rbar"))
-    assert values[0, 0] == pytest.approx(180.0)
-    assert values[0, 1] == pytest.approx(0.9)
-
-
-def test_tall_seen_counts_and_vocab_nominal(tmp_path):
-    path = tmp_path / "nominal_stats.parquet"
-    pq.write_table(pa.table({
-        "taxon_key": ["100", "100"],
-        "variable": ["kg2", "kg2"],
-        "metric": ["total_samples", "class_1"],
-        "value": [50.0, 0.6],
-    }), path)
-    seen, sample_counts, vocab = rk._tall_seen_counts_and_vocab(path, {"kg2"}, {"total_samples"})
-    assert seen == {"100"}
-    assert sample_counts["100"] == 50
-    assert vocab == {"kg2::total_samples", "kg2::class_1"}
-
-
-def test_tall_seen_counts_and_vocab_ignores_unknown_variable(tmp_path):
-    path = tmp_path / "nominal_stats.parquet"
-    pq.write_table(pa.table({
-        "taxon_key": ["100"],
-        "variable": ["not_configured"],
-        "metric": ["total_samples"],
-        "value": [50.0],
-    }), path)
-    seen, sample_counts, vocab = rk._tall_seen_counts_and_vocab(path, {"kg2"}, {"total_samples"})
-    assert seen == set()
-    assert sample_counts is None
-    assert vocab == set()
-
-
-def test_tall_fill_nominal(tmp_path):
-    path = tmp_path / "nominal_stats.parquet"
-    pq.write_table(pa.table({
-        "taxon_key": ["100", "100"],
-        "variable": ["kg2", "kg2"],
-        "metric": ["total_samples", "class_1"],
-        "value": [50.0, 0.6],
-    }), path)
-    row_idx = pd.Index(["100"])
-    taxon_pos = pd.Series([0], index=row_idx)
-    metric_pos = pd.Series([0, 1], index=["kg2::total_samples", "kg2::class_1"])
-    values = np.full((1, 2), np.nan, dtype=np.float32)
-    rk._tall_fill(values, taxon_pos, metric_pos, path, {"kg2"}, {"total_samples"})
-    assert values[0, 1] == pytest.approx(0.6)
+@pytest.mark.parametrize("groups_at_once", [1, 3, 100])
+def test_preload_reads_every_batch_the_same(tmp_path, monkeypatch, groups_at_once):
+    """Taxa and variables get other codes in every row group."""
+    monkeypatch.setattr(rk, "_ROW_GROUPS_AT_ONCE", groups_at_once)
+    monkeypatch.setattr(rk, "GLOBAL_STATS_DIR", tmp_path)
+    layers = [_RATIO_LAYER, {**_RATIO_LAYER, "id": "bio2"}, _NOMINAL_LAYER]
+    rng = np.random.default_rng(0)
+    wide = [{"taxon_key": str(t), "variable": v, "count": float(t), "mean": float(rng.normal())}
+            for t in range(100, 140) for v in rng.permutation(["bio1", "bio2", "unknown"]).tolist()]
+    tall = [{"taxon_key": str(t), "variable": "kg2", "metric": m, "value": float(rng.random())}
+            for t in range(130, 150) for m in rng.permutation(["class_1", "class_2", "mode"]).tolist()]
+    _write_stats(tmp_path / rk.NUMERICAL_STATS_FILE, wide, row_group_size=7)
+    _write_stats(tmp_path / rk.NOMINAL_STATS_FILE, tall, row_group_size=7)
+    rk.preload_stats_cache(layers)
+    assert set(rk._stats_cache) == {str(t) for t in range(100, 150)}
+    want = {(r["taxon_key"], f"{r['variable']}::mean"): r["mean"] for r in wide if r["variable"] != "unknown"}
+    want |= {(r["taxon_key"], f"kg2::{r['metric']}"): r["value"] for r in tall if r["metric"] != "mode"}
+    got = {
+        (taxon, name): float(row[i]) for taxon, (_, row) in rk._stats_cache.items()
+        for name, i in rk._metric_to_idx.items() if not np.isnan(row[i]) and not name.endswith("::count")
+    }
+    assert got == pytest.approx(want, rel=1e-6)
+    assert [rk._stats_cache[t][0] for t in ("100", "139", "149")] == [100, 139, 0]
 
 
 def test_preload_stats_cache_end_to_end(tmp_path, monkeypatch):
     """Reads the four global stats files and builds the compact
     (sample_count, float32 array) cache format."""
     monkeypatch.setattr(rk, "GLOBAL_STATS_DIR", tmp_path)
-    monkeypatch.setattr(rk, "_CACHE_FILE", tmp_path / "stats_cache.pkl.gz")
     pq.write_table(pa.table({
         "taxon_key": ["100"],
         "variable": ["bio1"],
@@ -1113,7 +1055,6 @@ def test_preload_stats_cache_end_to_end(tmp_path, monkeypatch):
 
 def test_preload_stats_cache_missing_files_yields_empty_cache(tmp_path, monkeypatch):
     monkeypatch.setattr(rk, "GLOBAL_STATS_DIR", tmp_path)
-    monkeypatch.setattr(rk, "_CACHE_FILE", tmp_path / "stats_cache.pkl.gz")
     rk.preload_stats_cache([_RATIO_LAYER])
     assert rk._stats_cache == {}
 

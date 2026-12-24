@@ -18,22 +18,19 @@ Usage:
     VARS_TO_ENRICH=precipitation,temperature_2m python -m scripts.enrich_temporal
     CLEAR_CACHE=0 python -m scripts.enrich_temporal   # keep cache for quick re-runs
 
-The .om chunk cache under cfg.temporal_cache_dir is bounded to roughly two
-layers' worth of chunks: the background prefetcher works at most one layer ahead
-of processing, and each layer's chunk files are deleted once it finishes (unless
-the next layer reads the same variable). Prefetching also pauses while free disk
-is below TEMPORAL_MIN_FREE_GB, and the main thread refuses to download below
-TEMPORAL_HARD_MIN_FREE_GB rather than filling the disk. A rebuild that has to
-re-enrich most of the tree needs hundreds of GB per variable, so an unbounded
-cache filled the 3.6 TB disk on 2026-12-21.
+Of each weather file only the grid blocks with observations are downloaded, a few
+percent of it, into a sparse local copy (util.temporal.fetch_blocks). The copies
+stay until no later layer reads the variable. A background prefetcher works one
+layer ahead. It pauses while free disk is below TEMPORAL_MIN_FREE_GB, and the main
+thread refuses to download below TEMPORAL_HARD_MIN_FREE_GB rather than filling the
+disk, as an unbounded cache of whole files did on 2026-12-21.
 
 Values are saved batch by batch and go into occurrences.parquet in one rewrite
 at the end, or at the start of the next run if this one doesn't get there (see
 util.temporal.apply_staged_updates).
 
 Whatever is left after a clean run is cleared at the end. If the run is
-interrupted the remaining chunks stay as a warm cache for the rerun; stale .tmp
-partials from an interrupted download are removed on startup.
+interrupted the remaining blocks stay as a warm cache for the rerun.
 """
 from __future__ import annotations
 
@@ -61,8 +58,7 @@ from util.temporal import (
     TemporalLayer,
     apply_staged_updates,
     build_per_layer_occ_indices,
-    clear_cells,
-    drop_cells,
+    drop_blocks,
     fetch_file,
     iter_occ_index_batches,
     layer_indices,
@@ -75,11 +71,6 @@ from util.temporal import (
     start_worker,
     window_steps,
 )
-
-# A year of weather is read by HTTP range requests, not downloaded whole (up to
-# 5 GB), when at most this many grid blocks of it are needed; the 21-day files at
-# proportionally fewer. About as many requests as fit in the time of a download.
-_RANGE_REQUEST_THRESHOLD = int(os.environ.get("TEMPORAL_RANGE_REQUEST_THRESHOLD", "1000"))
 
 CATALOG_PATH = Path("config/gis/catalog.json")
 
@@ -106,7 +97,7 @@ _BATCH_ROWS = int(os.environ.get("TEMPORAL_BATCH_ROWS", "5000000"))
 # Processes that read and compute, and the rows each gets at a time.
 _WORKERS = int(os.environ.get("TEMPORAL_WORKERS", str(min(8, max(1, (os.cpu_count() or 2) // 2)))))
 _PIECE_ROWS = 20_000
-_PREFETCH_WORKERS = 8
+_PREFETCH_WORKERS = 4  # files at the same time; the requests are in TEMPORAL_FETCH_WORKERS
 
 
 # ---------------------------------------------------------------------------
@@ -172,34 +163,6 @@ def _layer_vars(layer: TemporalLayer) -> set[str]:
     return set(layer.sources) if layer.sources else {layer.id}
 
 
-def _remove_tmp_partials(cache_dir: str) -> None:
-    chunks = Path(cache_dir) / "chunks"
-    if not chunks.is_dir():
-        return
-    removed = 0
-    for path in chunks.glob("*.tmp"):
-        path.unlink(missing_ok=True)
-        removed += 1
-    if removed:
-        print(f"[cleanup] removed {removed} partial chunk downloads")
-
-
-def _drop_var_chunks(cache_dir: str, model: str, variables: set[str]) -> None:
-    """Delete cached chunk files (and partials) for `variables`."""
-    chunks = Path(cache_dir) / "chunks"
-    freed = 0
-    for var in variables:
-        for prefix in ("chunk_", "year_"):
-            for path in chunks.glob(f"{model}_{var}_{prefix}*"):
-                try:
-                    freed += path.stat().st_size
-                    path.unlink()
-                except FileNotFoundError:
-                    pass
-    if freed:
-        print(f"[cleanup] dropped {freed / 1e9:.1f} GB of chunks for {sorted(variables)}")
-
-
 def _rss_mb() -> float | None:
     try:
         with open("/proc/self/status", encoding="utf-8") as fh:
@@ -252,7 +215,7 @@ def _plan_layer(layer: TemporalLayer, occ_index_path: Path, cfg) -> _Plan:
             steps = window_steps(resolution, tuple(layer.windows))
             files = plan_files(indices, (
                 (obs, split_units(obs, max(steps.values()))) for obs in _located_batches(layer, resolution, occ_index_path)
-            ), _RANGE_REQUEST_THRESHOLD)
+            ))
             plan = _plans[layer.id] = _Plan(indices, steps, files)
         return plan
 
@@ -284,39 +247,47 @@ def _run_layer(layer: TemporalLayer, occ_index_path: Path, cfg) -> None:
         return
     t_plan = time.monotonic()
 
-    # Weather files that few grid blocks need are read cell by cell over the
-    # network, the others are downloaded in full.
     _require_free_disk(cfg.temporal_cache_dir, layer.id)
-    whole = [need for need in plan.files if need.cells is None]
-    print(
-        f"[files] {layer.id}: {len(whole)} to download, {len(plan.files) - len(whole)} by range request "
-        f"({sum(len(need.cells) for need in plan.files if need.cells is not None)} grid cells)"
-    )
     with ThreadPoolExecutor(max_workers=_PREFETCH_WORKERS) as pool:
-        for fut in [pool.submit(fetch_file, need, layer.model, cfg.temporal_cache_dir) for need in plan.files]:
-            fut.result()
+        downloads = [pool.submit(fetch_file, need, layer.model, cfg.temporal_cache_dir) for need in plan.files]
+        downloaded = sum(download.result() for download in downloads)
+    print(
+        f"[files] {layer.id}: {sum(len(need.blocks) for need in plan.files)} grid blocks in {len(plan.files)} files, "
+        f"{downloaded / 1e9:.1f} GB not prefetched"
+    )
     t_files = time.monotonic()
 
     rows = 0
     reach = max(plan.steps.values())
-    kinds = [FileNeed(need.variable, need.entry, None if need.cells is None else set()) for need in plan.files]
-    setup = (layer, plan.indices, kinds, cfg.temporal_cache_dir)
-    with _worker_map(setup) as run:
+    setup = (layer, plan.indices, cfg.temporal_cache_dir)
+    occ_file = str(Path(cfg.data_root) / "taxonomy" / cfg.occurrence_parquet_filename)
+
+    def save(columns: dict[str, list], batch_num: int, rows: int) -> None:
+        if columns:
+            stage_updates({occ_file: columns})
+        rss = _rss_mb()
+        print(
+            f"[batch] {layer.id} batch={batch_num} rows={rows}{f' rss={rss:.0f}MB' if rss is not None else ''} "
+            f"elapsed={time.monotonic() - t_start:.0f}s"
+        )
+
+    # One batch is saved while the next is computed.
+    with _worker_map(setup) as run, ThreadPoolExecutor(max_workers=1) as saver:
+        saving = None
         for batch_num, obs in enumerate(_located_batches(layer, next(iter(plan.indices.values())).resolution, occ_index_path), 1):
             columns: dict[str, list] = {}
             for part in run(_pieces(obs, reach)):
                 for column, pairs in part.items():
                     columns.setdefault(column, []).extend(pairs)
-            if columns:
-                stage_updates({str(Path(cfg.data_root) / "taxonomy" / cfg.occurrence_parquet_filename): columns})
             rows += len(obs)
-            rss = _rss_mb()
-            print(
-                f"[batch] {layer.id} batch={batch_num} rows={rows}{f' rss={rss:.0f}MB' if rss is not None else ''} "
-                f"elapsed={time.monotonic() - t_start:.0f}s"
-            )
+            if saving is not None:
+                saving.result()
+            saving = saver.submit(save, columns, batch_num, rows)
+            del columns
             gc.collect()
             pa.default_memory_pool().release_unused()
+        if saving is not None:
+            saving.result()
     print(
         f"[done] {layer.id} rows={rows} elapsed={time.monotonic() - t_start:.1f}s "
         f"(plan {t_plan - t_start:.0f}s, files {t_files - t_plan:.0f}s, values {time.monotonic() - t_files:.0f}s)"
@@ -343,10 +314,9 @@ def _worker_map(setup: tuple):
 #
 # Getting a layer's files is dead time on the critical path, so while one layer
 # is computed, the prefetcher below plans the next one (_plan_layer) and gets
-# its files: whole ones land in the cache atomically (_download_chunk), single
-# grid cells are kept on disk by CellStore, and per-file locks stop the main
-# thread and the prefetcher racing on the same file. By the time _run_layer asks
-# for a file it is usually there.
+# its files (fetch_blocks). Per-file locks stop the main thread and the
+# prefetcher racing on the same file. By the time _run_layer asks for a file it
+# is usually there.
 
 
 class _LayerGate:
@@ -452,9 +422,7 @@ def main() -> None:
 
     Path(cfg.temporal_cache_dir).mkdir(parents=True, exist_ok=True)
     cache_dir = Path(cfg.temporal_cache_dir)
-    _remove_tmp_partials(cfg.temporal_cache_dir)
     _plans.clear()
-    clear_cells(cfg.temporal_cache_dir)  # the latest files are rewritten daily, so not from an earlier run
 
     # Left behind by a run that didn't finish: with these in, the scan below
     # finds only what is still missing.
@@ -503,17 +471,13 @@ def main() -> None:
                     continue
                 print(f"[occ_index] {layer.id}: {n} observations")
                 _run_layer(layer, layer_index_paths[layer.id], cfg)
-                # Free this layer's chunks unless the next layer reads them too.
-                next_vars: set[str] = set()
-                for nxt in active_layers[layer_idx + 1:]:
-                    if not nxt.derived and counts.get(nxt.id, 0) > 0:
-                        next_vars = _layer_vars(nxt)
-                        break
-                # Drop before advancing: the prefetcher may only start on the
-                # layer after next once nothing is deleting under it.
-                _drop_var_chunks(cfg.temporal_cache_dir, layer.model, _layer_vars(layer) - next_vars)
+                _plans.pop(layer.id, None)
+                # Free the variables that no later layer reads. Before advancing:
+                # the prefetcher may only go on once nothing is deleting under it.
                 later = {v for nxt in active_layers[layer_idx + 1:] if counts.get(nxt.id, 0) > 0 for v in _layer_vars(nxt)}
-                drop_cells(cfg.temporal_cache_dir, layer.model, _layer_vars(layer) - later)
+                freed = drop_blocks(cfg.temporal_cache_dir, layer.model, _layer_vars(layer) - later)
+                if freed:
+                    print(f"[cleanup] {layer.id}: freed {freed / 1e9:.1f} GB of weather data")
                 gate.advance(layer_idx + 1)
             apply_staged_updates(occ_path)
     except KeyboardInterrupt:

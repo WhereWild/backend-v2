@@ -372,7 +372,7 @@ def _start_rebuild_disk_watchdog(stop: threading.Event, tripped: threading.Event
 
     Every stage runs in its own child process, so the watchdog kills the child
     and everything under it (aria2c, nested run_isolated children), then
-    clears the temporal chunk cache, which is pure download cache. Stage
+    clears the temporal cache, which only holds downloads and indexes made again. Stage
     outputs and data/tmp (the carry-forward copy of the old tree) are left
     alone, so `--stage <failed stage>` resumes once space is freed. The stage
     loop turns the kill into DiskEmergencyError, which sends the usual
@@ -389,9 +389,9 @@ def _start_rebuild_disk_watchdog(stop: threading.Event, tripped: threading.Event
             except psutil.NoSuchProcess:
                 pass
         psutil.wait_procs(procs, timeout=30)
-        chunks = Path(load_config("global").temporal_cache_dir) / "chunks"
-        print(f"[EMERGENCY] killed {len(procs)} stage processes; clearing {chunks}", flush=True)
-        shutil.rmtree(chunks, ignore_errors=True)
+        cache = Path(load_config("global").temporal_cache_dir)
+        print(f"[EMERGENCY] killed {len(procs)} stage processes; clearing {cache}", flush=True)
+        shutil.rmtree(cache, ignore_errors=True)
 
     return start_disk_watchdog(Path("data"), _on_trip, stop, interval_s=30.0, name="rebuild-disk-watchdog")
 

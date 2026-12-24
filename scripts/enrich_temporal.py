@@ -62,6 +62,7 @@ from util.temporal import (
     fetch_file,
     iter_occ_index_batches,
     layer_indices,
+    layer_parts,
     load_temporal_layers,
     locate,
     plan_files,
@@ -158,9 +159,9 @@ def _start_disk_watchdog(cache_dir: str, stop: threading.Event, tripped: threadi
     )
 
 
-def _layer_vars(layer: TemporalLayer) -> set[str]:
-    """ERA5 variables whose chunk files `layer` reads."""
-    return set(layer.sources) if layer.sources else {layer.id}
+def _layer_files(layer: TemporalLayer) -> set[tuple[str, str]]:
+    """(model, variable) of the weather files `layer` reads."""
+    return {(index.model, var) for var, index in layer_indices(layer).items()}
 
 
 def _rss_mb() -> float | None:
@@ -196,27 +197,29 @@ class _Plan:
     files: list[FileNeed]
 
 
-# Made once per layer: the prefetcher gets there first, then _run_layer.
-_plans: dict[str, _Plan] = {}
+# Made once per layer (or part of one): the prefetcher gets there first, then _run_layer.
+_plans: dict[tuple[str, str], _Plan] = {}
 _plans_lock = threading.Lock()
 
 
 def _located_batches(layer: TemporalLayer, resolution: float, occ_index_path: Path):
     for occ_batch in iter_occ_index_batches(occ_index_path, _BATCH_ROWS):
-        yield locate(occ_batch, layer, resolution)
+        obs = locate(occ_batch, layer, resolution)
+        if len(obs):
+            yield obs
 
 
 def _plan_layer(layer: TemporalLayer, occ_index_path: Path, cfg) -> _Plan:
     with _plans_lock:
-        plan = _plans.get(layer.id)
+        plan = _plans.get((layer.id, layer.part))
         if plan is None:
             indices = layer_indices(layer, min_date=cfg.temporal_min_date)
             resolution = next(iter(indices.values())).resolution
             steps = window_steps(resolution, tuple(layer.windows))
             files = plan_files(indices, (
                 (obs, split_units(obs, max(steps.values()))) for obs in _located_batches(layer, resolution, occ_index_path)
-            ))
-            plan = _plans[layer.id] = _Plan(indices, steps, files)
+            ), layer.freezing)
+            plan = _plans[layer.id, layer.part] = _Plan(indices, steps, files)
         return plan
 
 
@@ -233,7 +236,7 @@ def _pieces(obs: Located, reach: int) -> list[Located]:
 
 def _run_layer(layer: TemporalLayer, occ_index_path: Path, cfg) -> None:
     print(
-        f"[layer] id={layer.id} model={layer.model} agg={layer.agg} "
+        f"[layer] id={layer.id} part={layer.part or 'all'} model={layer.model} agg={layer.agg} "
         f"windows={layer.windows} grid_mode={layer.grid_mode}"
     )
     t_start = time.monotonic()
@@ -249,7 +252,7 @@ def _run_layer(layer: TemporalLayer, occ_index_path: Path, cfg) -> None:
 
     _require_free_disk(cfg.temporal_cache_dir, layer.id)
     with ThreadPoolExecutor(max_workers=_PREFETCH_WORKERS) as pool:
-        downloads = [pool.submit(fetch_file, need, layer.model, cfg.temporal_cache_dir) for need in plan.files]
+        downloads = [pool.submit(fetch_file, need, cfg.temporal_cache_dir) for need in plan.files]
         downloaded = sum(download.result() for download in downloads)
     print(
         f"[files] {layer.id}: {sum(len(need.blocks) for need in plan.files)} grid blocks in {len(plan.files)} files, "
@@ -354,7 +357,7 @@ def _start_prefetcher(
     Without a gate, nothing is held back (tests only).
     """
 
-    def _fetch(layer_idx: int, need: FileNeed, model: str):
+    def _fetch(layer_idx: int, need: FileNeed):
         # Skip work for a layer the main thread has already finished: its chunks
         # were (or are about to be) dropped and must not be re-downloaded.
         if gate is not None and gate.current > layer_idx:
@@ -365,7 +368,7 @@ def _start_prefetcher(
             time.sleep(15)
         if prefetch_stop.is_set():
             return None
-        return fetch_file(need, model, cfg.temporal_cache_dir)
+        return fetch_file(need, cfg.temporal_cache_dir)
 
     def _run() -> None:
         submitted = 0
@@ -387,7 +390,7 @@ def _start_prefetcher(
                         for need in _plan_layer(layer, idx_path, cfg).files:
                             if prefetch_stop.is_set():
                                 break
-                            futs.append(pool.submit(_fetch, layer_idx, need, layer.model))
+                            futs.append(pool.submit(_fetch, layer_idx, need))
                             submitted += 1
                     except Exception as exc:
                         print(f"[prefetch-bg] {layer.id}: planning failed — {exc}")
@@ -439,6 +442,8 @@ def main() -> None:
         for layer in non_derived
     }
 
+    active_layers = [part for layer in active_layers for part in layer_parts(layer)]
+
     prefetch_stop = threading.Event()
     prefetch_thread: threading.Thread | None = None
     gate = _LayerGate()
@@ -471,11 +476,14 @@ def main() -> None:
                     continue
                 print(f"[occ_index] {layer.id}: {n} observations")
                 _run_layer(layer, layer_index_paths[layer.id], cfg)
-                _plans.pop(layer.id, None)
+                _plans.pop((layer.id, layer.part), None)
                 # Free the variables that no later layer reads. Before advancing:
                 # the prefetcher may only go on once nothing is deleting under it.
-                later = {v for nxt in active_layers[layer_idx + 1:] if counts.get(nxt.id, 0) > 0 for v in _layer_vars(nxt)}
-                freed = drop_blocks(cfg.temporal_cache_dir, layer.model, _layer_vars(layer) - later)
+                later = {
+                    file for nxt in active_layers[layer_idx + 1:]
+                    if not nxt.derived and counts.get(nxt.id, 0) > 0 for file in _layer_files(nxt)
+                }
+                freed = sum(drop_blocks(cfg.temporal_cache_dir, model, {var}) for model, var in _layer_files(layer) - later)
                 if freed:
                     print(f"[cleanup] {layer.id}: freed {freed / 1e9:.1f} GB of weather data")
                 gate.advance(layer_idx + 1)

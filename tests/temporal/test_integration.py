@@ -107,7 +107,7 @@ def _run_window_values(
     steps = window_steps(3600.0, window_hours)
     obs = locate(pa.table({"row_idx": [0], "latitude": [lat], "longitude": [lon], "timestamp": [obs_ts]}), layer, 3600.0)
     indices = {variable: index}
-    reader = SeriesReader(indices, layer.model, str(tmp_path))
+    reader = SeriesReader(indices, str(tmp_path))
     units = split_units(obs, max(steps.values()))
     write_back({str(occ_path): window_values(layer, obs, units, reader, steps, 3600.0, latest_end=obs_ts + 1e8)})
     return pq.read_table(occ_path).to_pydict()

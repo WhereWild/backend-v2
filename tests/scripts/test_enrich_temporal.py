@@ -15,7 +15,7 @@ import pyarrow.parquet as pq
 import pytest
 
 import scripts.enrich_temporal as et
-from util.temporal import ChunkIndex, ChunkRange, FileNeed, TemporalLayer
+from util.temporal import ChunkIndex, ChunkRange, FileNeed, TemporalLayer, layer_parts, load_temporal_layers
 
 
 def _layers() -> list[TemporalLayer]:
@@ -354,9 +354,17 @@ class TestMain:
 # Background prefetch
 # ---------------------------------------------------------------------------
 
+def _catalog_layers():
+    return load_temporal_layers(et.CATALOG_PATH)
+
+
+def _index_of(model, variable, **kw):
+    return ChunkIndex(latest_end_time=1e12, resolution=3600.0, ranges=[], model=model)
+
+
 def _one_file_plan(*a, **kw):
     entry = ChunkRange(chunk_num=10, start=0.0, end=1.0, time_len=1, source="chunk")
-    return et._Plan({}, {}, [FileNeed("precipitation", entry, np.array([1]))])
+    return et._Plan({}, {}, [FileNeed("precipitation", entry, np.array([1]), "copernicus_era5")])
 
 
 def _empty_plan(*a, **kw):
@@ -370,7 +378,7 @@ class TestStartPrefetcher:
         layer = _make_layer()
         monkeypatch.setattr(et, "_plan_layer", _one_file_plan)
         got: list = []
-        monkeypatch.setattr(et, "fetch_file", lambda need, model, d: got.append((need.entry.chunk_num, model, need.variable)))
+        monkeypatch.setattr(et, "fetch_file", lambda need, d: got.append((need.entry.chunk_num, need.model, need.variable)))
         monkeypatch.setattr(et, "_free_gb", lambda _: 1e6)
         t = et._start_prefetcher([layer], {"precipitation": idx}, {"precipitation": 5},
                                  _MockCfg(), threading.Event())
@@ -403,11 +411,16 @@ class TestStartPrefetcher:
 # ---------------------------------------------------------------------------
 
 class TestDiskBounds:
-    def test_layer_vars(self) -> None:
-        assert et._layer_vars(_make_layer("precipitation")) == {"precipitation"}
-        vpd = TemporalLayer(id="vapor_pressure_deficit", model="copernicus_era5", grid_mode="g",
-                            agg="mean", windows=[24], sources=["temperature_2m", "dew_point_2m"])
-        assert et._layer_vars(vpd) == {"temperature_2m", "dew_point_2m"}
+    def test_layer_files(self, monkeypatch) -> None:
+        monkeypatch.setattr("util.temporal.build_chunk_index", _index_of)
+        layers = {f"{lyr.id} {lyr.part}": lyr for layer in _catalog_layers() for lyr in layer_parts(layer)}
+        era5, land = "copernicus_era5", "copernicus_era5_land"
+        assert et._layer_files(layers["precipitation "]) == {(era5, "precipitation")}
+        assert et._layer_files(layers["vapor_pressure_deficit finer"]) == {(land, "temperature_2m"), (land, "dew_point_2m")}
+        # Land has no snowfall, only the temperature to go with it
+        snow = "snowfall_water_equivalent"
+        assert et._layer_files(layers[f"{snow} finer"]) == {(era5, snow), (land, "temperature_2m")}
+        assert et._layer_files(layers[f"{snow} rest"]) == {(era5, snow), (era5, "temperature_2m")}
 
     def test_require_free_disk_raises_below_hard_floor(self, monkeypatch, tmp_path: Path) -> None:
         monkeypatch.setattr(et, "_free_gb", lambda _: 5.0)
@@ -474,16 +487,25 @@ class TestMainDiskBounds(TestMain):
     def test_drops_a_variable_after_its_last_layer(self, monkeypatch, tmp_path: Path) -> None:
         monkeypatch.setattr(et, "CLEAR_CACHE", False)
         self._patch_base(monkeypatch, tmp_path, _make_occ_table())
-        dropped: list[set[str]] = []
-        monkeypatch.setattr("scripts.enrich_temporal.drop_blocks", lambda d, m, v: dropped.append(set(v)) or 0)
-        monkeypatch.setattr("scripts.enrich_temporal._run_layer", lambda *a, **kw: None)
+        monkeypatch.setattr("util.temporal.build_chunk_index", _index_of)
+        monkeypatch.setattr("scripts.enrich_temporal.load_temporal_layers", lambda _: _catalog_layers())
+        monkeypatch.setattr(
+            "scripts.enrich_temporal.build_per_layer_occ_indices", lambda *a, layers, **kw: {lyr.id: 1 for lyr in layers},
+        )
+        events: list = []
+        monkeypatch.setattr("scripts.enrich_temporal.drop_blocks", lambda d, model, v: events.append({(model, var) for var in v}) or 0)
+        monkeypatch.setattr("scripts.enrich_temporal._run_layer", lambda layer, *a: events.append(layer))
         et.main()
-        layers = [lyr for lyr in _all_layers() if not lyr.derived]
-        assert len(dropped) == len(layers)
-        for i, gone in enumerate(dropped):
-            later = set().union(*(et._layer_vars(lyr) for lyr in layers[i + 1:]))
-            assert gone == et._layer_vars(layers[i]) - later
-        assert set().union(*dropped) == set().union(*(et._layer_vars(lyr) for lyr in layers))
+        gone: set = set()
+        for event in events:
+            if isinstance(event, set):
+                assert not event & gone
+                gone |= event
+            else:
+                assert not et._layer_files(event) & gone
+        layers = [part for lyr in _catalog_layers() for part in layer_parts(lyr)]
+        assert [event for event in events if not isinstance(event, set)] == layers
+        assert gone == set().union(*map(et._layer_files, layers))
 
     def test_disk_emergency_raises(self, monkeypatch, tmp_path: Path) -> None:
         self._patch_base(monkeypatch, tmp_path, _make_occ_table())

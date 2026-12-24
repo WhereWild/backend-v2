@@ -147,32 +147,38 @@ class _Archive:
         self.fetched: dict[str, np.ndarray] = {}
         monkeypatch.setattr(tu, "fetch_blocks", lambda name, path, blocks, cache_dir: self.fetched.update({name: blocks}))
         monkeypatch.setattr(tu, "open_blocks", self.open)
-        monkeypatch.setattr(tu, "_read_model_elevation", lambda m, la, lo: np.full(len(la), 1000.0))
+        self.heights = {"m": np.full((721, 1440), 1000.0), "copernicus_era5_land": np.full((1801, 3600), 1000.0)}
+        monkeypatch.setattr(tu, "_model_heights", self.heights.__getitem__)
 
     def open(self, name, cache_dir):
-        var, n = name.removeprefix("m_").split("_chunk_")
+        var, n = name.removeprefix("m_").replace("copernicus_era5_land_", "fine:").split("_chunk_")
         blocks = [b for b in self.fetched[name].tolist() if (var, b // tu._BLOCK_ID) not in self.broken]
         return _ArchiveFile(self, int(n) * 500, var), np.array(blocks, dtype=np.int64)
 
     def index(self, model, variable, min_date=None):
         ranges = [tu.ChunkRange(n, n * 500 * H, (n * 500 + 499) * H, 500, "chunk") for n in range(-(-self.hours // 500))]
-        return tu.ChunkIndex((self.hours - 1) * H, H, ranges)
+        return tu.ChunkIndex((self.hours - 1) * H, H, ranges, model)
 
     def values(self, layer, hours, lons=None, elevation=np.nan, windows=(1, 24, 2160), **kw):
         """{column: {row: value}}"""
         n = len(hours)
         layer = tu.TemporalLayer(layer, "m", "lat_asc_lon_pm180", kw.pop("agg", "avg"), list(windows), **kw)
+        found: dict[str, dict[int, float]] = {}
         occ = pa.table({
             "row_idx": np.arange(n), "latitude": np.full(n, 10.0), "longitude": np.asarray(lons or [0] * n) * 0.25,
             "timestamp": np.asarray(hours) * H, "elevation": np.broadcast_to(np.asarray(elevation, dtype=float), n),
         })
-        indices, steps = tu.layer_indices(layer), tu.window_steps(H, tuple(windows))
-        obs = tu.locate(occ, layer, H)
-        units = tu.split_units(obs, max(windows))
-        for need in tu.plan_files(indices, [(obs, units)]):
-            tu.fetch_file(need, "m", "")
-        out = tu.window_values(layer, obs, units, tu.SeriesReader(indices, "m", ""), steps, H, (self.hours - 1) * H)
-        return {c: {r: v for rows, vals in pairs for r, v in zip(rows.tolist(), vals.tolist())} for c, pairs in out.items()}
+        for part in tu.layer_parts(layer):
+            indices, steps = tu.layer_indices(part), tu.window_steps(H, tuple(windows))
+            obs = tu.locate(occ, part, H)
+            units = tu.split_units(obs, max(windows))
+            for need in tu.plan_files(indices, [(obs, units)], part.freezing):
+                tu.fetch_file(need, "")
+            out = tu.window_values(part, obs, units, tu.SeriesReader(indices, ""), steps, H, (self.hours - 1) * H)
+            for column, pairs in out.items():
+                for rows, vals in pairs:
+                    found.setdefault(column, {}).update(zip(rows.tolist(), vals.tolist()))
+        return found
 
 
 class _ArchiveFile:
@@ -182,8 +188,9 @@ class _ArchiveFile:
     def __getitem__(self, key):
         _, lo, hours = key
         series = self.a.series[self.var]
-        got = np.full((1440, 500), np.nan, dtype=np.float32)
-        part = np.broadcast_to(series, (1440, self.a.hours))[:, self.first:self.first + 500]
+        width = 3600 if self.var.startswith("fine:") else 1440
+        got = np.full((width, 500), np.nan, dtype=np.float32)
+        part = np.broadcast_to(series, (width, self.a.hours))[:, self.first:self.first + 500]
         got[:, :part.shape[1]] = part
         return got[lo, hours]
 
@@ -248,9 +255,88 @@ def test_weather_code_uses_each_observations_elevation(monkeypatch):
     # 1 °C with 2 mm of rain at the grid's 1000 m: rain there, snow 500 m higher
     sources = ["temperature_2m", "cloud_cover", "precipitation", "snowfall_water_equivalent"]
     archive = _Archive(monkeypatch, dict(zip(sources, (np.ones(3000), np.full(3000, 90.0), np.full(3000, 2.0), np.zeros(3000)))), 3000)
-    got = archive.values("weather_code_simple", [2900] * 3, elevation=[1000, 1500, np.nan], agg="mode", sources=sources)
+    got = archive.values("weather_code_simple", [2900] * 3, elevation=[1000, 1500, np.nan], agg="mode", sources=sources, freezing=True)
     for w in (1, 24, 2160):
         assert got[f"weather_code_simple_mode_{w}h"] == {0: 61.0, 1: 71.0, 2: 61.0}
+
+
+def test_snow_stays_as_it_is_within_100_m_of_the_grids_height(monkeypatch):
+    # The model has snow at 0.5 °C. 90 m lower it still does, 200 m lower it's too
+    # warm, 200 m higher it's cold enough.
+    archive = _Archive(monkeypatch, {"temperature_2m": np.full(3000, 0.5), "snowfall_water_equivalent": np.ones(3000)}, 3000)
+    got = archive.values(
+        "snowfall_water_equivalent", [2900] * 4, elevation=[910, 800, 1200, np.nan], agg="sum", accumulated=True, freezing=True,
+    )
+    for w in (1, 24, 2160):
+        assert got[f"snowfall_water_equivalent_sum_{w}h"] == {0: float(w), 1: 0.0, 2: float(w), 3: float(w)}
+
+
+def test_vpd_between_two_elevation_steps(monkeypatch):
+    sources = ["temperature_2m", "dew_point_2m"]
+    archive = _Archive(monkeypatch, dict(zip(sources, (np.full(3000, 25.0), np.full(3000, 10.0)))), 3000)
+    height = np.arange(700, 1400, 23.0)
+    got = archive.values("vapor_pressure_deficit", [2900] * len(height), elevation=height, sources=sources, windows=(24,))
+    add = (1000 - height) * 0.0065
+    np.testing.assert_allclose(
+        list(got["vapor_pressure_deficit_avg_24h"].values()), tu.vpd_kpa(25 + add, 10 + add), atol=2e-3,
+    )
+
+
+LAND = "copernicus_era5_land"
+_FINE_LAT, _FINE_LON = 1000, 1800  # the same place on the finer grid
+
+
+def test_the_finer_model_goes_first_where_it_has_data(monkeypatch):
+    archive = _Archive(monkeypatch, {"cloud_cover": np.full(3000, 1.0), "fine:cloud_cover": np.full(3000, 2.0)}, 3000)
+    index = archive.index
+
+    def fine_starts_later(model, variable, min_date=None):
+        found = index(model, variable)
+        return tu.ChunkIndex(2500 * H, H, found.ranges[2:], model) if model == LAND else found
+
+    monkeypatch.setattr(tu, "build_chunk_index", fine_starts_later)
+    # At sea, before the finer model starts, too soon after it for the window, in it, after it
+    archive.heights[LAND][_FINE_LAT, _FINE_LON + 40] = tu._SEA
+    got = archive.values("cloud_cover", [2000, 900, 1010, 2000, 2600], lons=[16, 0, 0, 0, 0], windows=(1, 24), finer_model=LAND)
+    for w in (1, 24):
+        assert got[f"cloud_cover_avg_{w}h"] == {0: 1.0, 1: 1.0, 2: 1.0, 3: 2.0, 4: 1.0}
+
+
+def test_snow_with_the_temperature_of_the_finer_model(monkeypatch):
+    # Snow is from the coarse model. The two temperatures disagree; the finer one counts, but only
+    # where the finer grid's height is more than 100 m off, and not at sea.
+    archive = _Archive(monkeypatch, {
+        "snowfall_water_equivalent": np.ones(3000), "precipitation": np.full(3000, 2.0), "cloud_cover": np.full(3000, 90.0),
+        "temperature_2m": np.full(3000, -9.0), "fine:temperature_2m": np.repeat([[9.0], [-9.0]], [1800 + 30, 3600 - 1830], axis=0) * np.ones(3000),
+    }, 3000)
+    archive.heights[LAND][_FINE_LAT, 1800 + 80] = tu._SEA
+    # warm fine cell, warm but close in height, cold fine cell, sea: 1000 m off its 0 m, coarse temperature
+    lons, height = [0, 0, 16, 32], [1200, 1050, 1200, 1000]
+    snow = archive.values(
+        "snowfall_water_equivalent", [2900] * 4, lons, height, agg="sum", accumulated=True, freezing=True, finer_model=LAND, windows=(1, 24),
+    )
+    assert snow["snowfall_water_equivalent_sum_24h"] == {0: 0.0, 1: 24.0, 2: 24.0, 3: 24.0}
+    sources = ["temperature_2m", "cloud_cover", "precipitation", "snowfall_water_equivalent"]
+    code = archive.values("weather_code_simple", [2900] * 4, lons, height, agg="mode", sources=sources, freezing=True, finer_model=LAND)
+    assert code["weather_code_simple_mode_2160h"] == {0: 61.0, 1: 73.0, 2: 73.0, 3: 73.0}
+
+
+def test_cell_is_the_nearest_unless_another_fits_the_height_better(monkeypatch):
+    heights = np.full((721, 1440), 1000.0)
+    monkeypatch.setattr(tu, "_model_heights", lambda model: heights)
+    heights[401, 720], heights[400, 721], heights[399, 720] = 3000, 3100, tu._SEA
+
+    def cell(elevation):
+        lat, lon = tu._terrain_cells("m", 0.25, np.array([10.0]), np.array([0.0]), np.array([elevation]), np.array([400]), np.array([720]))
+        return int(lat[0]), int(lon[0])
+
+    assert cell(1090.0) == cell(np.nan) == (400, 720)
+    # Each km counts as 30 m, so a cell 28 km away has to fit 833 m better
+    assert cell(2400.0) == (400, 720)
+    assert cell(2450.0) == cell(3000.0) == (401, 720)
+    assert cell(3100.0) == (400, 721)
+    assert cell(0.0) == (400, 720)  # the sea cell would fit, but has no land
+    assert cell(9000.0) == (400, 720)  # nothing fits
 
 
 def test_plan_lists_the_blocks_each_file_is_needed_for(monkeypatch):
@@ -435,9 +521,9 @@ def test_blocks_written_in_batches(s3, tmp_path, monkeypatch, limit):
 
 def test_a_block_that_was_not_fetched_is_refused(s3, tmp_path):
     entry = tu.ChunkRange(0, 0.0, 49 * H, 50, "chunk")
-    index = {"x": tu.ChunkIndex(49 * H, H, [entry])}
-    tu.fetch_file(tu.FileNeed("x", entry, np.array([_block(5, 1)])), "m", str(tmp_path))
-    reader = tu.SeriesReader(index, "m", str(tmp_path))
+    index = {"x": tu.ChunkIndex(49 * H, H, [entry], "m")}
+    tu.fetch_file(tu.FileNeed("x", entry, np.array([_block(5, 1)]), "m"), str(tmp_path))
+    reader = tu.SeriesReader(index, str(tmp_path))
     np.testing.assert_array_equal(reader.read("x", 5, np.array([7, 9]), 10, 45), s3.data[5][[7, 9], 10:46])
     with pytest.raises(tu.CellUnavailableError):
         reader.read("x", 5, np.array([1]), 10, 45)

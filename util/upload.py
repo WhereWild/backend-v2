@@ -78,6 +78,7 @@ from util.temporal import (
     build_chunk_index,
     fetch_file,
     layer_indices,
+    layer_parts,
     layer_variables,
     load_temporal_layers,
     locate,
@@ -921,11 +922,17 @@ def _affordable_windows(occ_table: pa.Table, layer: TemporalLayer) -> list[int]:
     """The layer's windows that this many observations can have."""
     windows = sorted(layer.windows)
     variable = layer_variables(layer)[0]
-    index = build_chunk_index(layer.model, variable)
-    obs = locate(occ_table, layer, index.resolution)
+    parts = [
+        ({variable: index}, locate(occ_table, part, index.resolution))
+        for part in layer_parts(layer) for index in [build_chunk_index(part.model, variable)]
+    ]
     while len(windows) > 1 and windows[-1] > _UPLOAD_MIN_WINDOW_H:
-        reach = max(window_steps(index.resolution, tuple(windows)).values())
-        needs = plan_files({variable: index}, [(obs, split_units(obs, reach))])
+        needs = [
+            need for indices, obs in parts
+            for need in plan_files(indices, [(
+                obs, split_units(obs, max(window_steps(indices[variable].resolution, tuple(windows)).values())),
+            )])
+        ]
         if sum(len(need.blocks) for need in needs) <= _UPLOAD_MAX_REQUESTS:
             break
         windows.pop()
@@ -940,17 +947,21 @@ def _process_one_layer(
 ) -> dict[str, dict[str, list[tuple[np.ndarray, np.ndarray]]]]:
     """The updates of a single temporal layer. Layers are independent and run at
     the same time; cache_dir has the parts of weather files they got."""
-    indices = layer_indices(layer)
-    index = next(iter(indices.values()))
-    steps = window_steps(index.resolution, tuple(windows or layer.windows))
-    obs = locate(occ_table, layer, index.resolution)
-    units = split_units(obs, max(steps.values()))
-    needs = plan_files(indices, [(obs, units)])
-    with ThreadPoolExecutor(max_workers=_UPLOAD_FILES_AT_ONCE) as pool:
-        for future in [pool.submit(fetch_file, need, layer.model, cache_dir) for need in needs]:
-            future.result()
-    reader = SeriesReader(indices, layer.model, cache_dir)
-    return {"__upload__": window_values(layer, obs, units, reader, steps, index.resolution, index.latest_end_time)}
+    columns: dict[str, list[tuple[np.ndarray, np.ndarray]]] = {}
+    for part in layer_parts(layer):
+        indices = layer_indices(part)
+        index = next(iter(indices.values()))
+        steps = window_steps(index.resolution, tuple(windows or part.windows))
+        obs = locate(occ_table, part, index.resolution)
+        units = split_units(obs, max(steps.values()))
+        with ThreadPoolExecutor(max_workers=_UPLOAD_FILES_AT_ONCE) as pool:
+            for future in [pool.submit(fetch_file, need, cache_dir) for need in plan_files(indices, [(obs, units)], part.freezing)]:
+                future.result()
+        reader = SeriesReader(indices, cache_dir)
+        found = window_values(part, obs, units, reader, steps, index.resolution, index.latest_end_time)
+        for column, pairs in found.items():
+            columns.setdefault(column, []).extend(pairs)
+    return {"__upload__": columns}
 
 
 # One worker per layer — each hits a distinct S3 prefix so there's no shared

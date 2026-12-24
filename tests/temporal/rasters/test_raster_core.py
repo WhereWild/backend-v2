@@ -435,7 +435,7 @@ class TestComputeRasterFinal:
 
     def test_vpd_clamped_to_zero(self) -> None:
         n = 10
-        vpd_val = float(vpd_kpa(10.0, 15.0))  # td > t → negative
+        vpd_val = float(vpd_kpa(10.0, 15.0))  # td > t
         result = compute_raster_final("vapor_pressure_deficit", "avg",
                                       {"era5_vpd": np.full((2, 2), vpd_val * n)},
                                       n, 0)

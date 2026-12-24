@@ -358,7 +358,8 @@ def vpd_kpa(temp_c: Any, dew_c: Any) -> Any:
     """
     def _es(t: Any) -> Any:
         return 0.6108 * np.exp(17.27 * t / (t + 237.3))
-    result = _es(np.asarray(temp_c, dtype=float)) - _es(np.asarray(dew_c, dtype=float))
+    # A dew point above the temperature is noise; 0 then, as in the Open-Meteo API
+    result = np.maximum(_es(np.asarray(temp_c, dtype=float)) - _es(np.asarray(dew_c, dtype=float)), 0)
     # Return scalar float for scalar inputs so math.isnan() works
     if result.ndim == 0:
         return float(result)

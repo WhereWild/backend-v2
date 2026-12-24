@@ -321,6 +321,11 @@ def test_snow_with_the_temperature_of_the_finer_model(monkeypatch):
     assert code["weather_code_simple_mode_2160h"] == {0: 61.0, 1: 73.0, 2: 73.0, 3: 73.0}
 
 
+def test_vpd_is_never_negative():
+    np.testing.assert_allclose(tu.vpd_kpa(np.array([10.0, 10.0, np.nan]), np.array([10.5, 5.0, 5.0])), [0.0, 0.355, np.nan], atol=1e-3)
+    assert tu.vpd_kpa(10.0, 10.5) == 0.0
+
+
 def test_snow_depth_is_zero_at_sea(monkeypatch):
     def values(layer):
         archive = _Archive(monkeypatch, {layer: np.where(np.isin(np.arange(1440), [_LON - 1, _LON + 1]), 0.5, np.nan)[:, None]}, 3000)

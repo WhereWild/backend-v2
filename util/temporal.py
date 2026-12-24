@@ -527,6 +527,7 @@ _BUCKET_URL = "https://openmeteo.s3.amazonaws.com/data"
 
 # Grid cells per compressed block, along longitude
 _BLOCK = 6
+_MAX_CELLS = 10_000  # more than a row of any grid has
 _BLOCK_ID = 10_000  # block id: latitude index * _BLOCK_ID + longitude index // _BLOCK
 
 # Requests at the same time, over all files
@@ -1785,7 +1786,7 @@ def _means(series: np.ndarray, at: np.ndarray, steps: dict[int, int], total: boo
 
 
 def _cell_values(
-    layer: TemporalLayer, series: dict[str, np.ndarray], at: np.ndarray, at_accum: np.ndarray,
+    layer: TemporalLayer, series: dict[str, Any], at: np.ndarray, at_accum: np.ndarray,
     offset: np.ndarray, steps: dict[int, int], resolution: float,
 ) -> np.ndarray:
     """Values of one grid cell's observations. at: their positions in the series."""
@@ -1814,16 +1815,23 @@ def _cell_values(
         out = _means(series[layer.id], at_accum if accumulated else at, steps, total=layer.agg == "sum")
         return out + offset[:, None] if layer.id in ELEVATION_CORRECTABLE_VARS else out
 
+    if layer.id == "weather_code_simple" and _TEMPERATURE not in series:
+        return series["codes"].modes(at, at_accum, steps)
     if _TEMPERATURE not in series:
-        return _snow_values(layer, series, None, at, at_accum, steps, resolution)
+        return _means(series["snowfall_water_equivalent"], at_accum, steps, total=True)
     out = np.full((len(at), len(steps)), np.nan)
     # Only the side of 0 °C counts, so every offset between two steps of the file's
     # temperatures gives the same as the middle.
     offset = (0.5 - np.ceil(-offset * _TEMPERATURE_STEPS)) / _TEMPERATURE_STEPS
     for step in np.unique(offset):
         which = np.flatnonzero(offset == step)
-        part, now, now_accum = _around(series, at[which], at_accum[which], steps)
-        out[which] = _snow_values(layer, part, part[_TEMPERATURE] + step, now, now_accum, steps, resolution)
+        if layer.id == "weather_code_simple":
+            out[which] = series["codes"].modes(at[which], at_accum[which], steps, series[_TEMPERATURE], -step)
+            continue
+        part, _, now_accum = _around(series, at[which], at_accum[which], steps)
+        temperature = part[_TEMPERATURE] + step
+        cut = np.where(np.isnan(temperature), np.nan, np.where(temperature < 0, part["snowfall_water_equivalent"], 0))
+        out[which] = _means(cut, now_accum, steps, total=True)
     return out
 
 
@@ -1836,41 +1844,78 @@ def _around(
     return {var: s[lo:hi] for var, s in series.items()}, at - lo, at_accum - lo
 
 
-def _snow_values(
-    layer: TemporalLayer, series: dict[str, np.ndarray], temperature: np.ndarray | None,
-    at: np.ndarray, at_accum: np.ndarray, steps: dict[int, int], resolution: float,
-) -> np.ndarray:
-    """Snowfall or weather codes; with a temperature, snow only below 0 °C."""
-    snow = series["snowfall_water_equivalent"]
-    if layer.id == "snowfall_water_equivalent":
-        if temperature is not None:
-            snow = np.where(np.isnan(temperature), np.nan, np.where(temperature < 0, snow, 0))
-        return _means(snow, at_accum, steps, total=True)
-    cloud, precip = series["cloud_cover"], series["precipitation"]
-    codes = weather_code_array(cloud, precip, snow, resolution, temp=temperature)
-    # In the last hour, use the accumulated values that cover the time.
-    latest = weather_code_array(
-        cloud[at], precip[at_accum], snow[at_accum], resolution, temp=None if temperature is None else temperature[at],
-    )
-    return _modes(codes, at, latest, steps)
+class _HourlyCodes:
+    """Weather codes of one grid cell. Observations at many heights share it, and
+    differ only in the hours whose code depends on the side of 0 °C."""
+
+    def __init__(self, series: dict[str, np.ndarray], resolution: float) -> None:
+        self._weather = [series[v] for v in ("cloud_cover", "precipitation", "snowfall_water_equivalent")]
+        self._resolution = resolution
+
+    def _codes(self, temperature: np.ndarray | float | None) -> np.ndarray:
+        return weather_code_array(*self._weather, self._resolution, temp=temperature)
+
+    @functools.cached_property
+    def _as_is(self) -> np.ndarray:
+        return _code_counts(self._codes(None))
+
+    @functools.cached_property
+    def _by_side(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Counts if it were always warm, the hours that have another code when it
+        is cold, and their codes when warm and when cold."""
+        warm, cold = self._codes(1.0), self._codes(-1.0)
+        hours = np.flatnonzero((warm != cold) & np.isfinite(warm))
+        return _code_counts(warm), hours, warm[hours], cold[hours]
+
+    def modes(
+        self, at: np.ndarray, at_accum: np.ndarray, steps: dict[int, int],
+        temperature: np.ndarray | None = None, freezing: float = 0.0,
+    ) -> np.ndarray:
+        """freezing: the grid's temperature at which it is 0 °C at the observations."""
+        # In the last hour, use the accumulated values that cover the time.
+        cloud, precip, snow = self._weather
+        latest = weather_code_array(
+            cloud[at], precip[at_accum], snow[at_accum], self._resolution,
+            temp=None if temperature is None else temperature[at] - freezing,
+        )
+        if temperature is None:
+            return _modes(self._as_is, at, latest, steps)
+        since = max(0, int(at.min()) - max(steps.values()) + 1)
+        if np.isnan(temperature[since:int(at.max()) + 1]).any():
+            return _modes(_code_counts(self._codes(temperature - freezing)), at, latest, steps)
+        counts, hours, warm, cold = self._by_side
+        a, b = np.searchsorted(hours, [since, int(at.max())])
+        cold_now = a + np.flatnonzero(temperature[hours[a:b]] < freezing)
+        return _modes(counts, at, latest, steps, (hours[cold_now], warm[cold_now], cold[cold_now]))
 
 
-def _modes(codes: np.ndarray, at: np.ndarray, latest: np.ndarray, steps: dict[int, int]) -> np.ndarray:
-    """Most frequent code per window (the lowest of equals), with `latest` in
-    place of the last hour's."""
-    known = np.unique(np.concatenate([codes[np.isfinite(codes)], latest[np.isfinite(latest)]]))
-    out = np.full((len(at), len(steps)), np.nan)
-    if not len(known):
-        return out
-    counts = np.empty((len(steps), len(at), len(known)), dtype=np.int32)
-    for k, code in enumerate(known):
-        upto = np.concatenate([[0], np.cumsum(codes == code, dtype=np.int32)])
-        for w, length in enumerate(steps.values()):
-            counts[w, :, k] = upto[at] - upto[np.maximum(at - length + 1, 0)] + (latest == code)
-    for w, length in enumerate(steps.values()):
-        enough = counts[w].sum(axis=1) >= length * _MIN_COVERAGE
-        out[enough, w] = known[counts[w].argmax(axis=1)][enough]
+_CODES = np.array([0, 1, 2, 3, 51, 53, 55, 61, 63, 65, 71, 73, 75])
+
+
+def _code_counts(codes: np.ndarray) -> np.ndarray:
+    """(hours + 1, codes): how often each code comes before an hour."""
+    out = np.zeros((len(codes) + 1, len(_CODES)), dtype=np.int32)
+    np.cumsum(codes[:, None] == _CODES, axis=0, out=out[1:])
     return out
+
+
+def _modes(
+    counts: np.ndarray, at: np.ndarray, latest: np.ndarray, steps: dict[int, int],
+    changes: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
+) -> np.ndarray:
+    """Most frequent code per window (the lowest of equals), with `latest` in
+    place of the last hour's. counts: from _code_counts. changes: hours that have
+    another code than was counted, the counted one and the right one."""
+    length = np.array(list(steps.values()))[:, None]
+    first = np.maximum(at - length + 1, 0)
+    n = counts[at] - counts[first]  # (windows, observations, codes)
+    if changes is not None:
+        hours, counted, right = changes
+        moved = np.zeros((len(hours) + 1, len(_CODES)), dtype=np.int32)
+        np.cumsum((right[:, None] == _CODES).astype(np.int32) - (counted[:, None] == _CODES), axis=0, out=moved[1:])
+        n += moved[np.searchsorted(hours, at)] - moved[np.searchsorted(hours, first)]
+    n += latest[:, None] == _CODES
+    return np.where(n.sum(axis=2) >= length * _MIN_COVERAGE, _CODES[n.argmax(axis=2)], np.nan).T
 
 
 def window_values(
@@ -1886,7 +1931,7 @@ def window_values(
     variables = [var for var in layer_variables(layer) if not (layer.freezing and var == _TEMPERATURE)]
     for start, end, lat, first, last in zip(*(getattr(units, f).tolist() for f in ("start", "end", "lat", "first", "last"))):
 
-        def compute(which: np.ndarray, series: dict[str, np.ndarray]) -> None:
+        def compute(which: np.ndarray, series: dict[str, Any]) -> None:
             values[which] = _cell_values(
                 layer, series, obs.hour[which] - first, obs.hour_accum[which] - first, offsets[which], steps, resolution,
             )
@@ -1894,24 +1939,28 @@ def window_values(
         lons, cell = np.unique(obs.lon[start:end], return_inverse=True)
         try:
             series = {var: reader.read(var, lat, lons, first, last) for var in variables}
-            here = [{var: s[i] for var, s in series.items()} for i in range(len(lons))]
             freezing = start + np.flatnonzero(obs.freezing[start:end])
-            for block in np.unique(obs.temp_lat[freezing] * _BLOCK_ID + obs.temp_lon[freezing] // _BLOCK):
-                which = freezing[obs.temp_lat[freezing] * _BLOCK_ID + obs.temp_lon[freezing] // _BLOCK == block]
-                temp_lons, temp_cell = np.unique(obs.temp_lon[which], return_inverse=True)
-                temperature = reader.read(_TEMPERATURE, int(block) // _BLOCK_ID, temp_lons, first, last)
-                pairs = temp_cell * len(lons) + cell[which - start]
-                for pair in np.unique(pairs).tolist():
-                    k, i = divmod(pair, len(lons))
-                    compute(which[pairs == pair], here[i] | {_TEMPERATURE: temperature[k]})
+            temp_cell = obs.temp_lat[freezing] * _MAX_CELLS + obs.temp_lon[freezing]
+            temperature: dict[int, np.ndarray] = {}
+            temp_block = obs.temp_lat[freezing] * _BLOCK_ID + obs.temp_lon[freezing] // _BLOCK
+            for block in np.unique(temp_block).tolist():
+                cells = np.unique(temp_cell[temp_block == block])
+                read = reader.read(_TEMPERATURE, block // _BLOCK_ID, cells % _MAX_CELLS, first, last)
+                temperature.update(zip(cells.tolist(), read))
         except CellUnavailableError as exc:
             unread, error = unread + end - start, exc
             continue
         done[start:end] = True
         for i in range(len(lons)):
+            here = {var: s[i] for var, s in series.items()}
+            if layer.id == "weather_code_simple":
+                here["codes"] = _HourlyCodes(here, resolution)
             which = start + np.flatnonzero((cell == i) & ~obs.freezing[start:end])
             if len(which):
-                compute(which, here[i])
+                compute(which, here)
+            mine = cell[freezing - start] == i
+            for k in np.unique(temp_cell[mine]).tolist():
+                compute(freezing[mine & (temp_cell == k)], here | {_TEMPERATURE: temperature[k]})
     if unread:
         print(f"[cells] {layer.id}: {unread} observations left for the next run, e.g. {error}")
     # Recent hours that have no data yet also make the longer windows premature.

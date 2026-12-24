@@ -708,6 +708,11 @@ def _build_layer_meta() -> dict[str, dict]:
     }
 
 
+# An upload reads few points from each of ~90 layers, so most of the time is
+# spent waiting for the disk (or the network): several layers at once.
+_LAYERS_AT_ONCE = 8
+
+
 def enrich_with_gis(df: pd.DataFrame) -> pd.DataFrame:
     """Add static GIS layer values to every observation, the way scripts/enrich_tree.py samples them."""
     if df.empty:
@@ -723,20 +728,24 @@ def enrich_with_gis(df: pd.DataFrame) -> pd.DataFrame:
             values.update(sample_terrain_layers(terrain, lats, lons))
         except Exception:
             logger.exception("upload: no terrain values")
-    for layer in layers:
-        if layer in terrain:
-            continue
+
+    def sample(layer: dict) -> np.ndarray | None:
         try:
-            if (sampled := sample_static_layer(layer, lats, lons, LAYERS_DIR)) is not None:
-                values[layer["id"]] = sampled
+            return sample_static_layer(layer, lats, lons, LAYERS_DIR)
         except Exception:
             logger.exception("upload: no values for layer %s", layer["id"])
+            return None
 
-    result = df.copy()
-    for layer in layers:
-        if layer["id"] in values:
-            result[layer["id"]] = values[layer["id"]]
-    return result
+    others = [layer for layer in layers if layer not in terrain]
+    # One at a time: the vector layers share a file, which is loaded once.
+    sampled = {layer["id"]: sample(layer) for layer in others if layer.get("vector_field")}
+    rasters = [layer for layer in others if layer["id"] not in sampled]
+    with ThreadPoolExecutor(max_workers=_LAYERS_AT_ONCE) as pool:
+        sampled.update(zip([layer["id"] for layer in rasters], pool.map(sample, rasters), strict=True))
+    values.update({layer_id: v for layer_id, v in sampled.items() if v is not None})
+
+    columns = {layer["id"]: values[layer["id"]] for layer in layers if layer["id"] in values}
+    return pd.concat([df.drop(columns=list(columns), errors="ignore"), pd.DataFrame(columns, index=df.index)], axis=1)
 
 
 # ---------------------------------------------------------------------------

@@ -11,15 +11,16 @@ import time
 import urllib.error
 import urllib.request
 
+import geopandas as gpd
 import numpy as np
 import pytest
 import rasterio
 from rasterio.transform import from_origin
+from shapely.geometry import box
 
-import scripts.enrich_tree as et
 import util.gis as gis
 import util.remote_layers as rl
-from util.tiles import resolve_layer_path
+from util.tiles import _load_vector_layer, resolve_layer_path
 
 
 @pytest.fixture
@@ -56,7 +57,6 @@ def served(layer_dir, second_dir, tmp_path, monkeypatch):
     monkeypatch.setattr(rl, "_connect", connect)
     monkeypatch.setenv(rl.SOURCE_ENV, f"otherhost:{layer_dir}:{second_dir}")
     monkeypatch.setenv("WHEREWILD_DATA_ROOT", str(tmp_path / "data"))
-    monkeypatch.setattr(rl, "FETCH_MAX_GB", 2e-6)  # elevation.tif is read in place, the 2 KB files are copied
     monkeypatch.setitem(rl._GDAL_ENV, "GDAL_HTTP_MAX_RETRY", "0")
     with rl.serve_remote_layers():
         yield procs
@@ -108,9 +108,9 @@ def test_server_only_gives_out_layers(served):
 def test_remote_samples_equal_local(served, layer_dir, tmp_path, monkeypatch):
     remote = resolve_layer_path(tmp_path, "elevation.tif")
     lats, lons = POINTS[:, 0], POINTS[:, 1]
-    local_vals = et._sample_cog_batch(layer_dir / "elevation.tif", "twi", lats, lons, 0.5, 1.0)
+    local_vals = gis.sample_raster(layer_dir / "elevation.tif", "twi", lats, lons, 0.5, 1.0)
     assert local_vals.tolist() == pytest.approx([1.0, 299 * 500 + 299 * 0.5 + 1, 599 * 500 + 599 * 0.5 + 1, 144 * 500 + 123 * 0.5 + 1])
-    assert et._sample_cog_batch(remote, "twi", lats, lons, 0.5, 1.0).tolist() == local_vals.tolist()
+    assert gis.sample_raster(remote, "twi", lats, lons, 0.5, 1.0).tolist() == local_vals.tolist()
 
 
 def test_lost_connection_fails_the_read(served, tmp_path, monkeypatch):
@@ -121,7 +121,7 @@ def test_lost_connection_fails_the_read(served, tmp_path, monkeypatch):
     served[0].kill()
     served[0].wait()
     with pytest.raises(rasterio.errors.RasterioIOError):
-        et._sample_cog_batch(remote, "twi", POINTS[:, 0], POINTS[:, 1], 1.0, 0.0)
+        gis.sample_raster(remote, "twi", POINTS[:, 0], POINTS[:, 1], 1.0, 0.0)
     with pytest.raises(rasterio.errors.RasterioIOError):
         gis.sample_slope_batch(POINTS[1:2, 0], POINTS[1:2, 1], strict=True)
     # The API's use of the same function still just has no value.
@@ -145,11 +145,11 @@ def test_reconnects(served, tmp_path):
 def test_reads_made_while_the_connection_is_down_are_done_again(served, layer_dir, tmp_path, monkeypatch):
     remote = resolve_layer_path(tmp_path, "elevation.tif")
     lats, lons = POINTS[:, 0], POINTS[:, 1]
-    expected = et._sample_cog_batch(layer_dir / "elevation.tif", "twi", lats, lons, 1.0, 0.0)
+    expected = gis.sample_raster(layer_dir / "elevation.tif", "twi", lats, lons, 1.0, 0.0)
     served[0].kill()
     served[0].wait()
     # The first open and reads hit a closed port.
-    assert et._sample_cog_batch(remote, "twi", lats, lons, 1.0, 0.0).tolist() == expected.tolist()
+    assert gis.sample_raster(remote, "twi", lats, lons, 1.0, 0.0).tolist() == expected.tolist()
     assert len(served) >= 2
 
 
@@ -169,36 +169,31 @@ def test_a_read_that_keeps_failing_raises(served, tmp_path):
     assert len(calls) == 1
 
 
-def test_small_files_are_copied_once_and_removed_at_the_end(layer_dir, second_dir, tmp_path, monkeypatch):
-    monkeypatch.setenv(rl.SOURCE_ENV, f"otherhost:{layer_dir}:{second_dir}")
-    monkeypatch.setenv("WHEREWILD_DATA_ROOT", str(tmp_path / "data"))
-    monkeypatch.setattr(rl, "FETCH_MAX_GB", 2e-6)
-    monkeypatch.setattr(rl, "_connect", lambda host, dirs, port: subprocess.Popen(
-        [sys.executable, "-c", rl._SERVER, str(port), *dirs], stdin=subprocess.PIPE))
-    with rl.serve_remote_layers():
-        small = resolve_layer_path(tmp_path, "small.tif")
-        assert not rl.is_remote(small)
-        assert small.read_bytes() == (second_dir / "small.tif").read_bytes()
-        before = small.stat().st_mtime_ns
-        assert resolve_layer_path(tmp_path, "small.tif") == small
-        assert small.stat().st_mtime_ns == before
-        # Not a raster, so it is copied whatever its size.
-        assert resolve_layer_path(tmp_path, "zones.parquet").read_bytes() == b"p" * 5000
-        assert rl.is_remote(resolve_layer_path(tmp_path, "elevation.tif"))
-    assert list((tmp_path / "data" / "tmp").iterdir()) == []
+def test_nothing_is_copied_here(served, second_dir, tmp_path):
+    small = resolve_layer_path(tmp_path, "small.tif")
+    zones = resolve_layer_path(tmp_path, "zones.parquet")
+    assert rl.is_remote(small)
+    assert rl.is_remote(zones)
+    assert zones.exists()
+    assert not zones.with_name(zones.name.replace("zones", "zones.z03")).exists()
+    assert zones.read_bytes() == (second_dir / "zones.parquet").read_bytes()
+    assert not (tmp_path / "data").exists()
 
 
-def test_copy_continues_after_a_lost_connection(served, second_dir, tmp_path):
+def test_polygons_are_read_after_a_lost_connection(served, second_dir, tmp_path):
+    gdf = gpd.GeoDataFrame({"v": [7]}, geometry=[box(0, 0, 10, 10)], crs="EPSG:3857")
+    gdf.to_parquet(second_dir / "zones.parquet")
+    path = resolve_layer_path(tmp_path, "zones.parquet")
     served[0].kill()
     served[0].wait()
-    assert resolve_layer_path(tmp_path, "small.tif").read_bytes() == (second_dir / "small.tif").read_bytes()
+    assert _load_vector_layer(path)["v"].tolist() == [7]
 
 
-def test_copy_that_keeps_failing_raises(served, tmp_path, monkeypatch):
-    rl._listing(os.environ[rl._URL_ENV])
+def test_polygons_that_cannot_be_read_raise(served, tmp_path, monkeypatch):
+    path = resolve_layer_path(tmp_path, "zones.parquet")
     monkeypatch.setattr(rl, "_RECONNECT_WAIT_S", 1.0)
     monkeypatch.setattr(rl, "_connect", lambda *a: subprocess.Popen(["false"], stdin=subprocess.PIPE))
     served[0].kill()
     served[0].wait()
-    with pytest.raises(OSError, match="can't copy small.tif"):
-        resolve_layer_path(tmp_path, "small.tif")
+    with pytest.raises(OSError, match="refused"):
+        _load_vector_layer(path)

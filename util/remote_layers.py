@@ -14,11 +14,9 @@ observations. So the rebuild host doesn't need its own copy: set
 and .parquet in those directories available to util.tiles.resolve_layer_path (as
 a last resort, after the local directories) for as long as the `with` block runs:
 
-- Files up to FETCH_MAX_GB are copied whole to a temporary directory the first
-  time they are asked for, and deleted at the end of the block. The sampler reads
-  most of them completely anyway.
-- Larger ones are read in place with HTTP range requests; a rebuild touches a
-  small part of them.
+No layer file is ever copied to this machine. Rasters are read in place with
+HTTP range requests, only the tiles that hold a point; the ecoregion polygons
+are read into memory, as a local file would be.
 
 It opens one ssh connection, which carries both a small read-only file server
 (_SERVER, sent in the command line, nothing is installed on the other machine)
@@ -39,15 +37,12 @@ import functools
 import http.client
 import json
 import os
-import shutil
 import socket
 import subprocess
-import tempfile
 import threading
 import time
 import urllib.parse
 import urllib.request
-from collections import defaultdict
 from collections.abc import Callable, Iterator
 from pathlib import Path, PosixPath
 
@@ -56,8 +51,6 @@ import rasterio.errors
 SOURCE_ENV = "WW_REMOTE_LAYERS"
 # Set by serve_remote_layers for this process and the ones it spawns.
 _URL_ENV = "WW_REMOTE_LAYERS_URL"
-_FETCH_DIR_ENV = "WW_REMOTE_LAYERS_FETCHED"
-FETCH_MAX_GB = float(os.environ.get("WW_REMOTE_LAYERS_FETCH_MAX_GB", "8"))
 READERS = int(os.environ.get("WW_REMOTE_LAYER_READERS", "4"))
 
 # A failed read is tried this many times in all, each time after waiting up to
@@ -130,12 +123,20 @@ srv.serve_forever()
 
 class RemoteLayerPath(PosixPath):
     """A served layer. Works wherever a layer Path does: rasterio.open(path)
-    reads it over HTTP. It is only made for files the server listed, so
-    exists() doesn't ask again (a lost connection must fail the read, not make
-    the layer look absent)."""
+    reads it over HTTP, and so does read_bytes()."""
+
+    def _url(self) -> str:
+        return urllib.parse.unquote(self.name.partition("&url=")[2])
 
     def exists(self, **_kwargs) -> bool:
-        return True
+        # From the list made at the start: a lost connection must fail the
+        # read, not make the layer look absent.
+        base, _, filename = self._url().rpartition("/")
+        return filename in _listing(base + "/")
+
+    def read_bytes(self) -> bytes:
+        with urllib.request.urlopen(self._url(), timeout=30) as resp:
+            return resp.read()
 
 
 @functools.lru_cache(maxsize=4)
@@ -145,47 +146,11 @@ def _listing(url: str) -> dict[str, int]:
         return json.load(resp)
 
 
-_fetch_locks: dict[str, threading.Lock] = defaultdict(threading.Lock)
-
-
-def _fetch(url: str, filename: str, size: int) -> Path:
-    """Copy a served file to the temporary directory, once. A transfer that is
-    cut off continues where it stopped."""
-    dest = Path(os.environ[_FETCH_DIR_ENV]) / filename
-    with _fetch_locks[str(dest)]:
-        if dest.exists():
-            return dest
-        part = dest.with_name(f"{filename}.{os.getpid()}.part")
-        failures = 0
-        with open(part, "wb") as out:
-            while (have := out.tell()) < size:
-                try:
-                    req = urllib.request.Request(url + urllib.parse.quote(filename), headers={"Range": f"bytes={have}-"})
-                    with urllib.request.urlopen(req, timeout=30) as resp:
-                        shutil.copyfileobj(resp, out, 1 << 20)
-                    if out.tell() < size:
-                        raise OSError(f"cut off at {out.tell():,} of {size:,} bytes")
-                except (OSError, http.client.HTTPException) as exc:
-                    if out.tell() == have:
-                        failures += 1
-                    if failures >= _ATTEMPTS or not _answers_within(_RECONNECT_WAIT_S):
-                        raise OSError(f"can't copy {filename} from the remote layers: {exc}") from exc
-                    print(f"[remote-layers] {filename}: {exc}, continuing", flush=True)
-        if part.stat().st_size != size:
-            raise OSError(f"{filename}: got {part.stat().st_size:,} bytes instead of {size:,}")
-        part.replace(dest)
-        return dest
-
-
 def remote_layer_path(filename: str) -> Path | None:
-    """The served layer's path (a temporary local copy, or a RemoteLayerPath if
-    it is large), or None if nothing is served or it isn't there."""
+    """The served layer's path, or None if nothing is served or it isn't there."""
     url = os.environ.get(_URL_ENV)
     if not url or filename not in _listing(url):
         return None
-    size = _listing(url)[filename]
-    if size <= FETCH_MAX_GB * 1e9 or not filename.endswith(".tif"):
-        return _fetch(url, filename, size)
     # The ?url= form survives Path, which would fold the // of a plain URL.
     # empty_dir: don't look for .aux.xml/.ovr/.msk siblings over the network.
     return RemoteLayerPath("/vsicurl?empty_dir=yes&url=" + urllib.parse.quote(url + filename, safe=""))
@@ -224,13 +189,6 @@ def _wait_ready(proc: subprocess.Popen, url: str, timeout_s: float) -> None:
             time.sleep(0.2)
 
 
-def _fetch_parent() -> Path:
-    """data/tmp: on the data disk (/tmp may be small or in memory), and never pushed to prod."""
-    parent = Path(os.environ.get("WHEREWILD_DATA_ROOT", "data")) / "tmp"
-    parent.mkdir(parents=True, exist_ok=True)
-    return parent.resolve()
-
-
 @contextlib.contextmanager
 def serve_remote_layers() -> Iterator[None]:
     """Make the layers in WW_REMOTE_LAYERS readable inside the block. Does
@@ -260,8 +218,7 @@ def serve_remote_layers() -> Iterator[None]:
                     proc = _connect(host, directories, port)
             stop.wait(2.0)
 
-    fetched = tempfile.TemporaryDirectory(prefix="ww_layers_", dir=_fetch_parent(), ignore_cleanup_errors=True)
-    env = {**_GDAL_ENV, _URL_ENV: url, _FETCH_DIR_ENV: fetched.name}
+    env = {**_GDAL_ENV, _URL_ENV: url}
     saved = {k: os.environ.get(k) for k in env}
     try:
         try:
@@ -282,7 +239,6 @@ def serve_remote_layers() -> Iterator[None]:
         with lock:
             proc.terminate()
             proc.wait()
-        fetched.cleanup()
 
 
 def is_remote(path: Path) -> bool:
@@ -296,7 +252,7 @@ def retry_reads[T](path: Path, read: Callable[..., T], *args) -> T:
     while True:
         try:
             return read(*args)
-        except rasterio.errors.RasterioError as exc:
+        except (rasterio.errors.RasterioError, OSError, http.client.HTTPException) as exc:
             if not is_remote(path) or attempt >= _ATTEMPTS:
                 raise
             print(f"[remote-layers] read failed ({exc}), attempt {attempt} of {_ATTEMPTS}", flush=True)

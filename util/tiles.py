@@ -34,7 +34,7 @@ from rasterio.windows import Window
 from rasterio.windows import from_bounds as window_from_bounds
 from rasterio.windows import transform as window_transform
 
-from util.remote_layers import remote_layer_path
+from util.remote_layers import is_remote, remote_layer_path, retry_reads
 from util.storage import ParquetStorageProxy
 
 CATALOG_PATH = Path("config/gis/catalog.json")
@@ -1191,7 +1191,7 @@ def _load_vector_layer(path: Path):
     import geopandas as gpd
     if not path.exists():
         return None
-    gdf = gpd.read_parquet(path)
+    gdf = gpd.read_parquet(io.BytesIO(retry_reads(path, path.read_bytes)) if is_remote(path) else path)
     _ = gdf.sindex
     return gdf
 

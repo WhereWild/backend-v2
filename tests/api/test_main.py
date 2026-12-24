@@ -3517,3 +3517,14 @@ def test_get_rank_density_missing_group():
         r = client.get("/api/taxa/rank-density?context_taxon=10&rank=SPECIES&variable=bio1&metric=mean")
     assert r.status_code == 200
     assert r.json()["density"] is None
+
+
+def test_status_never_reads_a_half_written_state(tmp_path, monkeypatch):
+    """The weather build reports many times a minute, each time over the last report."""
+    path = tmp_path / "temporal_state.json"
+    monkeypatch.setattr(main_module, "_TEMPORAL_STATE_PATH", path)
+    assert client.post("/internal/temporal-state", json={"status": "running"}).status_code == 200
+    with patch("util.atomic.json.dump", side_effect=OSError("cut off")), pytest.raises(OSError, match="cut off"):
+        client.post("/internal/temporal-state", json={"status": "completed"})
+    assert main_module._status_temporal()["status"] == "running"
+    assert [p.name for p in tmp_path.iterdir()] == [path.name]

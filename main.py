@@ -39,6 +39,7 @@ import util.rankings as rankings
 from config.config import load_config
 from scripts.build_tree import _is_usable_license, _normalize_license_url
 from util import citations, descriptions, download, gis, occurrence_tiles, taxa, tiles, units, upload
+from util.atomic import write_json_atomic
 from util.rankings import POSITION_FILE
 from util.stats import (
     ANNOTATION_COLUMNS,
@@ -649,9 +650,8 @@ async def push_pipeline_state(body: dict):
     from datetime import UTC
     from datetime import datetime as _dt
     body["received_at"] = _dt.now(UTC).isoformat()
-    await run_in_threadpool(
-        lambda: _PIPELINE_STATE_PATH.write_text(json.dumps(body))
-    )
+    # In one step: /status reads these files while they are being written
+    await run_in_threadpool(write_json_atomic, _PIPELINE_STATE_PATH, body)
     return {"ok": True}
 
 
@@ -680,11 +680,7 @@ async def push_temporal_state(body: dict):
     from datetime import datetime as _dt
     body["received_at"] = _dt.now(UTC).isoformat()
 
-    def _write():
-        _TEMPORAL_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        _TEMPORAL_STATE_PATH.write_text(json.dumps(body))
-
-    await run_in_threadpool(_write)
+    await run_in_threadpool(write_json_atomic, _TEMPORAL_STATE_PATH, body)
     _TEMPORAL_VERSION = _dt.now(UTC).isoformat()
     _clear_temporal_versioned_caches()
     return {"ok": True}
@@ -696,11 +692,7 @@ async def push_basemap_state(body: dict):
     from datetime import datetime as _dt
     body["received_at"] = _dt.now(UTC).isoformat()
 
-    def _write():
-        _BASEMAP_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        _BASEMAP_STATE_PATH.write_text(json.dumps(body))
-
-    await run_in_threadpool(_write)
+    await run_in_threadpool(write_json_atomic, _BASEMAP_STATE_PATH, body)
     return {"ok": True}
 
 

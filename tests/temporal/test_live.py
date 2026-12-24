@@ -21,14 +21,13 @@ Test locations are chosen at exact 0.5° boundaries so they fall on grid nodes
 for both 0.25° (ERA5) and 0.1° (ERA5-Land) grids simultaneously, eliminating
 any spatial-interpolation ambiguity.
 
-Comparison: round(pipeline_value, api_decimals) == round(api_value, api_decimals)
-The .om files store int16 with scale_factor=20, giving 0.05 precision. The API
-rounds to 1 decimal for temperature-like vars. Rounding both to the same precision
-the API uses gives exact equality on every valid check.
+The .om files store temperatures in steps of 0.05 and the API rounds every hour to
+one decimal, so a mean may be off by half a decimal, and no more.
 """
 from __future__ import annotations
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -36,14 +35,19 @@ from typing import Any
 import fsspec
 import httpx
 import numpy as np
+import pyarrow as pa
 import pytest
 from omfiles import OmFileReader
 
+from scripts.enrich_temporal import CATALOG_PATH
 from util.temporal import (
+    TemporalLayer,
     grid_indices,
+    load_temporal_layers,
     window_stats_batch,
     window_steps,
 )
+from util.upload import _process_one_layer
 
 pytestmark = pytest.mark.live
 
@@ -56,7 +60,7 @@ _OBS_CHK = 1710460800  # 2024-03-15 00:00 UTC  (chunk-file era, time_idx≈260 w
 # Each entry: what to test.  Expected values live in live_fixtures.json.
 # model        — S3 model path segment and API models= param
 # grid_step    — degrees per cell (0.25 for ERA5, 0.1 for ERA5-Land)
-# api_decimals — precision the API rounds to; we round omfile values to match
+# api_decimals — precision the API rounds every hour to
 LIVE_CASES: dict[str, dict[str, Any]] = {
     # --- ERA5 (0.25°), year-file era ---
     "berlin_temp_24h": dict(
@@ -124,6 +128,30 @@ LIVE_CASES: dict[str, dict[str, Any]] = {
 }
 
 
+# Whole observations, off the grid nodes and with an elevation: which cell, which
+# model (ERA5-Land or ERA5), the height corrections and the freezing rule all count.
+WINDOWS = [1, 24, 720, 8760]
+PLACES: dict[str, dict[str, Any]] = {
+    "plains": dict(lat=52.37, lon=13.21, elevation=35.0, obs_ts=_OBS_CHK),
+    "volcano_on_an_island": dict(lat=19.8207, lon=-155.4681, elevation=4205.0, obs_ts=1549908000),  # snow, 2019-02-11
+    "glacier": dict(lat=45.983, lon=7.785, elevation=3089.0, obs_ts=_OBS_JAN),
+    "valley_below_it": dict(lat=46.02, lon=7.75, elevation=1610.0, obs_ts=_OBS_JAN),
+    "coast": dict(lat=36.621, lon=-121.904, elevation=8.0, obs_ts=_OBS_JUN),
+    "island_smaller_than_a_cell": dict(lat=-15.957, lon=-5.703, elevation=550.0, obs_ts=_OBS_JUN),
+    "open_sea": dict(lat=30.11, lon=-45.13, elevation=0.0, obs_ts=_OBS_JUN),
+    "before_era5_land": dict(lat=46.02, lon=7.75, elevation=1610.0, obs_ts=-757425600),  # 1945-12-31 12:00
+    "recent": dict(lat=-41.31, lon=174.78, elevation=120.0, obs_ts=1774180800),  # 2026-03-22 12:00
+}
+# The API rounds every hour to one decimal, the archive has more
+PLACE_TOLERANCE = {
+    "soil_moisture_0_to_7cm": 0.001, "vapor_pressure_deficit": 0.006, "wind_direction_10m": 1.0, "weather_code_simple": 0.0,
+}
+
+
+def _place_layers() -> list[TemporalLayer]:
+    return [layer for layer in load_temporal_layers(CATALOG_PATH) if not layer.derived]
+
+
 # ---------------------------------------------------------------------------
 # Module-level gate: skip unless --live was passed
 # ---------------------------------------------------------------------------
@@ -139,7 +167,7 @@ def _live_gate(request: pytest.FixtureRequest) -> None:
 # ---------------------------------------------------------------------------
 
 @pytest.fixture(scope="module")
-def live_expected(request: pytest.FixtureRequest) -> dict[str, float]:
+def live_expected(request: pytest.FixtureRequest) -> dict[str, Any]:
     if request.config.getoption("--regenerate-live") or not _FIXTURES_PATH.exists():
         data = _regenerate()
         _FIXTURES_PATH.write_text(json.dumps(data, indent=2))
@@ -191,13 +219,42 @@ def _api_window_value(case: dict[str, Any]) -> float:
     if not window_vals:
         raise ValueError(f"all-null window for {case['variable']} at ({case['lat']},{case['lon']})")
 
-    raw = sum(window_vals) if case["agg"] == "sum" else sum(window_vals) / len(window_vals)
-    return round(raw, case["api_decimals"])
+    return sum(window_vals) if case["agg"] == "sum" else sum(window_vals) / len(window_vals)
 
 
-def _regenerate() -> dict[str, float]:
+_API_NAMES = {"vapor_pressure_deficit": "vapour_pressure_deficit", "weather_code_simple": "weather_code"}
+
+
+def _api_place(place: dict[str, Any]) -> dict[str, list[float]]:
+    """{layer: one value per window} from the API's hourly values."""
+    layers, end = _place_layers(), place["obs_ts"] // 3600
+    day = lambda hour: datetime.fromtimestamp(hour * 3600, UTC).strftime("%Y-%m-%d")  # noqa: E731
+    resp = httpx.get("https://archive-api.open-meteo.com/v1/archive", params={
+        "latitude": place["lat"], "longitude": place["lon"], "elevation": place["elevation"],
+        "start_date": day(end - max(WINDOWS)), "end_date": day(end), "models": "era5_seamless", "timeformat": "unixtime",
+        "wind_speed_unit": "ms", "hourly": ",".join(_API_NAMES.get(layer.id, layer.id) for layer in layers),
+    }, timeout=60.0)
+    resp.raise_for_status()
+    hourly = {name: np.array(values, dtype=float) for name, values in resp.json()["hourly"].items()}
+    last = int(np.flatnonzero(hourly["time"] == end * 3600)[0]) + 1
+    wind = hourly["wind_speed_10m"] * np.exp(1j * np.radians(hourly["wind_direction_10m"]))
+
+    def value(layer: TemporalLayer, hours: int) -> float:
+        if layer.id == "wind_direction_10m":
+            return float(np.degrees(np.angle(wind[last - hours:last].mean())) % 360)
+        values = hourly[_API_NAMES.get(layer.id, layer.id)][last - hours:last]
+        if layer.agg == "mode":
+            codes, n = np.unique(values, return_counts=True)
+            return float(codes[n.argmax()])
+        return float(values.sum() if layer.agg == "sum" else values.mean())
+
+    return {layer.id: [value(layer, hours) for hours in WINDOWS] for layer in layers}
+
+
+def _regenerate() -> dict[str, Any]:
     print("\n[live] fetching ground truth from Open-Meteo archive API...")
-    result: dict[str, float] = {}
+    with ThreadPoolExecutor(3) as pool:
+        result: dict[str, Any] = dict(zip(PLACES, pool.map(_api_place, PLACES.values())))
     for key, case in LIVE_CASES.items():
         print(f"  {key} ... ", end="", flush=True)
         try:
@@ -268,8 +325,7 @@ def _pipeline_value(case: dict[str, Any]) -> float:
     if cnt == 0:
         return float("nan")
     s = float(sums[case["window_hours"]][0])
-    raw = s if case["agg"] == "sum" else s / cnt
-    return round(raw, case["api_decimals"])
+    return s if case["agg"] == "sum" else s / cnt
 
 
 # ---------------------------------------------------------------------------
@@ -292,7 +348,32 @@ def test_pipeline_matches_api(
         f"{key}: pipeline returned NaN — likely wrong grid cell "
         f"(grid_step={case['grid_step']}, model={case['model']!r})"
     )
-    assert result == expected, (
+    assert result == pytest.approx(expected, abs=0.51 * 10 ** -case["api_decimals"]), (
         f"{key}: pipeline={result}  api={expected}  "
         f"[model={case['model']!r}, grid_step={case['grid_step']}]"
     )
+
+
+@pytest.mark.parametrize("name", list(PLACES))
+def test_observation_matches_api(name: str, live_expected: dict[str, Any], tmp_path: Path) -> None:
+    if name not in live_expected:
+        pytest.skip(f"no expected values stored for {name!r} — use --regenerate-live")
+    place = PLACES[name]
+    occ = pa.table({
+        "row_idx": [0], "latitude": [place["lat"]], "longitude": [place["lon"]],
+        "timestamp": [float(place["obs_ts"])], "elevation": [place["elevation"]],
+    })
+    wrong = {}
+    layers = _place_layers()
+    with ThreadPoolExecutor(len(layers)) as pool:
+        found = list(pool.map(lambda layer: _process_one_layer(layer, occ, str(tmp_path), WINDOWS)["__upload__"], layers))
+    for layer, columns in zip(layers, found):
+        got = [float(columns[f"{layer.id}_{layer.agg}_{hours}h"][0][1][0]) for hours in WINDOWS]
+        diff = np.abs(np.array(got) - live_expected[name][layer.id])
+        if layer.id == "wind_direction_10m":
+            diff = np.minimum(diff, 360 - diff)
+        # The sum of a year of rounded values is off by more than one of them
+        tolerance = PLACE_TOLERANCE.get(layer.id, 0.06) + (0.001 * np.array(WINDOWS) if layer.agg == "sum" else 0)
+        if not (diff <= tolerance).all():
+            wrong[layer.id] = (got, live_expected[name][layer.id])
+    assert not wrong

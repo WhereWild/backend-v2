@@ -256,8 +256,8 @@ def _write_ranking_options() -> None:
         pq.ParquetWriter(tmp, schema, compression="zstd") as writer,
     ):
         last = None  # a group can go on in the next batch
-        for start in range(0, rankings.num_row_groups, 200):
-            groups = range(start, min(start + 200, rankings.num_row_groups))
+        for start in range(0, rankings.num_row_groups, 40):
+            groups = range(start, min(start + 40, rankings.num_row_groups))
             table = rankings.read_row_groups(groups, columns=[*keys, "count"]).unify_dictionaries().combine_chunks()
             first = np.zeros(len(table), dtype=bool)
             first[:1] = True
@@ -275,6 +275,8 @@ def _write_ranking_options() -> None:
 # Sorting takes about 120 bytes of memory or disk per ranking row, and there are
 # 5 billion of them.
 _SORT_PART_ROWS = 500_000_000
+# The API keeps the footers of these files in memory: with 50,000 rows a gigabyte each.
+_RANKINGS_ROW_GROUP_SIZE = 250_000
 
 
 def _sort_in_parts(
@@ -286,7 +288,7 @@ def _sort_in_parts(
     part_rows = part_rows or _SORT_PART_ROWS
     source = f"read_parquet({[f.as_posix() for f in sources]}, union_by_name=True)"
     first, order = order_by[0], ", ".join(f'"{column}"' for column in order_by)
-    options = f"(FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE {_CONSOLIDATION_ROW_GROUP_SIZE})"
+    options = f"(FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE {_RANKINGS_ROW_GROUP_SIZE})"
 
     ranges: list[list] = []  # [first value, last value, rows]
     for value, rows in con.execute(f'SELECT "{first}", count(*) FROM {source} GROUP BY 1 ORDER BY 1').fetchall():

@@ -21,6 +21,11 @@ from config.config import ValueType
 # Shared fixtures / helpers
 # ---------------------------------------------------------------------------
 
+@pytest.fixture(autouse=True)
+def no_kept_scopes():
+    rk.forget_scopes()
+
+
 _RATIO_LAYER = {"id": "bio1", "value_type": "ratio"}
 _NOMINAL_LAYER = {"id": "kg2", "value_type": "nominal"}
 _CIRCULAR_LAYER = {"id": "aspect_deg", "value_type": "circular"}

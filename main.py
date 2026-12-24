@@ -7,6 +7,7 @@ import csv
 import gzip
 import io
 import json
+import logging
 import math
 import os
 import re
@@ -485,12 +486,21 @@ async def _cleanup_old_jobs() -> None:
                 shutil.rmtree(job.work_dir, ignore_errors=True)
 
 
+def _preload() -> None:
+    """Load what the first visitors would otherwise wait for."""
+    try:
+        if (taxa.CATALOG_DIR / "taxon_catalog.pkl").exists():
+            taxa.load_catalog()
+        occurrence_tiles.preload()
+        rankings.preload()
+    except Exception:  # each is loaded on demand anyway
+        logging.getLogger(__name__).exception("preload failed")
+
+
 @asynccontextmanager
 async def _lifespan(app: FastAPI):
     psutil.cpu_percent(interval=None)  # prime the delta tracker — see _status_server
-    asyncio.create_task(run_in_threadpool(occurrence_tiles.preload))
-    if (taxa.CATALOG_DIR / "taxon_catalog.pkl").exists():
-        asyncio.create_task(run_in_threadpool(taxa.load_catalog))
+    asyncio.create_task(run_in_threadpool(_preload))
     asyncio.create_task(_upload_consumer())
     asyncio.create_task(_cleanup_old_jobs())
     yield
@@ -641,6 +651,7 @@ async def reload_data():
     gis.clear_dataset_cache()
     _DATA_VERSION = datetime.now(UTC).isoformat()
     _clear_data_versioned_caches()
+    asyncio.create_task(run_in_threadpool(_preload))
     return {"ok": True}
 
 
@@ -3477,6 +3488,7 @@ def query_taxa(
 # ---------------------------------------------------------------------------
 
 def _clear_data_versioned_caches() -> None:
+    rankings.forget_scopes()
     _cached_scope_taxon_keys.cache_clear()
     _cached_get_taxon.cache_clear()
     _cached_get_species_obscured.cache_clear()

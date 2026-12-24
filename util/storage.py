@@ -104,11 +104,11 @@ class ParquetStorage:
         return pa.concat_tables(self.iter_sorted_table(path, columns, equal))
 
     def iter_sorted_table(
-        self, path: Path, columns: list[str], equal: dict[str, str], row_groups: int = 100,
+        self, path: Path, columns: list[str], equal: dict[str, str], row_groups: int = 20,
     ) -> Iterator[pa.Table]:
         """read_sorted_table's rows in file order, some row groups at a time."""
         keys = list(equal)
-        footer, lows, highs = _sorted_footer(self, path, keys[0])
+        footer, lows, highs = sorted_footer(self, path, keys[0])
         groups = list(range(bisect_left(highs, equal[keys[0]]), bisect_right(lows, equal[keys[0]])))
         for key in keys[1:]:
             column = footer.schema.names.index(key)
@@ -189,7 +189,7 @@ _sorted_footers: dict[Path, tuple[float, tuple]] = {}
 _sorted_footers_lock = threading.Lock()
 
 
-def _sorted_footer(storage: ParquetStorage, path: Path, key: str) -> tuple[pq.FileMetaData, list, list]:
+def sorted_footer(storage: ParquetStorage, path: Path, key: str) -> tuple[pq.FileMetaData, list, list]:
     """(footer, lowest and highest value of `key` per row group) of the current file."""
     modified = path.stat().st_mtime if storage.filesystem is None else 0.0
     with _sorted_footers_lock:

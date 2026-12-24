@@ -39,7 +39,7 @@ from util.stats import (
     ORDINAL_STATS_FILE,
     build_density_curve,
 )
-from util.storage import ParquetStorageProxy
+from util.storage import ParquetStorageProxy, sorted_footer
 from util.taxa import TaxonRecord, get_taxon_by_id, iter_descendants, search_taxa_by_name
 
 _storage = ParquetStorageProxy(
@@ -372,6 +372,16 @@ def _all_sample_counts() -> dict[str, int]:
                                 counts.setdefault(taxon_key, int(value))
             _all_counts = (version, counts)
         return _all_counts[1]
+
+
+def preload() -> None:
+    """Get what the first search would otherwise wait for."""
+    forget_scopes()
+    if not _storage.is_remote:
+        for name, key in ((RANKINGS_FILE, "contextTaxonId"), (POSITION_FILE, "taxon_key")):
+            if (path := GLOBAL_STATS_DIR / name).exists():
+                sorted_footer(_storage.current(), path, key)
+        _all_sample_counts()
 
 
 def _batch_sample_counts(taxon_keys: list[str]) -> dict[str, int]:
@@ -1459,6 +1469,26 @@ def _load_scope_keys(
     accepted_ranks_set: set[str] = {descendant_rank}
     if descendant_rank == CONFIG.species_rank and include_species_like:
         accepted_ranks_set |= set(CONFIG.subspecies_equivalents)
+    key = (str(within_taxon["taxon_key"]), frozenset(accepted_ranks_set))
+    found = _scope_keys.get(key)
+    if found is None:
+        found = _find_scope_keys(within_taxon, accepted_ranks_set)
+        if len(_scope_keys) >= 16:
+            _scope_keys.clear()
+        _scope_keys[key] = found
+    return found
+
+
+# Paging through a kingdom asks for the same 268,000 species every time
+_scope_keys: dict[tuple[str, frozenset[str]], frozenset[str]] = {}
+
+
+def forget_scopes() -> None:
+    """After the catalog changed."""
+    _scope_keys.clear()
+
+
+def _find_scope_keys(within_taxon: TaxonRecord, accepted_ranks_set: set[str]) -> frozenset[str]:
     return frozenset(
         str(t["taxon_key"])
         for t in iter_descendants(within_taxon, include_self=False)

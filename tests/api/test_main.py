@@ -62,6 +62,7 @@ def _reset_response_caches():
     own mocks."""
     for fn in _RESPONSE_CACHED_FUNCTIONS:
         fn.cache_clear()
+    main_module.rankings.forget_scopes()
 
 TAXON = {
     "taxon_key": "2923970",

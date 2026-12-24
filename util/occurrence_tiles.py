@@ -255,6 +255,8 @@ def _columns(mtime_ns: int) -> frozenset[str]:
 
 
 def available_columns() -> frozenset[str]:
+    if (index := _index()) is not None:
+        return index.columns()
     with _load_lock:
         return _columns(OCCURRENCE_TILES_FILE.stat().st_mtime_ns)
 
@@ -338,11 +340,15 @@ class OccurrenceIndex:
         self, level: str, taxon_key: str, filters: OccurrenceFilters,
         morton_range: tuple[int, int] | None = None,
     ) -> Iterator[np.ndarray]:
-        """The rows of a large taxon that pass, in pieces that each are in morton
-        order. All of them at once would be a gigabyte for a kingdom."""
+        """The rows of a taxon that pass, in pieces that each are in morton order.
+        All of them at once would be a gigabyte for a kingdom."""
         first, last = self.meta["taxa"][level].get(taxon_key, (0, 0))
         of_taxon = self.rows[level][first:last]
-        passing = self.passing(filters) if filters.is_active() else None
+        large = self.is_large(level, taxon_key)
+        passing = self.passing(filters) if large and filters.is_active() else None
+        if not large and morton_range is None:
+            yield self.matching(np.asarray(of_taxon, dtype=np.int64), filters)
+            return
         for _, low, high in self.tiers:
             if morton_range is not None:
                 inside = np.searchsorted(self.morton[low:high], np.array(morton_range, dtype=np.int64))
@@ -350,7 +356,8 @@ class OccurrenceIndex:
             a, b = np.searchsorted(of_taxon, np.array([low, high], dtype=of_taxon.dtype)).tolist()
             for start in range(a, b, _BLOCK_ROWS):
                 rows = np.asarray(of_taxon[start:min(start + _BLOCK_ROWS, b)])
-                yield (rows if passing is None else rows[passing[rows]]).astype(np.int64)
+                rows = (rows if passing is None else rows[passing[rows]]).astype(np.int64)
+                yield rows if large else self.matching(rows, filters)
 
     def passing(self, filters: OccurrenceFilters) -> np.ndarray:
         """For every row of the file whether it passes. A map asks for dozens of
@@ -440,13 +447,28 @@ class OccurrenceIndex:
         ordered = rows[order]
         groups = np.searchsorted(self.row_group_starts, ordered, side="right") - 1
         starts = np.flatnonzero(np.r_[True, groups[1:] != groups[:-1]][:len(groups)])
-        for group, a, b in zip(groups[starts].tolist(), starts.tolist(), [*starts[1:].tolist(), len(rows)]):
+
+        def read(part: tuple[int, int, int]) -> None:
+            group, a, b = part
             parquet = getattr(self._parquet, "file", None)
             if parquet is None:
                 parquet = self._parquet.file = pq.ParquetFile(OCCURRENCE_TILES_FILE, metadata=self._metadata())
             column = parquet.read_row_group(group, columns=[variable_id], use_threads=False).column(0)
             out[order[a:b]] = column.to_numpy()[ordered[a:b] - self.row_group_starts[group]]
+
+        parts = zip(groups[starts].tolist(), starts.tolist(), [*starts[1:].tolist(), len(rows)])
+        # `passing` calls this from the readers themselves, for one group each.
+        if len(starts) > 1:
+            list(self._readers.map(read, parts))
+        else:
+            for part in parts:
+                read(part)
         return out
+
+    def columns(self) -> frozenset[str]:
+        if not hasattr(self, "_columns"):
+            self._columns = frozenset(self._metadata().schema.names)
+        return self._columns
 
     def _metadata(self) -> pq.FileMetaData:
         with _database_lock:
@@ -500,8 +522,6 @@ def preload() -> None:
     """Get what the first map would otherwise wait for."""
     if is_available():
         available_columns()
-        if (index := _index()) is not None:
-            index._metadata()
 
 
 def _taxon_scope(taxon: TaxonRecord) -> tuple[str, str]:
@@ -649,7 +669,7 @@ def _winners_of_sorted(rows: np.ndarray, index: OccurrenceIndex, zoom: int) -> n
 
 
 def _summary_rows(index: OccurrenceIndex, level: str, taxon_key: str, filters: OccurrenceFilters) -> list[tuple]:
-    """What summarize's query returns, for a large taxon."""
+    """What summarize's query returns."""
     values = [*index.meta["filter_values"].get("rcs", []), None]  # -1: no value
     counts = np.zeros(len(values), dtype=np.int64)
     earliest, latest = np.inf, -np.inf
@@ -669,7 +689,7 @@ def summarize(taxon: TaxonRecord, filters: OccurrenceFilters | None = None) -> d
     level, scope_sql = _taxon_scope(taxon)
     key = str(taxon["taxon_key"])
     index = _index()
-    if index is not None and filters.is_active() and index.is_large(level, key):
+    if index is not None:
         rows = _summary_rows(index, level, key, filters)
     else:
         filter_sql, filter_params = filters.to_sql()
@@ -711,7 +731,7 @@ def sample_rows(
     filters = filters or OccurrenceFilters()
     level, scope_sql = _taxon_scope(taxon)
     index = _index()
-    if index is not None and index.is_large(level, str(taxon["taxon_key"])):
+    if index is not None:
         return _sample_blocks(index, level, str(taxon["taxon_key"]), columns, filters, bounds, max_rows)
     filter_sql, filter_params = filters.to_sql()
     where = scope_sql + filter_sql
@@ -734,7 +754,7 @@ def _sample_blocks(
     index: OccurrenceIndex, level: str, taxon_key: str, columns: set[str], filters: OccurrenceFilters,
     bounds: tuple[float, float, float, float] | None, max_rows: int,
 ) -> tuple[pd.DataFrame, int]:
-    """sample_rows for a large taxon."""
+    """sample_rows, from the index."""
     share, total = 1_000_000, 0  # parts per million of the rows so far that are in `sample`
     sample = np.empty(0, dtype=np.int64)
     for rows in index.blocks(level, taxon_key, filters):

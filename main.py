@@ -882,7 +882,7 @@ def _cached_list_variables(
             "raw_value_type": layer.get("value_type") or None,
             "domain": layer.get("domain") or None,
             "category": category.get("display_name", "Other"),
-            "source_ids": list(dict.fromkeys(filter(None, [layer.get("source"), layer.get("model")]))) or None,
+            "source_ids": list(dict.fromkeys(filter(None, [layer.get("source"), layer.get("model"), layer.get("finer_model")]))) or None,
             "legend_classes": legend_classes,
             "render_min": units.convert_value(rmin, layer, unit_system),
             "render_max": units.convert_value(rmax, layer, unit_system),

@@ -7,6 +7,7 @@ import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
+import httpx
 import pytest
 from pytest_httpx import HTTPXMock
 
@@ -310,6 +311,14 @@ def test_poll_until_ready_success(httpx_mock: HTTPXMock):
     assert result["doi"] == "10.15468/dl.7xvnxe"
 
 
+def test_poll_until_ready_survives_failed_requests(httpx_mock: HTTPXMock):
+    httpx_mock.add_response(status_code=503)
+    httpx_mock.add_exception(httpx.ReadTimeout("slow"))
+    httpx_mock.add_response(json=GBIF_META)
+    with patch("time.sleep"):
+        assert sync_gbif.poll_until_ready(DOWNLOAD_KEY, interval=1)["downloadLink"] == DOWNLOAD_LINK
+
+
 def test_poll_until_ready_failed(httpx_mock: HTTPXMock):
     httpx_mock.add_response(json={"status": "FAILED"})
     with patch("time.sleep"), pytest.raises(RuntimeError, match="FAILED"):
@@ -415,6 +424,14 @@ def test_extract_dwca(tmp_path):
     assert (tmp_path / "citations.txt").exists()
 
 
+def test_extract_only_some_members(tmp_path):
+    with zipfile.ZipFile(tmp_path / "download.zip", "w") as z:
+        for name in ("occurrence.txt", "multimedia.txt", "verbatim.txt"):
+            z.writestr(name, "x")
+    sync_gbif.extract(tmp_path, members=sync_gbif._OCCURRENCE_FILES)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["multimedia.txt", "occurrence.txt"]
+
+
 # --- request_occurrence_download ---
 
 def test_request_occurrence_download_reuses_existing(httpx_mock: HTTPXMock, capsys):
@@ -504,6 +521,7 @@ def test_main_new_crawl(httpx_mock: HTTPXMock):
          patch("scripts.sync_gbif.poll_until_ready", return_value=GBIF_META), \
          patch("scripts.sync_gbif.download_zip"), \
          patch("scripts.sync_gbif.extract"), \
+         patch("scripts.sync_gbif.check_species_list_roots"), \
          patch("scripts.sync_gbif.check_species_list_roots"):
         result = sync_gbif.main()
 
@@ -571,6 +589,7 @@ def test_sync_all_requests_both_before_polling_either(httpx_mock: HTTPXMock):
          patch("scripts.sync_gbif.poll_until_ready", side_effect=tracked_poll), \
          patch("scripts.sync_gbif.download_zip"), \
          patch("scripts.sync_gbif.extract"), \
+         patch("scripts.sync_gbif.check_species_list_roots"), \
          patch("scripts.sync_gbif._cleanup_occurrences_dir"):
         result = sync_gbif.sync_all()
 
@@ -592,6 +611,7 @@ def test_sync_all_new_crawl_both(httpx_mock: HTTPXMock):
          patch("scripts.sync_gbif.poll_until_ready", return_value=GBIF_META), \
          patch("scripts.sync_gbif.download_zip"), \
          patch("scripts.sync_gbif.extract"), \
+         patch("scripts.sync_gbif.check_species_list_roots"), \
          patch("scripts.sync_gbif._cleanup_occurrences_dir"):
         result = sync_gbif.sync_all()
 
@@ -613,6 +633,7 @@ def test_sync_all_only_occurrences_stale(httpx_mock: HTTPXMock):
          patch("scripts.sync_gbif.poll_until_ready", return_value=GBIF_META), \
          patch("scripts.sync_gbif.download_zip"), \
          patch("scripts.sync_gbif.extract"), \
+         patch("scripts.sync_gbif.check_species_list_roots"), \
          patch("scripts.sync_gbif._cleanup_occurrences_dir"):
         result = sync_gbif.sync_all()
 

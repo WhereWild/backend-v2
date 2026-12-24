@@ -15,6 +15,7 @@ import rasterio.errors
 import rasterio.transform
 
 import scripts.enrich_tree as et
+from util import gis
 from util.isolation import run_isolated
 
 # ---------------------------------------------------------------------------
@@ -114,7 +115,7 @@ def _make_worklist(missing_layers: list[str], hilbert_vals: list[int] | None = N
     if hilbert_vals is None:
         hilbert_vals = [1000, 1001]
     return pa.table({
-        "catalogNumber":    pa.array(["obs1", "obs2"], type=pa.string()),
+        "row_idx":          pa.array([0, 1],           type=pa.int64()),
         "hilbertIdx":       pa.array(hilbert_vals,     type=pa.int32()),
         "decimalLatitude":  pa.array([40.0, 41.0],     type=pa.float64()),
         "decimalLongitude": pa.array([-105.0, -106.0], type=pa.float64()),
@@ -157,83 +158,74 @@ def test_stale_gis_columns_keeps_temporal_prefixed():
 
 
 # ---------------------------------------------------------------------------
-# _iter_worklist_batches / _build_worklist_chunk
+# _write_worklist / _read_worklist
 # ---------------------------------------------------------------------------
 
-def test_worklist_batches_no_occurrences_file(tmp_path):
-    with patch.object(et, "OCCURRENCES_FILE", tmp_path / "occurrences.parquet"), \
-         patch.object(et, "load_catalog", return_value=FAKE_CATALOG):
-        batches = list(et._iter_worklist_batches(["bio1"], "6", row_limit=100))
-    assert batches == []
+def _worklist(occ_path: Path, layer_ids: list[str], roots="6", catalog=FAKE_CATALOG, step: int = 1000) -> list[dict]:
+    path = occ_path.with_name("worklist.parquet")
+    with patch.object(et, "OCCURRENCES_FILE", occ_path), patch.object(et, "load_catalog", return_value=catalog):
+        n = et._write_worklist(layer_ids, roots, worklist_path=path)
+    tables = [et._read_worklist(path, first, step, layer_ids) for first in range(0, n, step)]
+    assert [len(t) for t in tables] == [min(step, n - first) for first in range(0, n, step)]
+    return [row for t in tables for row in t.to_pylist()]
 
 
-def test_worklist_batches_unknown_root(tmp_path):
+def test_worklist_no_occurrences_file(tmp_path):
+    assert _worklist(tmp_path / "occurrences.parquet", ["bio1"]) == []
+
+
+def test_worklist_unknown_root(tmp_path):
     occ_path = tmp_path / "occurrences.parquet"
     _make_occurrences_parquet(occ_path)
-    with patch.object(et, "OCCURRENCES_FILE", occ_path), \
-         patch.object(et, "load_catalog", return_value={}):
-        batches = list(et._iter_worklist_batches(["bio1"], "999", row_limit=100))
-    assert batches == []
+    assert _worklist(occ_path, ["bio1"], "999", {}) == []
 
 
-def test_worklist_batches_yields_sorted_batch(tmp_path):
+def test_worklist_is_sorted_and_keeps_file_positions(tmp_path):
     occ_path = tmp_path / "occurrences.parquet"
-    # hilbertIdx intentionally out of order
     _make_occurrences_parquet(occ_path, rows={"hilbertIdx": pa.array([2000, 1000], type=pa.int32())})
-    with patch.object(et, "OCCURRENCES_FILE", occ_path), \
-         patch.object(et, "load_catalog", return_value=FAKE_CATALOG):
-        batches = list(et._iter_worklist_batches(["bio1"], "6", row_limit=1000))
-    assert len(batches) == 1
-    hilbert_vals = batches[0].column("hilbertIdx").to_pylist()
-    assert hilbert_vals == sorted(hilbert_vals)
-    assert batches[0].column("missingLayers").to_pylist()[0] == ["bio1"]  # bio1 absent → all missing
+    rows = _worklist(occ_path, ["bio1"])
+    assert [(r["row_idx"], r["hilbertIdx"], r["decimalLatitude"]) for r in rows] == [(1, 1000, 41.0), (0, 2000, 40.0)]
+    assert [r["missingLayers"] for r in rows] == [["bio1"]] * 2  # bio1 absent → all missing
 
 
-def test_worklist_batches_splits_on_row_limit(tmp_path):
+def test_worklist_excludes_complete_rows(tmp_path):
     occ_path = tmp_path / "occurrences.parquet"
-    _make_occurrences_parquet(occ_path)  # 2 rows
-    with patch.object(et, "OCCURRENCES_FILE", occ_path), \
-         patch.object(et, "load_catalog", return_value=FAKE_CATALOG):
-        batches = list(et._iter_worklist_batches(["bio1"], "6", row_limit=1))
-    assert len(batches) == 2
-    assert all(b.num_rows == 1 for b in batches)
+    _make_occurrences_parquet(occ_path, rows={"bio1": [1.0, float("nan")]})  # NaN: sampled, no data there
+    assert _worklist(occ_path, ["bio1"]) == []
 
 
-def test_worklist_batches_excludes_present_nonnull_layer(tmp_path):
-    # bio1 present and non-null for both rows → no rows missing it
-    occ_path = tmp_path / "occurrences.parquet"
-    _make_occurrences_parquet(occ_path, rows={"bio1": [1.0, 2.0]})
-    with patch.object(et, "OCCURRENCES_FILE", occ_path), \
-         patch.object(et, "load_catalog", return_value=FAKE_CATALOG):
-        batches = list(et._iter_worklist_batches(["bio1"], "6", row_limit=1000))
-    assert batches == []
-
-
-def test_worklist_batches_partial_nulls(tmp_path):
+def test_worklist_partial_nulls(tmp_path):
     occ_path = tmp_path / "occurrences.parquet"
     _make_occurrences_parquet(occ_path, rows={"bio1": [1.0, None]})
-    with patch.object(et, "OCCURRENCES_FILE", occ_path), \
-         patch.object(et, "load_catalog", return_value=FAKE_CATALOG):
-        batches = list(et._iter_worklist_batches(["bio1"], "6", row_limit=1000))
-    assert len(batches) == 1
-    assert batches[0].num_rows == 1
-    assert batches[0].column("catalogNumber").to_pylist() == ["obs2"]
+    assert [r["row_idx"] for r in _worklist(occ_path, ["bio1"])] == [1]
 
 
-def test_worklist_batches_scopes_by_taxon_key_subtree(tmp_path):
+def test_worklist_scopes_by_taxon_key_subtree(tmp_path):
+    occ_path = tmp_path / "occurrences.parquet"
+    _make_occurrences_parquet(occ_path, rows={"taxon_key": ["9999", "2923970"]})  # the first is under Fungi_9999
+    assert [r["row_idx"] for r in _worklist(occ_path, ["bio1"])] == [1]
+
+
+@pytest.mark.parametrize("step", [1, 90, 256, 1000])
+def test_worklist_of_many_layers_and_rows(tmp_path, monkeypatch, step):
+    """More layers than fit in one column of bits, read across row groups."""
+    monkeypatch.setattr(et, "_WORKLIST_ROW_GROUP", 100)
+    n, layers = 700, [f"v{i}" for i in range(130)]
+    rng = np.random.default_rng(0)
+    null = rng.random((n, len(layers))) < rng.choice([0.0, 0.02, 1.0], n)[:, None]
+    present = [i for i in range(len(layers)) if i != 125]  # v125 has no column yet
     occ_path = tmp_path / "occurrences.parquet"
     pq.write_table(pa.table({
-        "decimalLatitude":  [40.0, 50.0],
-        "decimalLongitude": [-105.0, -110.0],
-        "catalogNumber":    ["obs1", "obs2"],
-        "hilbertIdx":       pa.array([1000, 2000], type=pa.int32()),
-        "taxon_key":        ["2923970", "9999"],  # 2923970 under Plantae_6, 9999 under Fungi_9999
+        "decimalLatitude": np.zeros(n), "decimalLongitude": np.zeros(n), "catalogNumber": [str(i) for i in range(n)],
+        "hilbertIdx": rng.permutation(n), "taxon_key": ["2923970"] * n,
+        **{layers[i]: pa.array(np.ones(n), mask=null[:, i]) for i in present},
     }), occ_path)
-    with patch.object(et, "OCCURRENCES_FILE", occ_path), \
-         patch.object(et, "load_catalog", return_value=FAKE_CATALOG):
-        batches = list(et._iter_worklist_batches(["bio1"], "6", row_limit=1000))
-    assert len(batches) == 1
-    assert batches[0].column("catalogNumber").to_pylist() == ["obs1"]  # Fungi row excluded
+    null[:, 125] = True
+    got = {r["row_idx"]: r["missingLayers"] for r in _worklist(occ_path, layers, step=step)}
+    assert got == {i: [layers[j] for j in np.flatnonzero(null[i])] for i in range(n)}
+    complete = [lid for lid in layers if lid != "v125"]
+    got = {r["row_idx"]: r["missingLayers"] for r in _worklist(occ_path, complete, step=step)}
+    assert got == {i: missing for i in range(n) if (missing := [layers[j] for j in np.flatnonzero(null[i]) if j != 125])}
 
 
 def test_sample_batches_raises_on_unknown_root(tmp_path, monkeypatch):
@@ -242,12 +234,12 @@ def test_sample_batches_raises_on_unknown_root(tmp_path, monkeypatch):
     with patch.object(et, "load_catalog", return_value=FAKE_CATALOG), \
          patch.object(et, "_write_worklist") as write_worklist, \
          pytest.raises(RuntimeError, match=r"\['P'\]"):
-        et._sample_batches([{"id": "bio1"}], tmp_path)
+        et._sample_batches([{"id": "bio1"}], tmp_path / "occurrences.parquet", tmp_path)
     write_worklist.assert_not_called()
 
 
 def test_sample_batches_one_isolated_run_per_batch(tmp_path, monkeypatch):
-    """Every worklist row group is sampled in its own process, then the worklist is removed."""
+    """Every ROW_LIMIT rows are sampled in its own process, then the worklist is removed."""
     occ_path = tmp_path / "occurrences.parquet"
     _make_occurrences_parquet(occ_path)  # 2 rows
     monkeypatch.setattr(et.CONFIG, "taxonomy_roots", ("6",))
@@ -264,7 +256,7 @@ def test_sample_batches_one_isolated_run_per_batch(tmp_path, monkeypatch):
          patch.object(et, "load_catalog", return_value=FAKE_CATALOG), \
          patch.object(et, "run_isolated", side_effect=_direct), \
          patch.object(et, "_process_batch", side_effect=lambda b, layers: seen.append(b.num_rows)):
-        et._sample_batches([{"id": "bio1"}], tmp_path / "staging")
+        et._sample_batches([{"id": "bio1"}], occ_path, tmp_path / "staging")
         assert not et._worklist_path().exists()
     assert runs == [0, 1]
     assert seen == [1, 1]
@@ -299,62 +291,62 @@ def test_scope_taxon_keys_partial_unknown_root_returns_found_subset(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# _sample_cog
+# util.gis.sample_raster
 # ---------------------------------------------------------------------------
 
-def test_sample_cog_empty():
-    result = et._sample_cog(Path("x.tif"), "bio1", np.array([]), np.array([]), 1.0, 0.0)
-    assert result == []
+def test_sample_raster_empty():
+    result = gis.sample_raster(Path("x.tif"), "bio1", np.array([]), np.array([]), 1.0, 0.0)
+    assert len(result) == 0
 
 
-def test_sample_cog_applies_scale_offset(tmp_path):
+def test_sample_raster_applies_scale_offset(tmp_path):
     path = _write_raster(tmp_path / "bio1.tif", [2731.0, 2830.0], nodata=65535.0)
     lats = np.array([40.0, 41.0])
     lons = np.array([-105.0, -106.0])
-    result = et._sample_cog(path, "bio1", lats, lons, 0.1, -273.15)
+    result = gis.sample_raster(path, "bio1", lats, lons, 0.1, -273.15)
     assert pytest.approx(result[0], abs=0.01) == 2731.0 * 0.1 - 273.15
     assert pytest.approx(result[1], abs=0.01) == 2830.0 * 0.1 - 273.15
 
 
-def test_sample_cog_nodata_becomes_none(tmp_path):
+def test_sample_raster_nodata_becomes_nan(tmp_path):
     path = _write_raster(tmp_path / "bio1.tif", [65535.0], nodata=65535.0)
     lats = np.array([40.0])
     lons = np.array([-105.0])
-    result = et._sample_cog(path, "bio1", lats, lons, 0.1, -273.15)
-    assert result == [None]
+    result = gis.sample_raster(path, "bio1", lats, lons, 0.1, -273.15)
+    assert np.isnan(result).tolist() == [True]
 
 
-def test_sample_cog_swe_nodata_becomes_zero(tmp_path):
+def test_sample_raster_swe_nodata_becomes_zero(tmp_path):
     path = _write_raster(tmp_path / "swe.tif", [65535.0], nodata=65535.0)
     lats = np.array([40.0])
     lons = np.array([-105.0])
-    result = et._sample_cog(path, "swe", lats, lons, 0.1, 0.0)
+    result = gis.sample_raster(path, "swe", lats, lons, 0.1, 0.0)
     assert result == [0.0]
 
 
-def test_sample_cog_no_nodata(tmp_path):
+def test_sample_raster_no_nodata(tmp_path):
     path = _write_raster(tmp_path / "kg2.tif", [5.0], nodata=None)
     lats = np.array([40.0])
     lons = np.array([-105.0])
-    result = et._sample_cog(path, "kg2", lats, lons, 1.0, 0.0)
+    result = gis.sample_raster(path, "kg2", lats, lons, 1.0, 0.0)
     assert result == [5.0]
 
 
-def test_sample_cog_nominal_no_transform(tmp_path):
+def test_sample_raster_nominal_no_transform(tmp_path):
     path = _write_raster(tmp_path / "kg2.tif", [15.0], nodata=65535.0)
     lats = np.array([40.0])
     lons = np.array([-105.0])
-    result = et._sample_cog(path, "kg2", lats, lons, 1.0, 0.0)
+    result = gis.sample_raster(path, "kg2", lats, lons, 1.0, 0.0)
     assert result == [15.0]
 
 
 # ---------------------------------------------------------------------------
-# _process_batch (now returns a staging table instead of writing files)
+# _process_batch (returns a staging table)
 # ---------------------------------------------------------------------------
 
 def test_process_batch_empty():
     worklist = pa.table({
-        "catalogNumber": pa.array([], type=pa.string()),
+        "row_idx": pa.array([], type=pa.int64()),
         "hilbertIdx": pa.array([], type=pa.int32()),
         "decimalLatitude": pa.array([], type=pa.float64()),
         "decimalLongitude": pa.array([], type=pa.float64()),
@@ -398,8 +390,8 @@ def test_process_batch_full_flow(tmp_path):
         staging = et._process_batch(worklist, layers)
     assert staging is not None
     assert staging.num_rows == 2
-    vals = dict(zip(staging.column("catalogNumber").to_pylist(), staging.column("bio1").to_pylist()))
-    assert pytest.approx(vals["obs1"], abs=0.01) == 2731.0 * 0.1 - 273.15
+    vals = dict(zip(staging.column("row_idx").to_pylist(), staging.column("bio1").to_pylist()))
+    assert pytest.approx(vals[0], abs=0.01) == 2731.0 * 0.1 - 273.15
 
 
 def test_process_batch_none_scale_offset(tmp_path):
@@ -410,13 +402,13 @@ def test_process_batch_none_scale_offset(tmp_path):
     _write_raster(layers_dir / "kg2.tif", [15.0, 3.0], nodata=65535.0)
     with patch.object(et, "LAYERS_DIR", layers_dir):
         staging = et._process_batch(worklist, layers)
-    vals = dict(zip(staging.column("catalogNumber").to_pylist(), staging.column("kg2").to_pylist()))
-    assert pytest.approx(vals["obs1"]) == 15.0
+    vals = dict(zip(staging.column("row_idx").to_pylist(), staging.column("kg2").to_pylist()))
+    assert pytest.approx(vals[0]) == 15.0
 
 
 def test_process_batch_empty_missing_layers(tmp_path):
     worklist = pa.table({
-        "catalogNumber":    pa.array(["obs1", "obs2"], type=pa.string()),
+        "row_idx":          pa.array([0, 1],           type=pa.int64()),
         "hilbertIdx":       pa.array([1000, 1001],     type=pa.int32()),
         "decimalLatitude":  pa.array([40.0, 41.0],     type=pa.float64()),
         "decimalLongitude": pa.array([-105.0, -106.0], type=pa.float64()),
@@ -450,11 +442,11 @@ def test_process_batch_derived_slope_success(tmp_path):
 
     with patch.object(et, "LAYERS_DIR", layers_dir), \
          patch.object(et, "DERIVED_FROM_ELEVATION", frozenset({"slope"})), \
-         patch.object(et, "terrain_arrays", return_value={"slope": np.array([5.5, 12.0])}):
+         patch.object(gis, "terrain_arrays", return_value={"slope": np.array([5.5, 12.0])}):
         staging = et._process_batch(worklist, layers)
-    vals = dict(zip(staging.column("catalogNumber").to_pylist(), staging.column("slope").to_pylist()))
-    assert pytest.approx(vals["obs1"]) == 5.5
-    assert pytest.approx(vals["obs2"]) == 12.0
+    vals = dict(zip(staging.column("row_idx").to_pylist(), staging.column("slope").to_pylist()))
+    assert pytest.approx(vals[0]) == 5.5
+    assert pytest.approx(vals[1]) == 12.0
 
 
 def test_process_batch_derived_heat_load_success(tmp_path):
@@ -465,11 +457,11 @@ def test_process_batch_derived_heat_load_success(tmp_path):
     (layers_dir / "elevation.tif").touch()
 
     with patch.object(et, "LAYERS_DIR", layers_dir), \
-         patch.object(et, "terrain_arrays", return_value={"heat_load": np.array([0.25, 0.95])}):
+         patch.object(gis, "terrain_arrays", return_value={"heat_load": np.array([0.25, 0.95])}):
         staging = et._process_batch(worklist, layers)
-    vals = dict(zip(staging.column("catalogNumber").to_pylist(), staging.column("heat_load").to_pylist()))
-    assert pytest.approx(vals["obs1"]) == 0.25
-    assert pytest.approx(vals["obs2"]) == 0.95
+    vals = dict(zip(staging.column("row_idx").to_pylist(), staging.column("heat_load").to_pylist()))
+    assert pytest.approx(vals[0]) == 0.25
+    assert pytest.approx(vals[1]) == 0.95
 
 
 def test_process_batch_combined_terrain_pass_includes_derived_terrain(tmp_path):
@@ -486,7 +478,7 @@ def test_process_batch_combined_terrain_pass_includes_derived_terrain(tmp_path):
         "plan_curvature": [-0.003, 0.002], "profile_curvature": [0.001, -0.004],
     }
     with patch.object(et, "LAYERS_DIR", layers_dir), \
-         patch.object(et, "terrain_arrays", return_value={k: np.array(v) for k, v in fake.items()}) as mock:
+         patch.object(gis, "terrain_arrays", return_value={k: np.array(v) for k, v in fake.items()}) as mock:
         staging = et._process_batch(worklist, layers)
     assert mock.call_count == 1
     assert set(mock.call_args.args[2]) == set(ids)
@@ -495,103 +487,43 @@ def test_process_batch_combined_terrain_pass_includes_derived_terrain(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# _write_staging_batch / _finalize_enrichment
+# _finalize_enrichment
 # ---------------------------------------------------------------------------
 
-def test_write_staging_batch_noop_on_empty(tmp_path):
-    staging_dir = tmp_path / "staging"
-    with patch.object(et, "STAGING_DIR", staging_dir):
-        et._write_staging_batch(1, None)
-        et._write_staging_batch(2, pa.table({"catalogNumber": pa.array([], type=pa.string())}))
-    assert not staging_dir.exists() or not list(staging_dir.glob("*.parquet"))
-
-
-def test_write_staging_batch_writes_file(tmp_path):
-    staging_dir = tmp_path / "staging"
-    table = pa.table({"catalogNumber": ["obs1"], "bio1": [1.0]})
-    with patch.object(et, "STAGING_DIR", staging_dir):
-        et._write_staging_batch(1, table)
-    files = list(staging_dir.glob("*.parquet"))
-    assert len(files) == 1
-    assert pq.read_table(files[0]).num_rows == 1
+def _finalize(occ_path: Path, *batches: dict) -> dict:
+    staging_dir = occ_path.with_name("staging")
+    for batch in batches:
+        et.stage_table(occ_path, staging_dir, pa.table(batch))
+    run_isolated(et._finalize_enrichment, ["bio1", "bio2"], occ_path, staging_dir)
+    assert not staging_dir.exists()
+    return pq.read_table(occ_path).to_pydict()
 
 
 def test_finalize_enrichment_noop_when_nothing_to_do(tmp_path):
     occ_path = tmp_path / "occurrences.parquet"
     _make_occurrences_parquet(occ_path, rows={"bio1": [1.0, 2.0]})
     before = occ_path.stat().st_mtime_ns
-    with patch.object(et, "OCCURRENCES_FILE", occ_path), \
-         patch.object(et, "STAGING_DIR", tmp_path / "staging"):
-        et._finalize_enrichment(["bio1"])
+    _finalize(occ_path)
     assert occ_path.stat().st_mtime_ns == before  # untouched, nothing staged or stale
 
 
-def test_finalize_enrichment_coalesces_updates_without_clobbering(tmp_path):
+def test_finalize_enrichment_fills_without_clobbering(tmp_path):
     occ_path = tmp_path / "occurrences.parquet"
-    _make_occurrences_parquet(occ_path, rows={"bio1": [None, 5.0]})  # obs1 missing, obs2 already has a value
-    staging_dir = tmp_path / "staging"
-    staging_dir.mkdir()
-    pq.write_table(
-        pa.table({"catalogNumber": ["obs1"], "bio1": [9.9]}),
-        staging_dir / "batch_00001.parquet",
-    )
-    with patch.object(et, "OCCURRENCES_FILE", occ_path), \
-         patch.object(et, "STAGING_DIR", staging_dir):
-        et._finalize_enrichment(["bio1"])
-    out = pq.read_table(occ_path).to_pandas().set_index("catalogNumber")
-    assert pytest.approx(out.loc["obs1", "bio1"]) == 9.9      # filled from update
-    assert pytest.approx(out.loc["obs2", "bio1"]) == 5.0      # untouched, preserved
+    _make_occurrences_parquet(occ_path, rows={"bio1": [None, 5.0], "old_layer": [1.0, 2.0]})
+    value = 9.9123456789012345  # keeps its 8 bytes
+    out = _finalize(occ_path, {"row_idx": [1], "bio2": [2.5]}, {"row_idx": [0, 1], "bio1": [value, None]})
+    assert out["bio1"] == [value, 5.0]
+    assert out["bio2"] == [None, 2.5]
+    assert out["catalogNumber"] == ["obs1", "obs2"]
+    assert "old_layer" not in out  # no longer in the catalog
 
 
-def test_finalize_enrichment_adds_new_column(tmp_path):
+def test_finalize_enrichment_only_drops_stale_columns(tmp_path):
     occ_path = tmp_path / "occurrences.parquet"
-    _make_occurrences_parquet(occ_path)  # no bio1 column yet
-    staging_dir = tmp_path / "staging"
-    staging_dir.mkdir()
-    pq.write_table(
-        pa.table({"catalogNumber": ["obs1", "obs2"], "bio1": [1.1, 2.2]}),
-        staging_dir / "batch_00001.parquet",
-    )
-    with patch.object(et, "OCCURRENCES_FILE", occ_path), \
-         patch.object(et, "STAGING_DIR", staging_dir):
-        et._finalize_enrichment(["bio1"])
-    out = pq.read_table(occ_path).to_pandas().set_index("catalogNumber")
-    assert pytest.approx(out.loc["obs1", "bio1"]) == 1.1
-    assert pytest.approx(out.loc["obs2", "bio1"]) == 2.2
-
-
-def test_finalize_enrichment_drops_stale_columns(tmp_path):
-    occ_path = tmp_path / "occurrences.parquet"
-    _make_occurrences_parquet(occ_path, rows={"old_layer": [1.0, 2.0]})
-    with patch.object(et, "OCCURRENCES_FILE", occ_path), \
-         patch.object(et, "STAGING_DIR", tmp_path / "staging"):
-        et._finalize_enrichment(["bio1"])  # old_layer no longer in catalog
-    out = pq.read_table(occ_path)
-    assert "old_layer" not in out.schema.names
-
-
-def test_write_staging_batch_explicit_dir_overrides_global(tmp_path):
-    staging_dir = tmp_path / "explicit"
-    table = pa.table({"catalogNumber": ["obs1"], "bio1": [1.0]})
-    with patch.object(et, "STAGING_DIR", tmp_path / "global"):
-        et._write_staging_batch(1, table, staging_dir)
-    assert len(list(staging_dir.glob("*.parquet"))) == 1
-    assert not (tmp_path / "global").exists()
-
-
-def test_finalize_enrichment_in_spawned_child_uses_explicit_paths(tmp_path):
-    occ_path = tmp_path / "occurrences.parquet"
-    _make_occurrences_parquet(occ_path)
-    staging_dir = tmp_path / "staging"
-    staging_dir.mkdir()
-    pq.write_table(
-        pa.table({"catalogNumber": ["obs1", "obs2"], "bio1": [1.1, 2.2]}),
-        staging_dir / "batch_00001.parquet",
-    )
-    run_isolated(et._finalize_enrichment, ["bio1"], occ_path, staging_dir)
-    out = pq.read_table(occ_path).to_pandas().set_index("catalogNumber")
-    assert pytest.approx(out.loc["obs1", "bio1"]) == 1.1
-
+    _make_occurrences_parquet(occ_path, rows={"old_layer": [1.0, 2.0], "bio1": [1.0, None]})
+    out = _finalize(occ_path)
+    assert "old_layer" not in out
+    assert out["bio1"] == [1.0, None]
 
 
 # ---------------------------------------------------------------------------
@@ -616,12 +548,11 @@ def test_main_runs_sampling_then_finalize_isolated(tmp_path, in_process_phases):
     staging_dir = tmp_path / "staging"
     with patch.object(et, "CATALOG_PATH", cat_path), \
          patch.object(et, "OCCURRENCES_FILE", tmp_path / "occurrences.parquet"), \
-         patch.object(et, "STAGING_DIR", staging_dir), \
-         patch.object(et, "_iter_worklist_batches", return_value=iter([])):
+         patch.object(et, "STAGING_DIR", staging_dir):
         et.main()
     targets = [c.args[0] for c in in_process_phases.call_args_list]
     assert targets == [et._sample_batches, et._finalize_enrichment]
-    assert in_process_phases.call_args_list[0].args[2] == staging_dir
+    assert in_process_phases.call_args_list[0].args[3] == staging_dir
 
 
 def test_main_nothing_to_do(tmp_path, capsys, in_process_phases):
@@ -629,8 +560,7 @@ def test_main_nothing_to_do(tmp_path, capsys, in_process_phases):
     cat_path.write_text(json.dumps(FAKE_CATALOG_JSON))
     with patch.object(et, "CATALOG_PATH", cat_path), \
          patch.object(et, "OCCURRENCES_FILE", tmp_path / "occurrences.parquet"), \
-         patch.object(et, "STAGING_DIR", tmp_path / "staging"), \
-         patch.object(et, "_iter_worklist_batches", return_value=iter([])):
+         patch.object(et, "STAGING_DIR", tmp_path / "staging"):
         et.main()
     out = capsys.readouterr().out
     assert "Completed" in out
@@ -658,23 +588,37 @@ def test_main_processes_batch_and_finalizes(tmp_path, capsys, in_process_phases)
     assert pytest.approx(result.loc["obs1", "bio1"], abs=0.01) == 2731.0 * 0.1 - 273.15
 
 
-def test_main_skips_empty_batch(tmp_path, capsys, in_process_phases):
-    empty_batch = pa.table({
-        "catalogNumber":    pa.array([], type=pa.string()),
-        "hilbertIdx":       pa.array([], type=pa.int32()),
-        "decimalLatitude":  pa.array([], type=pa.float64()),
-        "decimalLongitude": pa.array([], type=pa.float64()),
-        "missingLayers":    pa.array([], type=pa.list_(pa.string())),
-    })
+def test_main_keeps_the_finished_batches_of_a_stopped_run(tmp_path, capsys, in_process_phases):
     cat_path = tmp_path / "catalog.json"
     cat_path.write_text(json.dumps(FAKE_CATALOG_JSON))
-    with patch.object(et, "CATALOG_PATH", cat_path), \
-         patch.object(et, "OCCURRENCES_FILE", tmp_path / "occurrences.parquet"), \
-         patch.object(et, "STAGING_DIR", tmp_path / "staging"), \
-         patch.object(et, "_iter_worklist_batches", return_value=iter([empty_batch])):
+    layers_dir = tmp_path / "layers"
+    layers_dir.mkdir()
+    _write_raster(layers_dir / "bio1.tif", [2731.0, 2830.0], nodata=65535.0)
+    occ_path, staging = tmp_path / "occurrences.parquet", tmp_path / "staging"
+    _make_occurrences_parquet(occ_path)
+    n_rows = pq.read_metadata(occ_path).num_rows
+    assert n_rows >= 2
+    sample, sampled = et._sample_worklist_batch, []
+
+    def stops_after_one(*args):
+        if sampled:
+            raise RuntimeError("stopped")
+        sampled.append(args)
+        sample(*args)
+
+    with patch.object(et, "CATALOG_PATH", cat_path), patch.object(et, "OCCURRENCES_FILE", occ_path), \
+         patch.object(et, "STAGING_DIR", staging), patch.object(et, "LAYERS_DIR", layers_dir), \
+         patch.object(et, "VARS_TO_ENRICH", ["bio1"]), patch.object(et, "ROW_LIMIT", 1):
+        with patch.object(et, "_sample_worklist_batch", side_effect=stops_after_one), pytest.raises(RuntimeError, match="stopped"):
+            et.main()
+        assert len(list(staging.glob("*.parquet"))) == 1
+        capsys.readouterr()
         et.main()
-    out = capsys.readouterr().out
-    assert "Completed" in out
+    assert f"[worklist] {n_rows - 1:,} rows need values" in capsys.readouterr().out
+    assert not staging.exists()
+    result = pq.read_table(occ_path)
+    assert result.num_rows == n_rows
+    assert result["bio1"].null_count == 0
 
 
 def test_main_vars_to_enrich_filters_layers(tmp_path, in_process_phases):
@@ -682,9 +626,9 @@ def test_main_vars_to_enrich_filters_layers(tmp_path, in_process_phases):
     cat_path.write_text(json.dumps(FAKE_CATALOG_JSON))
     captured_layer_ids = []
 
-    def fake_write_worklist(layer_ids, root_key, *, row_limit, worklist_path):
+    def fake_write_worklist(layer_ids, root_key, *, worklist_path):
         captured_layer_ids.extend(layer_ids)
-        return None
+        return 0
 
     with patch.object(et, "CATALOG_PATH", cat_path), \
          patch.object(et, "OCCURRENCES_FILE", tmp_path / "occurrences.parquet"), \
@@ -701,9 +645,9 @@ def test_main_vars_to_enrich_none_uses_all_layers(tmp_path, in_process_phases):
     cat_path.write_text(json.dumps(FAKE_CATALOG_JSON))
     captured_layer_ids = []
 
-    def fake_write_worklist(layer_ids, root_key, *, row_limit, worklist_path):
+    def fake_write_worklist(layer_ids, root_key, *, worklist_path):
         captured_layer_ids.extend(layer_ids)
-        return None
+        return 0
 
     with patch.object(et, "CATALOG_PATH", cat_path), \
          patch.object(et, "OCCURRENCES_FILE", tmp_path / "occurrences.parquet"), \

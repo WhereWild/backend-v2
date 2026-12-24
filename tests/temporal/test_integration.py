@@ -22,11 +22,11 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
+import util.temporal as tu
 from tests.temporal.conftest import expected_window
 from util.temporal import (
     ChunkIndex,
     ChunkRange,
-    FileNeed,
     SeriesReader,
     TemporalLayer,
     apply_staged_updates,
@@ -100,14 +100,14 @@ def _run_window_values(
     index, entry = _chunk_from_fixture(fixture)
     obs_ts = float(fixture["hourly"]["time_unix"][obs_hour])
     _write_occ(occ_path, lat, lon, obs_ts)
-    monkeypatch.setattr("util.temporal._download_chunk", lambda *a, **kw: tmp_path / "dummy.om")
-    monkeypatch.setattr("util.temporal.OmFileReader", lambda fh: _FakeReader(series))
+    every_block = range(721 * tu._BLOCK_ID)
+    monkeypatch.setattr("util.temporal.open_blocks", lambda *a: (_FakeReader(series), every_block))
 
     layer = TemporalLayer(variable, "copernicus_era5", _GRID_MODE, agg, list(window_hours), grid_step=_STEP)
     steps = window_steps(3600.0, window_hours)
     obs = locate(pa.table({"row_idx": [0], "latitude": [lat], "longitude": [lon], "timestamp": [obs_ts]}), layer, 3600.0)
     indices = {variable: index}
-    reader = SeriesReader(indices, [FileNeed(variable, entry, None)], layer.model, str(tmp_path))
+    reader = SeriesReader(indices, str(tmp_path))
     units = split_units(obs, max(steps.values()))
     write_back({str(occ_path): window_values(layer, obs, units, reader, steps, 3600.0, latest_end=obs_ts + 1e8)})
     return pq.read_table(occ_path).to_pydict()

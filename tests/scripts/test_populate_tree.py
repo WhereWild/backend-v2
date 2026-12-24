@@ -2,8 +2,6 @@
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-import csv
-import io
 import json
 from pathlib import Path
 from unittest.mock import patch
@@ -12,6 +10,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
+import scripts.build_tree as build_tree
 import scripts.populate_tree as pt
 
 
@@ -22,6 +21,7 @@ def run_phases_in_process(monkeypatch):
         target(*args)
         return 0.0
     monkeypatch.setattr(pt, "run_isolated", _direct)
+    monkeypatch.setattr(build_tree, "PARSE_WORKERS", 1)
 
 CATALOG = {
     "2923970": {
@@ -49,11 +49,11 @@ NAME_INDEX = {
 }
 
 COLUMNS = [
-    "gbifID", "taxonRank", "scientificName",
+    "gbifID", "taxonKey", "taxonRank", "scientificName",
     "decimalLatitude", "decimalLongitude", "catalogNumber",
     "coordinateUncertaintyInMeters", "eventDate", "eventTime",
     "informationWithheld", "dynamicProperties", "reproductiveCondition",
-    "vitality", "gbifRegion", "level0Gid", "level1Gid", "level2Gid",
+    "vitality", "lifeStage", "sex", "gbifRegion", "level0Gid", "level1Gid", "level2Gid",
 ]
 
 BASE_ROW = {
@@ -70,6 +70,8 @@ BASE_ROW = {
     "dynamicProperties": '{"evidenceOfPresence":"organism"}',
     "reproductiveCondition": "flowers",
     "vitality": "Alive",
+    "lifeStage": "Adult",
+    "sex": "Female",
     "gbifRegion": "NORTH_AMERICA",
     "level0Gid": "USA",
     "level1Gid": "USA.5",
@@ -77,13 +79,13 @@ BASE_ROW = {
 }
 
 
+def _make_export(columns: list[str], rows: list[dict]) -> str:
+    """GBIF's text files have no quoting."""
+    return "".join("\t".join(line) + "\n" for line in [columns, *([row.get(c, "") for c in columns] for row in rows)])
+
+
 def _make_tsv(rows: list[dict]) -> str:
-    buf = io.StringIO()
-    writer = csv.DictWriter(buf, fieldnames=COLUMNS, delimiter="\t", extrasaction="ignore")
-    writer.writeheader()
-    for row in rows:
-        writer.writerow({**BASE_ROW, **row})
-    return buf.getvalue()
+    return _make_export(COLUMNS, [{**BASE_ROW, **row} for row in rows])
 
 
 MULTIMEDIA_COLUMNS = [
@@ -104,12 +106,7 @@ BASE_MEDIA_ROW = {
 
 
 def _make_media_tsv(rows: list[dict]) -> str:
-    buf = io.StringIO()
-    writer = csv.DictWriter(buf, fieldnames=MULTIMEDIA_COLUMNS, delimiter="\t", extrasaction="ignore")
-    writer.writeheader()
-    for row in rows:
-        writer.writerow({**BASE_MEDIA_ROW, **row})
-    return buf.getvalue()
+    return _make_export(MULTIMEDIA_COLUMNS, [{**BASE_MEDIA_ROW, **row} for row in rows])
 
 
 def _run_main(tsv: str, tmp_path: Path, media_tsv: str | None = None) -> Path:
@@ -209,129 +206,119 @@ def test_parse_obscured_user():
     assert pt._parse_obscured("Location obscured by user") == "Obscured"
 
 
-# --- _load_media_map ---
+# --- _parse_media_part ---
 
-def test_load_media_map_missing_file_returns_empty(tmp_path):
-    assert pt._load_media_map(tmp_path / "nope.txt") == {}
+def _parse_media(tmp_path: Path, rows: list[dict]) -> list[dict]:
+    path, dest = tmp_path / "multimedia.txt", tmp_path / "media.parquet"
+    path.write_text(_make_media_tsv(rows))
+    written = pt._parse_media_part(path, (0, path.stat().st_size), dest)
+    found = pq.read_table(dest).to_pylist() if dest.exists() else []
+    assert written == len(found)
+    return found
 
 
-def test_load_media_map_permissive_license(tmp_path):
-    path = tmp_path / "multimedia.txt"
-    path.write_text(_make_media_tsv([{}]))
-    media_map = pt._load_media_map(path)
-    assert media_map == {
-        "1": (
-            "https://inaturalist-open-data.s3.amazonaws.com/photos/1/original.jpg",
-            "Jane Doe",
-            "https://creativecommons.org/licenses/by-nc/4.0/",
-        )
+def test_parse_media_permissive_license(tmp_path):
+    [row] = _parse_media(tmp_path, [{}])
+    assert row.pop("position") > 0
+    assert row == {
+        "gbifID": 1,
+        "mediaUrl": "https://inaturalist-open-data.s3.amazonaws.com/photos/1/original.jpg",
+        "mediaAttribution": "Jane Doe",
+        "mediaLicense": "https://creativecommons.org/licenses/by-nc/4.0/",
     }
 
 
-def test_load_media_map_skips_unusable_license(tmp_path):
-    path = tmp_path / "multimedia.txt"
-    path.write_text(_make_media_tsv([{"license": "all rights reserved"}]))
-    assert pt._load_media_map(path) == {}
+@pytest.mark.parametrize("row", [{"license": "all rights reserved"}, {"identifier": ""}, {"gbifID": ""}])
+def test_parse_media_skips(tmp_path, row):
+    assert _parse_media(tmp_path, [row]) == []
 
 
-def test_load_media_map_skips_empty_identifier(tmp_path):
-    path = tmp_path / "multimedia.txt"
-    path.write_text(_make_media_tsv([{"identifier": ""}]))
-    assert pt._load_media_map(path) == {}
+def test_parse_media_falls_back_to_creator_when_no_rights_holder(tmp_path):
+    [row] = _parse_media(tmp_path, [{"rightsHolder": "", "creator": "John Smith"}])
+    assert row["mediaAttribution"] == "John Smith"
 
 
-def test_load_media_map_falls_back_to_creator_when_no_rights_holder(tmp_path):
-    path = tmp_path / "multimedia.txt"
-    path.write_text(_make_media_tsv([{"rightsHolder": "", "creator": "John Smith"}]))
-    media_map = pt._load_media_map(path)
-    assert media_map["1"][1] == "John Smith"
-
-
-def test_load_media_map_first_row_per_gbif_id_wins(tmp_path):
-    # Second row for gbifID "1" is a usable license too, but the first row
-    # seen (rejected for its license) should still "consume" the slot.
-    path = tmp_path / "multimedia.txt"
-    path.write_text(_make_media_tsv([
+def test_parse_media_first_row_per_gbif_id_wins(tmp_path):
+    # The second row for gbifID "1" has a usable license, but the first row
+    # seen (rejected for its license) still "consumes" the slot.
+    rows = _parse_media(tmp_path, [
         {"gbifID": "1", "license": "all rights reserved"},
         {"gbifID": "1", "license": "cc0", "identifier": "https://example.com/second.jpg"},
-    ]))
-    assert pt._load_media_map(path) == {}
+        {"gbifID": "2"},
+    ])
+    assert [row["gbifID"] for row in rows] == [2]
 
 
-# --- _flush ---
+# --- _Rows ---
 
-def _sample_row(**overrides) -> dict:
-    row = {
-        "decimalLatitude": 40.0, "decimalLongitude": -105.0,
-        "catalogNumber": "obs1", "hilbertIdx": 12345,
-        "eventTimestamp": None, "coordinateUncertaintyInMeters": 10.0,
-        "obscured": "No", "gbifRegion": None, "level0Gid": None,
-        "level1Gid": None, "level2Gid": None,
-        "dp": "organism", "vitality": "alive", "rcs": "flowers",
-        "taxon_key": "2923970",
-        "mediaUrl": None, "mediaAttribution": None, "mediaLicense": None,
-    }
-    row.update(overrides)
-    return row
+def test_rows_writes_in_batches(tmp_path, monkeypatch):
+    monkeypatch.setattr(pt, "BATCH_ROWS", 2)
+    schema = pa.schema([("a", pa.int64()), ("b", pa.string())])
+    rows = pt._Rows(tmp_path / "x.parquet", schema)
+    for i in range(5):
+        rows.add((i, None if i == 3 else str(i)))
+    rows.close()
+    assert rows.written == 5
+    file = pq.ParquetFile(tmp_path / "x.parquet")
+    assert file.metadata.num_row_groups == 3
+    assert file.read().to_pydict() == {"a": [0, 1, 2, 3, 4], "b": ["0", "1", "2", None, "4"]}
 
 
-def test_flush_writes_temp_parquet(tmp_path):
-    tmp_file = tmp_path / ".tmp.parquet"
-    rows = [_sample_row()]
-    writer_holder: dict = {}
-    pt._flush(writer_holder, tmp_file, rows)
-    writer_holder["writer"].close()
-    assert tmp_file.exists()
-    assert rows == []
-    table = pq.read_table(tmp_file)
-    assert table.num_rows == 1
-
-
-def test_flush_empty_rows_is_noop(tmp_path):
-    tmp_file = tmp_path / ".tmp.parquet"
-    writer_holder: dict = {}
-    pt._flush(writer_holder, tmp_file, [])
-    assert "writer" not in writer_holder
-    assert not tmp_file.exists()
-
-
-def test_flush_multiple_batches_append(tmp_path):
-    tmp_file = tmp_path / ".tmp.parquet"
-    writer_holder: dict = {}
-    batch1 = [_sample_row(catalogNumber="obs1")]
-    batch2 = [_sample_row(catalogNumber="obs2")]
-    pt._flush(writer_holder, tmp_file, batch1)
-    pt._flush(writer_holder, tmp_file, batch2)
-    writer_holder["writer"].close()
-    table = pq.read_table(tmp_file)
-    assert table.num_rows == 2
+def test_rows_none_writes_no_file(tmp_path):
+    rows = pt._Rows(tmp_path / "x.parquet", pt.PARSED_SCHEMA)
+    rows.close()
+    assert rows.written == 0
+    assert not (tmp_path / "x.parquet").exists()
 
 
 # --- _consolidate ---
 
-def test_consolidate_sorts_by_taxon_key_no_dedup(tmp_path):
-    # catalogNumber is the iNaturalist observation ID, unique by
-    # construction — _consolidate no longer dedupes on it (see its
-    # docstring), so every row survives; this also covers a catalogNumber
-    # collision across taxa, which used to be silently deduped away.
-    tmp_file = tmp_path / ".tmp.parquet"
-    dest = tmp_path / "occurrences.parquet"
-    writer_holder: dict = {}
-    rows = [
-        _sample_row(catalogNumber="a", taxon_key="333"),
-        _sample_row(catalogNumber="b", taxon_key="111"),
-        _sample_row(catalogNumber="c", taxon_key="222"),
-    ]
-    pt._flush(writer_holder, tmp_file, rows)
-    writer_holder["writer"].close()
+def _parsed_row(**overrides) -> dict:
+    return {
+        "gbifID": 1, "decimalLatitude": 40.0, "decimalLongitude": -105.0,
+        "catalogNumber": "obs1", "hilbertIdx": 12345,
+        "eventTimestamp": None, "coordinateUncertaintyInMeters": 10.0,
+        "obscured": "No", "gbifRegion": None, "level0Gid": None,
+        "level1Gid": None, "level2Gid": None,
+        "dp": "organism", "vitality": "alive", "rcs": "flowers", "lifeStage": "adult", "sex": "female",
+        "taxon_key": "2923970", **overrides,
+    }
 
-    with patch.object(pt, "OCCURRENCES_FILE", dest):
-        pt._consolidate(tmp_file)
 
-    table = pq.read_table(dest)
-    assert table.num_rows == 3
-    out = table.to_pylist()
-    assert [r["taxon_key"] for r in out] == sorted(r["taxon_key"] for r in out)  # sorted by taxon_key
+def _consolidate(tmp_path: Path, occurrences: list[dict], *media: list[dict]) -> pa.Table:
+    """Each media list is one part's file."""
+    parsed = tmp_path / "parsed"
+    parsed.mkdir()
+    pq.write_table(pa.Table.from_pylist([_parsed_row(**r) for r in occurrences], pt.PARSED_SCHEMA), parsed / "occurrences_00000.parquet")
+    for i, rows in enumerate(media):
+        pq.write_table(pa.Table.from_pylist(rows, pt.MEDIA_SCHEMA), parsed / f"media_{i:05d}.parquet")
+    dest = tmp_path / "taxonomy" / "occurrences.parquet"
+    pt._consolidate(parsed, dest)
+    return pq.read_table(dest)
+
+
+@pytest.mark.parametrize("media", [[], [[{"gbifID": 9, "position": 1, "mediaUrl": "u"}]]])
+def test_consolidate_sorts_by_taxon_key_no_dedup(tmp_path, media):
+    # catalogNumber is the iNaturalist observation ID, unique by construction,
+    # so _consolidate doesn't dedupe on it (see its docstring).
+    table = _consolidate(tmp_path, [
+        {"catalogNumber": "a", "taxon_key": "333"}, {"catalogNumber": "b", "taxon_key": "111"},
+        {"catalogNumber": "a", "taxon_key": "222"},
+    ], *media)
+    assert table.column("taxon_key").to_pylist() == ["111", "222", "333"]
+    assert table.schema.names == pt.SCHEMA.names
+    assert table.schema.types == pt.SCHEMA.types
+    assert table.column("mediaUrl").to_pylist() == [None] * 3
+
+
+def test_consolidate_joins_media_and_keeps_the_first_of_a_repeated_id(tmp_path):
+    table = _consolidate(
+        tmp_path,
+        [{"gbifID": 1, "taxon_key": "1"}, {"gbifID": 2, "taxon_key": "2"}, {"gbifID": 3, "taxon_key": "3"}, {"gbifID": None, "taxon_key": "4"}],
+        [{"gbifID": 2, "position": 50, "mediaUrl": "later"}],
+        [{"gbifID": 1, "position": 90, "mediaUrl": "one"}, {"gbifID": 2, "position": 10, "mediaUrl": "first"}],
+    )
+    assert table.column("mediaUrl").to_pylist() == ["one", "first", None, None]
 
 
 # --- _build_catalog_number_index ---
@@ -419,6 +406,26 @@ def test_main_skips_ambiguous_homonym(tmp_path, no_drop_limits):
     assert _read_rows(occurrences_file) == []
 
 
+def test_main_taxon_key_settles_an_ambiguous_name(tmp_path):
+    row = {"scientificName": "Homonymia ambigua", "taxonKey": "1111001"}
+    assert _read_rows(_run_main(_make_tsv([row]), tmp_path))[0]["taxon_key"] == "1111001"
+
+
+@pytest.mark.parametrize("part_bytes", [40, 300, 1000])
+def test_main_in_parts(tmp_path, monkeypatch, part_bytes):
+    monkeypatch.setattr(build_tree, "_PART_BYTES", part_bytes)
+    ids = [str(i) for i in range(1, 21)]
+    media = [{"gbifID": i, "identifier": f"https://example.com/{i}_{n}.jpg"} for i in ids for n in range(3)]
+    rows = _read_rows(_run_main(_make_tsv([{"gbifID": i, "catalogNumber": i} for i in ids]), tmp_path, _make_media_tsv(media)))
+    assert {r["catalogNumber"]: r["mediaUrl"] for r in rows} == {i: f"https://example.com/{i}_0.jpg" for i in ids}
+    assert len(rows) == 20
+
+
+def test_main_removes_its_parsed_files(tmp_path):
+    occurrences_file = _run_main(_make_tsv([{}]), tmp_path, _make_media_tsv([{}]))
+    assert sorted(p.name for p in occurrences_file.parent.iterdir()) == ["catalog_number_index.parquet", "occurrences.parquet"]
+
+
 def test_main_subspecies_routing(tmp_path):
     row = {"taxonRank": "SUBSPECIES", "scientificName": "Opuntia fragilis subsp. novena L."}
     occurrences_file = _run_main(_make_tsv([row]), tmp_path)
@@ -435,7 +442,7 @@ def test_main_species_uses_scientific_name(tmp_path):
 
 
 def test_main_multi_batch_flush(tmp_path):
-    # Force multiple small batches (instead of one 500k-row batch) to exercise
+    # Force multiple small batches (instead of one 100k-row batch) to exercise
     # the multi-flush + final consolidation path end-to-end.
     n = 7
     rows = [{"catalogNumber": f"obs{i}"} for i in range(n)]

@@ -610,7 +610,7 @@ def test_main_disk_emergency_names_cause(tmp_path, monkeypatch):
 def test_disk_watchdog_kills_children_and_clears_chunks(tmp_path, monkeypatch):
     import threading
 
-    chunks = tmp_path / "cache" / "chunks"
+    chunks = tmp_path / "cache" / "blocks"
     chunks.mkdir(parents=True)
     (chunks / "x_chunk_1.om").write_bytes(b"x")
 

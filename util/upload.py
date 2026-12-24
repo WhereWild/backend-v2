@@ -19,7 +19,6 @@ import io
 import json
 import logging
 import math
-import os
 import re
 import shutil
 import tempfile
@@ -32,33 +31,26 @@ import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
-import rasterio
 from fastapi import HTTPException
 
-from config.config import METRICS_BY_TYPE, ZERO_NODATA_LAYERS, ValueType, load_config
+from config.config import METRICS_BY_TYPE, ValueType, load_config
 from util import descriptions
 from util.gis import (
     COMPOSITION_CLASSIFIERS,
     DERIVED_FROM_ELEVATION,
     DERIVED_FROM_SOIL,
     hilbert_index,
-    sample_aspect_batch,
-    sample_convergence_batch,
     sample_elevation_terrain_batch,
-    sample_heat_load_batch,
-    sample_plan_curvature_batch,
-    sample_profile_curvature_batch,
-    sample_slope_batch,
-    sample_soil_texture_batch,
-    sample_vector_batch,
+    sample_static_layer,
+    sample_terrain_layers,
 )
 from util.rankings import (
     MIN_RANKING_SAMPLES,
     NOMINAL_SKIP_RANK_METRICS,
     ORDINAL_SKIP_RANK_METRICS,
     POSITION_FILE,
+    iter_rank_context_groups,
     rank_value_against_group,
-    read_rank_context_groups,
     resolve_context_label,
 )
 from util.stats import (
@@ -75,10 +67,9 @@ from util.taxa import get_ancestors, get_taxon_by_id
 from util.temporal import (
     SeriesReader,
     TemporalLayer,
-    build_chunk_index,
     fetch_file,
     layer_indices,
-    layer_variables,
+    layer_parts,
     load_temporal_layers,
     locate,
     plan_files,
@@ -98,19 +89,7 @@ _CATALOG_PATH = Path("config/gis/catalog.json")
 
 _CONFIG = load_config("global")
 
-_gadm_gdf = None
 _hierarchy: dict[str, dict] | None = None
-
-
-def _load_gadm_gdf():
-    global _gadm_gdf
-    if _gadm_gdf is not None:
-        return _gadm_gdf
-    if not _GADM_PATH.exists():
-        return None
-    gdf = gpd.read_file(_GADM_PATH, layer="gadm_410", engine="pyogrio", columns=["GID_0", "GID_1", "GID_2"])
-    _gadm_gdf = gdf
-    return _gadm_gdf
 
 
 def _load_hierarchy() -> dict[str, dict]:
@@ -319,7 +298,7 @@ def build_description_profile_for_df(work_dir: Path, df: pd.DataFrame) -> dict:
 # a parent taxon in the upload UI, this treats the upload's own computed
 # stats as if they belonged to a new SPECIES-level child of that taxon, and
 # ranks them against that parent's real, already-precomputed sibling index
-# (util.rankings.read_rank_context_groups) via a cheap binary search per
+# (util.rankings.iter_rank_context_groups) via a cheap binary search per
 # metric -- no full tree rebuild, and nothing is written back to the real
 # index, so this is purely additive/read-only from the tree's perspective.
 # ---------------------------------------------------------------------------
@@ -488,19 +467,17 @@ def compute_relative_ranks_for_upload(
     for context_taxon in (selected, *get_ancestors(selected)):
         context_id = str(context_taxon["taxon_key"])
         context_label = resolve_context_label(context_taxon)
-        groups = read_rank_context_groups(context_id, _CONFIG.species_rank)
-        if not groups:
-            continue
-        for (variable, metric), (value, sample_count) in own_values.items():
-            group = groups.get((variable, metric))
-            if group is None or group.empty:
+        ranked = {
+            key: rank_value_against_group(own_values[key][0], group)
+            for key, group in iter_rank_context_groups(context_id, _CONFIG.species_rank) if key in own_values
+        }
+        for (variable, metric), (_, sample_count) in own_values.items():
+            if (variable, metric) not in ranked:
                 continue
-            ranked = rank_value_against_group(value, group)
             rows.append({
                 "variable": variable,
                 "metric": metric,
-                "position": ranked["position"],
-                "count": ranked["count"],
+                **ranked[variable, metric],
                 "sampleCount": sample_count,
                 "contextLabel": context_label,
             })
@@ -673,16 +650,22 @@ def enrich_with_gadm(df: pd.DataFrame) -> pd.DataFrame:
     """Add level0Gid/level1Gid/level2Gid columns via point-in-polygon against GADM 4.1."""
     if df.empty:
         return df.copy()
-    gdf = _load_gadm_gdf()
-    if gdf is None:
+    if not _GADM_PATH.exists():
         return df.copy()
 
     points = gpd.GeoDataFrame(
-        {"_orig_index": df.index},
-        geometry=gpd.points_from_xy(df["decimalLongitude"], df["decimalLatitude"]),
-        crs="EPSG:4326",
+        index=df.index, geometry=gpd.points_from_xy(df["decimalLongitude"], df["decimalLatitude"]), crs="EPSG:4326",
     )
-    joined = gpd.sjoin(points, gdf[["GID_0", "GID_1", "GID_2", gdf.geometry.name]], how="left", predicate="within")
+    # Only the regions near the points: all of them take 6 GB of memory.
+    parts = []
+    for _, near in points.groupby([np.floor(points.geometry.y / 2), np.floor(points.geometry.x / 2)]):
+        regions = gpd.read_file(
+            _GADM_PATH, layer="gadm_410", engine="pyogrio", columns=["GID_0", "GID_1", "GID_2"], bbox=tuple(near.total_bounds),
+        )
+        parts.append(gpd.sjoin(near, regions, how="left", predicate="within"))
+    if not parts:
+        return df.copy()
+    joined = pd.concat(parts)
     # deduplicate in case a point lands on a shared boundary
     joined = joined[~joined.index.duplicated(keep="first")]
 
@@ -698,29 +681,6 @@ def enrich_with_gadm(df: pd.DataFrame) -> pd.DataFrame:
         .where(result["level1Gid"].notna() | result["level2Gid"].notna(), result["level0Gid"])
     )
     return result
-
-
-def _sample_layer(
-    path: Path,
-    lats: np.ndarray,
-    lons: np.ndarray,
-    scale: float,
-    offset: float,
-    nodata: float | None,
-    layer_id: str = "",
-) -> list[float | None]:
-    coords = list(zip(lons.tolist(), lats.tolist()))
-    zero_nodata = layer_id in ZERO_NODATA_LAYERS
-    with rasterio.open(path) as ds:
-        nd = ds.nodata if nodata is None else nodata
-        results: list[float | None] = []
-        for point in ds.sample(coords):
-            v = float(point[0])
-            if nd is not None and v == nd:
-                results.append(0.0 if zero_nodata else None)
-            else:
-                results.append(v * scale + offset)
-    return results
 
 
 def _load_legend(layer_id: str) -> list[dict]:
@@ -745,72 +705,44 @@ def _build_layer_meta() -> dict[str, dict]:
     }
 
 
-def enrich_with_gis(df: pd.DataFrame) -> pd.DataFrame:
-    """Add static GIS layer values to every observation.
+# An upload reads few points from each of ~90 layers, so most of the time is
+# spent waiting for the disk (or the network): several layers at once.
+_LAYERS_AT_ONCE = 8
 
-    Rows are reordered by Hilbert index before sampling for COG spatial cache
-    locality, then restored to their original order.
-    """
+
+def enrich_with_gis(df: pd.DataFrame) -> pd.DataFrame:
+    """Add static GIS layer values to every observation, the way scripts/enrich_tree.py samples them."""
     if df.empty:
         return df.copy()
 
-    layers = [
-        layer for layer in _build_layer_meta().values()
-    ]
-
+    layers = _build_layer_meta().values()
+    terrain = [layer for layer in layers if layer["id"] == "elevation" or layer["id"] in DERIVED_FROM_ELEVATION]
     lats = df["decimalLatitude"].to_numpy(dtype=float)
     lons = df["decimalLongitude"].to_numpy(dtype=float)
-    order = np.argsort(
-        [hilbert_index(float(la), float(lo)) for la, lo in zip(lats, lons)],
-        kind="stable",
-    )
-    restore = np.argsort(order, kind="stable")
-    s_lats = lats[order]
-    s_lons = lons[order]
-
-    elev_path = resolve_layer_path(LAYERS_DIR, "elevation.tif")
-
-    result = df.copy()
-    for layer in layers:
-        layer_id = layer["id"]
+    values: dict[str, np.ndarray] = {}
+    if resolve_layer_path(LAYERS_DIR, "elevation.tif").exists():
         try:
-            if layer_id in DERIVED_FROM_ELEVATION:
-                if not elev_path.exists():
-                    continue
-                if layer_id == "aspect":
-                    sorted_vals = sample_aspect_batch(s_lats, s_lons)
-                elif layer_id == "heat_load":
-                    sorted_vals = sample_heat_load_batch(s_lats, s_lons)
-                elif layer_id == "convergence":
-                    sorted_vals = sample_convergence_batch(s_lats, s_lons)
-                elif layer_id == "plan_curvature":
-                    sorted_vals = sample_plan_curvature_batch(s_lats, s_lons)
-                elif layer_id == "profile_curvature":
-                    sorted_vals = sample_profile_curvature_batch(s_lats, s_lons)
-                else:
-                    sorted_vals = sample_slope_batch(s_lats, s_lons)
-                result[layer_id] = [sorted_vals[i] for i in restore]
-            elif layer_id in DERIVED_FROM_SOIL:
-                sorted_vals = sample_soil_texture_batch(s_lats, s_lons)
-                result[layer_id] = [sorted_vals[i] for i in restore]
-            elif layer.get("vector_field"):
-                vec_path = resolve_layer_path(LAYERS_DIR, layer["filename"])
-                if not vec_path.exists():
-                    continue
-                sorted_arr = sample_vector_batch(vec_path, layer["vector_field"], s_lats, s_lons)
-                result[layer_id] = [None if np.isnan(sorted_arr[i]) else sorted_arr[i] for i in restore]
-            else:
-                cog_path = resolve_layer_path(LAYERS_DIR, layer["filename"])
-                if not cog_path.exists():
-                    continue
-                scale  = layer.get("scale_factor") or 1.0
-                offset = layer.get("add_offset")   or 0.0
-                sorted_vals = _sample_layer(cog_path, s_lats, s_lons, scale, offset, nodata=None, layer_id=layer_id)
-                result[layer_id] = [sorted_vals[i] for i in restore]
+            values.update(sample_terrain_layers(terrain, lats, lons))
         except Exception:
-            pass
+            logger.exception("upload: no terrain values")
 
-    return result
+    def sample(layer: dict) -> np.ndarray | None:
+        try:
+            return sample_static_layer(layer, lats, lons, LAYERS_DIR)
+        except Exception:
+            logger.exception("upload: no values for layer %s", layer["id"])
+            return None
+
+    others = [layer for layer in layers if layer not in terrain]
+    # One at a time: the vector layers share a file, which is loaded once.
+    sampled = {layer["id"]: sample(layer) for layer in others if layer.get("vector_field")}
+    rasters = [layer for layer in others if layer["id"] not in sampled]
+    with ThreadPoolExecutor(max_workers=_LAYERS_AT_ONCE) as pool:
+        sampled.update(zip([layer["id"] for layer in rasters], pool.map(sample, rasters), strict=True))
+    values.update({layer_id: v for layer_id, v in sampled.items() if v is not None})
+
+    columns = {layer["id"]: values[layer["id"]] for layer in layers if layer["id"] in values}
+    return pd.concat([df.drop(columns=list(columns), errors="ignore"), pd.DataFrame(columns, index=df.index)], axis=1)
 
 
 # ---------------------------------------------------------------------------
@@ -909,50 +841,32 @@ def _apply_temporal_updates(
     return result
 
 
-# Requests an upload may make per weather variable, about a minute in all for
-# files of many places. A year back is 18 files per place, so an upload with
-# more places than that allows gets the shorter windows only.
-_UPLOAD_MAX_REQUESTS = int(os.environ.get("UPLOAD_MAX_WEATHER_REQUESTS", "400"))
-_UPLOAD_MIN_WINDOW_H = 168
 _UPLOAD_FILES_AT_ONCE = 4
-
-
-def _affordable_windows(occ_table: pa.Table, layer: TemporalLayer) -> list[int]:
-    """The layer's windows that this many observations can have."""
-    windows = sorted(layer.windows)
-    variable = layer_variables(layer)[0]
-    index = build_chunk_index(layer.model, variable)
-    obs = locate(occ_table, layer, index.resolution)
-    while len(windows) > 1 and windows[-1] > _UPLOAD_MIN_WINDOW_H:
-        reach = max(window_steps(index.resolution, tuple(windows)).values())
-        needs = plan_files({variable: index}, [(obs, split_units(obs, reach))], float("inf"))
-        if sum(len(need.cells) for need in needs) <= _UPLOAD_MAX_REQUESTS:
-            break
-        windows.pop()
-    return windows
 
 
 def _process_one_layer(
     layer: TemporalLayer,
     occ_table: pa.Table,
-    raw_cache: dict | None = None,
+    cache_dir: str,
     windows: list[int] | None = None,
 ) -> dict[str, dict[str, list[tuple[np.ndarray, np.ndarray]]]]:
-    """The updates of a single temporal layer, only reading the grid cells it
-    needs. Layers are independent and run at the same time; raw_cache holds
-    what they have read, by file."""
-    memory = {} if raw_cache is None else raw_cache
-    indices = layer_indices(layer)
-    index = next(iter(indices.values()))
-    steps = window_steps(index.resolution, tuple(windows or layer.windows))
-    obs = locate(occ_table, layer, index.resolution)
-    units = split_units(obs, max(steps.values()))
-    needs = plan_files(indices, [(obs, units)], float("inf"))
-    with ThreadPoolExecutor(max_workers=_UPLOAD_FILES_AT_ONCE) as pool:
-        for future in [pool.submit(fetch_file, need, layer.model, "", memory) for need in needs]:
-            future.result()
-    reader = SeriesReader(indices, needs, layer.model, "", memory)
-    return {"__upload__": window_values(layer, obs, units, reader, steps, index.resolution, index.latest_end_time)}
+    """The updates of a single temporal layer. Layers are independent and run at
+    the same time; cache_dir has the parts of weather files they got."""
+    columns: dict[str, list[tuple[np.ndarray, np.ndarray]]] = {}
+    for part in layer_parts(layer):
+        indices = layer_indices(part)
+        index = next(iter(indices.values()))
+        steps = window_steps(index.resolution, tuple(windows or part.windows))
+        obs = locate(occ_table, part, index.resolution)
+        units = split_units(obs, max(steps.values()))
+        with ThreadPoolExecutor(max_workers=_UPLOAD_FILES_AT_ONCE) as pool:
+            for future in [pool.submit(fetch_file, need, cache_dir) for need in plan_files(indices, [(obs, units)], part.freezing)]:
+                future.result()
+        reader = SeriesReader(indices, cache_dir)
+        found = window_values(part, obs, units, reader, steps, index.resolution, index.latest_end_time)
+        for column, pairs in found.items():
+            columns.setdefault(column, []).extend(pairs)
+    return {"__upload__": columns}
 
 
 # One worker per layer — each hits a distinct S3 prefix so there's no shared
@@ -961,7 +875,8 @@ _UPLOAD_TEMPORAL_WORKERS = 9
 
 
 def enrich_with_temporal(df: pd.DataFrame) -> pd.DataFrame:
-    """Add ERA5 time-windowed statistics via HTTP range requests (no local cache).
+    """Add ERA5 time-windowed statistics. Fetches the needed parts of the weather
+    files like the rebuild does, into a folder that is removed at the end.
 
     Skipped silently if eventTimestamp is absent or entirely null. Rows with
     null timestamps get NaN in all temporal output columns.
@@ -982,18 +897,6 @@ def enrich_with_temporal(df: pd.DataFrame) -> pd.DataFrame:
     if occ_table.num_rows == 0:
         return df
 
-    # Shared raw cell data cache, by weather file.
-    # Base layers populate it; composite layers (weather_code, VPD) reuse it to avoid
-    # re-fetching variables they share with base layers. Upload-only — never passed in the
-    # batch enrich_temporal script where it would grow unbounded.
-    raw_cell_cache: dict = {}
-
-    try:
-        windows = _affordable_windows(occ_table, active_layers[0])
-    except Exception:
-        logger.exception("upload: no weather index")
-        return df
-
     all_updates: dict[str, dict[str, list[tuple[np.ndarray, np.ndarray]]]] = {}
 
     def _collect(futures: dict) -> None:
@@ -1008,18 +911,11 @@ def enrich_with_temporal(df: pd.DataFrame) -> pd.DataFrame:
                 for col, pairs in col_map.items():
                     all_updates[tpath].setdefault(col, []).extend(pairs)
 
-    with ThreadPoolExecutor(max_workers=min(_UPLOAD_TEMPORAL_WORKERS, len(base_layers) or 1)) as pool:
-        _collect({
-            pool.submit(_process_one_layer, layer, occ_table, raw_cell_cache, windows): layer
-            for layer in base_layers
-        })
-
-    if composite_layers:
-        with ThreadPoolExecutor(max_workers=min(_UPLOAD_TEMPORAL_WORKERS, len(composite_layers))) as pool:
-            _collect({
-                pool.submit(_process_one_layer, layer, occ_table, raw_cell_cache, windows): layer
-                for layer in composite_layers
-            })
+    # Composite layers (weather_code, VPD) go last: they share variables with base layers.
+    with tempfile.TemporaryDirectory(prefix="upload_weather_") as cache_dir:
+        for layers in (base_layers, composite_layers):
+            with ThreadPoolExecutor(max_workers=_UPLOAD_TEMPORAL_WORKERS) as pool:
+                _collect({pool.submit(_process_one_layer, layer, occ_table, cache_dir): layer for layer in layers})
 
     return _apply_temporal_updates(df, all_updates)
 

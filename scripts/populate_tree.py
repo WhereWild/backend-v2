@@ -5,12 +5,14 @@
 """
 Stream occurrence.txt (DWCA) into one consolidated occurrences.parquet.
 
-Rows are parsed and buffered in memory, periodically flushed as unsorted
-batches to a temp parquet file via ParquetWriter to bound memory use. Once
-the whole input is consumed, a single DuckDB pass sorts by taxon_key so
-single-taxon reads get row-group pruning, then writes the final
-data/taxonomy/occurrences.parquet. No dedup on catalogNumber: it's the
-iNaturalist observation ID, unique by construction — see _consolidate.
+occurrence.txt and multimedia.txt are parsed by several processes, a stretch of
+bytes each (scripts.build_tree.read_export), into unsorted parquet files. A single
+DuckDB pass then adds each observation's photo and sorts by taxon_key, so
+single-taxon reads get row-group pruning, and writes the final
+data/taxonomy/occurrences.parquet. The photos are joined there, not looked up
+while parsing: a dict of them took ~25 GB at 71M observations. No dedup on
+catalogNumber: it's the iNaturalist observation ID, unique by construction — see
+_consolidate.
 
 Rows carry only taxon_key, not the taxon's path — the taxonomy tree
 (path, rank, ancestry) already lives in the in-memory catalog
@@ -19,40 +21,34 @@ duplicate a taxon's ~100-byte path string onto every one of its occurrence
 rows. Subtree-scoped reads resolve a taxon_key set from the catalog
 (iter_descendants) and join/filter against that instead.
 
-Rows are matched to a catalog entry by scientificName, not by occurrence.txt's
-own taxonKey column. Confirmed against a live GBIF occurrence record
-(api.gbif.org/v1/occurrence/search): even when a download's TAXON_KEY
-predicate is scoped via checklistKey (Catalogue of Life Extended Release, the
-alphanumeric IDs our catalog is keyed by — see config.taxonomy_roots), each
-occurrence's own taxonKey/familyKey/etc. columns still report the legacy
-numeric GBIF Backbone classification. checklistKey only affects how the
-predicate's *filter value* is resolved, not the taxonomy baked into the
-exported rows. So occurrence.txt's taxonKey can never match our catalog's
-COL XR keys directly, hence the name-based lookup via
-util.taxa.load_name_index() (already includes synonym scientific names —
-see scripts.build_tree.update_name_index) instead of a taxonKey dict lookup.
+Rows are matched to a catalog entry by taxonKey, or by scientificName if the
+catalog doesn't have the key (see scripts.build_tree.TaxonRouter).
 """
 
-import csv
 import json
 import os
 import shutil
-import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
 import duckdb
+import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
 from config.config import load_config
-from scripts.build_tree import _is_usable_license, _normalize_license_url, clean_name, name_rank
+from scripts.build_tree import (
+    TaxonRouter,
+    _is_usable_license,
+    _normalize_license_url,
+    file_parts,
+    parse_pool,
+    read_export,
+)
 from util.gis import hilbert_index
 from util.isolation import run_isolated
 from util.memory import DUCKDB_MEMORY_LIMIT
-from util.taxa import load_catalog, load_name_index, normalize_name
-
-csv.field_size_limit(sys.maxsize)
+from util.taxa import load_catalog, load_name_index
 
 CONFIG = load_config("global")
 
@@ -88,8 +84,8 @@ def _duckdb_connect() -> duckdb.DuckDBPyConnection:
     return con
 
 
-# Rows buffered in memory before a streaming flush to the unsorted temp file.
-BATCH_ROWS = 500_000
+# Rows buffered in memory, per process, before a flush to the unsorted temp file.
+BATCH_ROWS = 100_000
 
 OCCURRENCE_DELIMITER = "|"
 
@@ -108,11 +104,25 @@ SCHEMA = pa.schema([
     ("dp",                            pa.string()),
     ("vitality",                      pa.string()),
     ("rcs",                           pa.string()),
+    ("lifeStage",                     pa.string()),
+    ("sex",                           pa.string()),
     ("taxon_key",                     pa.string()),
     ("mediaUrl",                      pa.string()),
     ("mediaAttribution",              pa.string()),
     ("mediaLicense",                  pa.string()),
 ])
+_MEDIA_COLUMNS = ("mediaUrl", "mediaAttribution", "mediaLicense")
+# Parsed occurrences have the gbifID in place of the photo, to join it by
+PARSED_SCHEMA = pa.schema([("gbifID", pa.int64()), *(f for f in SCHEMA if f.name not in _MEDIA_COLUMNS)])
+MEDIA_SCHEMA = pa.schema([("gbifID", pa.int64()), ("position", pa.int64()), *(SCHEMA.field(c) for c in _MEDIA_COLUMNS)])
+
+_OCCURRENCE_COLUMNS = (
+    "gbifID", "taxonKey", "scientificName", "taxonRank", "decimalLatitude", "decimalLongitude", "catalogNumber",
+    "coordinateUncertaintyInMeters", "eventDate", "eventTime", "informationWithheld", "gbifRegion",
+    "level0Gid", "level1Gid", "level2Gid", "dynamicProperties", "vitality", "reproductiveCondition",
+    "lifeStage", "sex",
+)
+_MULTIMEDIA_COLUMNS = ("gbifID", "identifier", "license", "rightsHolder", "creator")
 
 
 def _parse_timestamp(date: str, time: str) -> int | None:
@@ -150,82 +160,62 @@ def _parse_obscured(info_withheld: str) -> str:
     return "Hidden" if info_withheld.split(" ")[-1] == "taxon" else "Obscured"
 
 
-def _load_media_map(path: Path) -> dict[str, tuple[str, str, str]]:
-    """Build gbifID -> (url, attribution, license_url) from multimedia.txt.
+class _Rows:
+    """Rows on their way into one parquet file, written BATCH_ROWS at a time.
+    No file without rows."""
 
-    A gbifID can have several media rows; only the first one encountered is
-    considered (no scanning ahead for a "better" one), and it's kept only if
+    def __init__(self, path: Path, schema: pa.Schema) -> None:
+        self._path, self._schema, self._writer = path, schema, None
+        self._rows: list[tuple] = []
+        self.written = 0
+
+    def add(self, row: tuple) -> None:
+        self._rows.append(row)
+        if len(self._rows) >= BATCH_ROWS:
+            self._flush()
+
+    def _flush(self) -> None:
+        if not self._rows:
+            return
+        if self._writer is None:
+            self._writer = pq.ParquetWriter(self._path, self._schema, compression="zstd")
+        self._writer.write_table(pa.table(
+            [pa.array(values, type=field.type) for field, values in zip(self._schema, zip(*self._rows))], schema=self._schema,
+        ))
+        self.written += len(self._rows)
+        self._rows = []
+
+    def close(self) -> None:
+        self._flush()
+        if self._writer is not None:
+            self._writer.close()
+
+
+def _parse_media_part(path: Path, part: tuple[int, int], dest: Path) -> int:
+    """Write the photo of every gbifID in a part of multimedia.txt. Returns how many.
+
+    A gbifID can have several media rows, one after the other; only the first one
+    is considered (no scanning ahead for a "better" one), and it's kept only if
     _is_usable_license accepts its license — the same permissive-license bar
     build_tree.py already applies to GBIF backup images, so callers don't
     need to reason about two different license policies.
-
-    Uses csv.reader (not DictReader) with precomputed column indices since
-    this streams ~1.2M rows and dict construction per row is measurably
-    slower at that volume.
     """
-    media_map: dict[str, tuple[str, str, str]] = {}
-    if not path.exists():
-        return media_map
-
-    seen: set[str] = set()
-    with open(path, encoding="utf-8", newline="") as f:
-        reader = csv.reader(f, delimiter="\t")
-        header = next(reader)
-        col = {name: i for i, name in enumerate(header)}
-        gbif_i = col["gbifID"]
-        ident_i = col["identifier"]
-        license_i = col["license"]
-        rights_i = col["rightsHolder"]
-        creator_i = col["creator"]
-        width = len(header)
-
-        for fields in reader:
-            if len(fields) != width:
-                continue
-            gbif_id = fields[gbif_i]
-            if gbif_id in seen:
-                continue
-            seen.add(gbif_id)
-
-            license_raw = fields[license_i]
-            if not _is_usable_license(license_raw):
-                continue
-            identifier = fields[ident_i].strip()
-            if not identifier:
-                continue
-            attribution = fields[rights_i].strip() or fields[creator_i].strip()
-            media_map[gbif_id] = (identifier, attribution, _normalize_license_url(license_raw))
-
-    return media_map
+    rows = _Rows(dest, MEDIA_SCHEMA)
+    previous = None
+    for position, (gbif_id, identifier, license_raw, rights_holder, creator) in read_export(path, _MULTIMEDIA_COLUMNS, part):
+        if gbif_id == previous or not gbif_id:
+            continue
+        previous = gbif_id
+        if identifier and _is_usable_license(license_raw):
+            rows.add((int(gbif_id), position, identifier, rights_holder or creator, _normalize_license_url(license_raw)))
+    rows.close()
+    return rows.written
 
 
-def _flush(writer_holder: dict, tmp_path: Path, rows: list[dict]) -> None:
-    """Write one unsorted batch of parsed rows to the streaming temp file."""
-    if not rows:
-        return
+def _consolidate(parsed: Path, dest: Path | None = None) -> None:
+    """Add the photos, sort by taxon_key and write the final occurrences.parquet.
 
-    arrays = {field.name: [] for field in SCHEMA}
-    for row in rows:
-        for k, v in row.items():
-            arrays[k].append(v)
-
-    table = pa.table(
-        {name: pa.array(vals, type=SCHEMA.field(name).type) for name, vals in arrays.items()},
-        schema=SCHEMA,
-    )
-
-    writer = writer_holder.get("writer")
-    if writer is None:
-        tmp_path.parent.mkdir(parents=True, exist_ok=True)
-        writer = pq.ParquetWriter(tmp_path, SCHEMA)
-        writer_holder["writer"] = writer
-    writer.write_table(table, row_group_size=50_000)
-
-    rows.clear()
-
-
-def _consolidate(tmp_path: Path, dest: Path | None = None) -> None:
-    """Sort by taxon_key and write the final occurrences.parquet.
+    `parsed`: folder with occurrences_*.parquet and media_*.parquet.
 
     No dedup on catalogNumber: it's the iNaturalist observation ID, unique
     by construction, so a first-seen-wins pass over every row would only be
@@ -239,10 +229,28 @@ def _consolidate(tmp_path: Path, dest: Path | None = None) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp_dest = dest.with_suffix(".parquet.tmp")
     con = _duckdb_connect()
+    occurrences = f"read_parquet('{(parsed / 'occurrences_*.parquet').as_posix()}')"
+    if any(parsed.glob("media_*.parquet")):
+        media = f"read_parquet('{(parsed / 'media_*.parquet').as_posix()}')"
+        # The rows of a gbifID that a part boundary cuts through, or that aren't
+        # together after all, would otherwise repeat its observation.
+        con.execute(f'CREATE TEMP TABLE repeated AS SELECT "gbifID" FROM {media} GROUP BY 1 HAVING count(*) > 1')
+        con.execute(f"""
+            CREATE TEMP VIEW media AS
+            SELECT * FROM {media} WHERE "gbifID" NOT IN (SELECT "gbifID" FROM repeated)
+            UNION ALL
+            SELECT * FROM {media} WHERE "gbifID" IN (SELECT "gbifID" FROM repeated)
+            QUALIFY row_number() OVER (PARTITION BY "gbifID" ORDER BY position) = 1
+        """)
+        source = f'{occurrences} o LEFT JOIN media m ON o."gbifID" = m."gbifID"'
+        select = ", ".join(f'm."{f.name}"' if f.name in _MEDIA_COLUMNS else f'o."{f.name}"' for f in SCHEMA)
+    else:
+        source = f"{occurrences} o"
+        select = ", ".join(f'NULL::VARCHAR AS "{f.name}"' if f.name in _MEDIA_COLUMNS else f'o."{f.name}"' for f in SCHEMA)
     con.execute(f"""
         COPY (
-            SELECT * FROM read_parquet('{tmp_path.as_posix()}')
-            ORDER BY taxon_key
+            SELECT {select} FROM {source}
+            ORDER BY o.taxon_key
         ) TO '{tmp_dest.as_posix()}' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 50000)
     """)
     con.close()
@@ -281,7 +289,7 @@ def _build_catalog_number_index(src: Path | None = None, dest: Path | None = Non
 
 # Share of name-routable occurrence rows (leaf rank, coordinates, catalog
 # number, scientific name) that may be dropped before populate aborts.
-# Ambiguous = name maps to >1 catalog taxon; the Dec 2026 GBIF synonym-rank
+# Ambiguous = unknown taxonKey and the name maps to >1 catalog taxon; the Dec 2026 GBIF synonym-rank
 # change silently dropped ~10M rows (~15%) this way. Unmatched = name not in
 # the catalog at all; that baseline wasn't measured yet, so its limit is a
 # loose guess meant only to catch wholesale breakage.
@@ -337,25 +345,25 @@ def check_row_drop(written: int, old_path: Path | None = None) -> None:
         )
 
 
-def _finalize_occurrences(tmp_path: Path, dest: Path, index_dest: Path) -> None:
+def _finalize_occurrences(parsed: Path, dest: Path, index_dest: Path) -> None:
     print("  Consolidating into occurrences.parquet...", flush=True)
-    _consolidate(tmp_path, dest)
+    _consolidate(parsed, dest)
     print("  Building catalogNumber index...", flush=True)
     _build_catalog_number_index(dest, index_dest)
 
 
 def main() -> None:
-    # Routing and consolidation run in separate processes (util.isolation).
-    # Routing ends holding the catalog, name index and media map (~25 GB at
-    # 71M rows) and glibc keeps that after they're freed; consolidating in the
-    # same process stacked DuckDB's sort on top and OOM-killed it at 55 GB
-    # (Dec 2026).
-    tmp_path = OCCURRENCES_FILE.parent / ".occurrences_unsorted.tmp.parquet"
-    tmp_path.unlink(missing_ok=True)
-    run_isolated(_route_occurrences, OCCURRENCE_PATH, MULTIMEDIA_PATH, tmp_path)
-    if tmp_path.exists():
-        run_isolated(_finalize_occurrences, tmp_path, OCCURRENCES_FILE, CATALOG_NUMBER_INDEX_FILE)
-    tmp_path.unlink(missing_ok=True)
+    # Parsing and consolidation run in separate processes (util.isolation), so
+    # that nothing the first leaves in memory adds to DuckDB's sort.
+    parsed = OCCURRENCES_FILE.parent / ".occurrences_parsed"
+    shutil.rmtree(parsed, ignore_errors=True)
+    parsed.mkdir(parents=True)
+    try:
+        run_isolated(_route_occurrences, OCCURRENCE_PATH, MULTIMEDIA_PATH, parsed)
+        if any(parsed.glob("occurrences_*.parquet")):
+            run_isolated(_finalize_occurrences, parsed, OCCURRENCES_FILE, CATALOG_NUMBER_INDEX_FILE)
+    finally:
+        shutil.rmtree(parsed, ignore_errors=True)
 
     # Only remove the occurrences dir when it's the real pipeline path (not a test tmp dir).
     occ_dir = OCCURRENCE_PATH.parent
@@ -363,119 +371,80 @@ def main() -> None:
         shutil.rmtree(occ_dir, ignore_errors=True)
 
 
-def _route_occurrences(occurrence_path: Path, multimedia_path: Path, tmp_path: Path) -> None:
-    """Route every occurrence.txt row to its catalog taxon, writing tmp_path unsorted."""
-    catalog = load_catalog()
-    # Keyed by normalize_name'd scientific name (accepted + synonym names,
-    # see util.taxa.load_name_index) → taxon_key list. See the module
-    # docstring for why matching goes through names instead of
-    # occurrence.txt's own taxonKey column.
-    name_index = load_name_index()
-    media_map = _load_media_map(multimedia_path)
-    print(f"  Loaded {len(media_map):,} usable-license media links.", flush=True)
+_parser: dict = {}
 
-    rows_read = 0
-    rows_written = 0
-    skipped_unmatched = 0
-    skipped_ambiguous = 0
-    buffer: list[dict] = []
-    writer_holder: dict = {}
 
-    with open(occurrence_path, encoding="utf-8", newline="") as f:
-        reader = csv.DictReader(f, delimiter="\t")
-        for row in reader:
-            rows_read += 1
-            if rows_read % 1_000_000 == 0:  # pragma: no cover
-                print(f"  {rows_read:,} rows read, {rows_written:,} written...", flush=True)
+def _start_parser(occurrence_path: Path, multimedia_path: Path, parsed: Path) -> None:
+    _parser.update(
+        router=TaxonRouter(load_catalog(), load_name_index()),
+        occurrence_path=occurrence_path, multimedia_path=multimedia_path, parsed=parsed,
+    )
 
-            # Normalized from the name itself, as in build_catalog — see name_rank.
-            rank = name_rank((row.get("scientificName") or "").strip(), (row.get("taxonRank") or "").strip())
-            if rank not in CONFIG.leaf_rank_set:
-                continue
 
-            lat_raw = (row.get("decimalLatitude") or "").strip()
-            lon_raw = (row.get("decimalLongitude") or "").strip()
-            catalog_num = (row.get("catalogNumber") or "").strip()
-            if not lat_raw or not lon_raw or not catalog_num:
-                continue
-
-            try:
-                lat = float(lat_raw)
-                lon = float(lon_raw)
-            except ValueError:
-                continue
-
-            sci_name = (row.get("scientificName") or "").strip()
-            if not sci_name:
-                continue
-
-            name_key = normalize_name(clean_name(sci_name, rank))
-            matches = name_index.get(name_key)
-            # Skip unmatched and ambiguous (homonym) names rather than guess —
-            # same conservative behavior as the old "taxon is None" skip.
-            if not matches:
-                skipped_unmatched += 1
-                continue
-            if len(matches) != 1:
-                skipped_ambiguous += 1
-                continue
-
-            taxon = catalog.get(matches[0])
-            if taxon is None:
-                skipped_unmatched += 1
-                continue
-
-            uncertainty_raw = (row.get("coordinateUncertaintyInMeters") or "").strip()
-            try:
-                uncertainty = float(uncertainty_raw) if uncertainty_raw else None
-            except ValueError:
-                uncertainty = None
-
-            media = media_map.get((row.get("gbifID") or "").strip())
-
-            buffer.append({
-                "decimalLatitude":               lat,
-                "decimalLongitude":              lon,
-                "catalogNumber":                 catalog_num,
-                "hilbertIdx":                    hilbert_index(lat, lon),
-                "eventTimestamp":                _parse_timestamp(row.get("eventDate"), row.get("eventTime")),
-                "coordinateUncertaintyInMeters": uncertainty,
-                "obscured":                      _parse_obscured(row.get("informationWithheld")),
-                "gbifRegion":                    (row.get("gbifRegion") or "").strip() or None,
-                "level0Gid":                     (row.get("level0Gid") or "").strip() or None,
-                "level1Gid":                     (row.get("level1Gid") or "").strip() or None,
-                "level2Gid":                     (row.get("level2Gid") or "").strip() or None,
-                "dp":                            _parse_dp(row.get("dynamicProperties") or ""),
-                "vitality":                      (row.get("vitality") or "").strip().lower(),
-                "rcs":                           (row.get("reproductiveCondition") or "").strip(),
-                "taxon_key":                     taxon["taxon_key"],
-                "mediaUrl":                      media[0] if media else None,
-                "mediaAttribution":              media[1] if media else None,
-                "mediaLicense":                  media[2] if media else None,
-            })
-            rows_written += 1
-
-            if len(buffer) >= BATCH_ROWS:
-                _flush(writer_holder, tmp_path, buffer)
-
-    print("  Flushing remaining rows...", flush=True)
-    _flush(writer_holder, tmp_path, buffer)
-    writer = writer_holder.get("writer")
-    if writer is not None:
-        writer.close()
-
-    print(f"Done reading. {rows_read:,} rows read, {rows_written:,} written.")
+def _float(text: str) -> float | None:
     try:
-        check_routing_losses(rows_written, skipped_unmatched, skipped_ambiguous)
-        check_row_drop(rows_written)
-    except RuntimeError:
-        # Keep the previous occurrences.parquet and occurrence.txt so the
-        # stage can be rerun once the catalog is fixed.
-        tmp_path.unlink(missing_ok=True)
-        raise
+        return float(text) if text else None
+    except ValueError:
+        return None
 
-    if not rows_written:
-        tmp_path.unlink(missing_ok=True)
+
+def _parse_occurrence_part(path: Path, part: tuple[int, int], dest: Path) -> tuple[int, int, int, int]:
+    """Write the routable occurrences of a part. Returns (read, written, unmatched, ambiguous)."""
+    router = _parser["router"]
+    rows = _Rows(dest, PARSED_SCHEMA)
+    read = unmatched = ambiguous = 0
+    for _, (
+        gbif_id, taxon_key, name, reported_rank, lat_raw, lon_raw, catalog_number, uncertainty, date, time,
+        withheld, region, level0, level1, level2, properties, vitality, rcs, life_stage, sex,
+    ) in read_export(path, _OCCURRENCE_COLUMNS, part):
+        read += 1
+        rank, key = router.route(taxon_key, name, reported_rank)
+        if rank not in CONFIG.leaf_rank_set or not catalog_number or not name:
+            continue
+        lat, lon = _float(lat_raw), _float(lon_raw)
+        if lat is None or lon is None:
+            continue
+        # Skip unmatched and ambiguous (homonym) names rather than guess.
+        if key is None:
+            unmatched += 1
+            continue
+        if key == TaxonRouter.AMBIGUOUS:
+            ambiguous += 1
+            continue
+        rows.add((
+            int(gbif_id) if gbif_id else None, lat, lon, catalog_number, hilbert_index(lat, lon), _parse_timestamp(date, time),
+            _float(uncertainty), _parse_obscured(withheld), region or None, level0 or None, level1 or None, level2 or None,
+            _parse_dp(properties), vitality.lower(), rcs, life_stage.lower(), sex.lower(), key,
+        ))
+    rows.close()
+    return read, rows.written, unmatched, ambiguous
+
+
+def _parse_part(job: tuple[str, int, tuple[int, int]]) -> tuple[str, tuple[int, ...]]:
+    kind, number, part = job
+    dest = _parser["parsed"] / f"{kind}_{number:05d}.parquet"
+    if kind == "media":
+        return kind, (_parse_media_part(_parser["multimedia_path"], part, dest),)
+    return kind, _parse_occurrence_part(_parser["occurrence_path"], part, dest)
+
+
+def _route_occurrences(occurrence_path: Path, multimedia_path: Path, parsed: Path) -> None:
+    """Parse both files into `parsed`, every occurrence with its catalog taxon."""
+    jobs = [("occurrences", i, part) for i, part in enumerate(file_parts(occurrence_path))]
+    if multimedia_path.exists():
+        jobs += [("media", i, part) for i, part in enumerate(file_parts(multimedia_path))]
+    totals = {"occurrences": np.zeros(4, dtype=np.int64), "media": np.zeros(1, dtype=np.int64)}
+    with parse_pool(_start_parser, occurrence_path, multimedia_path, parsed) as run:
+        for i, (kind, counts) in enumerate(run(_parse_part, jobs), 1):
+            totals[kind] += counts
+            if i % 10 == 0:  # pragma: no cover
+                print(f"  {i}/{len(jobs)} parts, {totals['occurrences'][1]:,} written...", flush=True)
+    read, written, unmatched, ambiguous = totals["occurrences"].tolist()
+    print(f"Done reading. {read:,} rows read, {written:,} written, {totals['media'][0]:,} usable-license media links.")
+    # Raising here keeps the previous occurrences.parquet and occurrence.txt, so
+    # the stage can be rerun once the catalog is fixed.
+    check_routing_losses(written, unmatched, ambiguous)
+    check_row_drop(written)
 
 
 if __name__ == "__main__":  # pragma: no cover

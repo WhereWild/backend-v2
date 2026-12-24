@@ -62,6 +62,7 @@ def _reset_response_caches():
     own mocks."""
     for fn in _RESPONSE_CACHED_FUNCTIONS:
         fn.cache_clear()
+    main_module.rankings.forget_scopes()
 
 TAXON = {
     "taxon_key": "2923970",
@@ -127,6 +128,41 @@ def test_get_taxon_by_id():
         response = client.get("/api/taxon/2923970")
     assert response.status_code == 200
     assert response.json()["taxon_key"] == "2923970"
+
+
+def test_only_plants_have_phenology():
+    for kingdom in ("Plantae_P", "Animalia_N", "Fungi_F"):
+        main_module._cached_get_taxon.cache_clear()
+        with patch.object(taxa, "get_taxon_by_id", return_value={**TAXON, "path": f"{kingdom}/Opuntia_2923968"}), \
+             patch.object(main_module._storage, "read_table", return_value=pa.table({})):
+            species = client.get("/api/species/2923970").json()
+        assert species["has_phenology"] is (kingdom == "Plantae_P")
+        assert species["has_annotations"] is (kingdom == "Animalia_N")
+
+
+def test_annotations_of_an_animal():
+    occurrences = pa.table({
+        "catalogNumber": ["1", "2", "3", "4"], "decimalLatitude": [1.0] * 4, "decimalLongitude": [2.0] * 4,
+        "taxon_key": ["2923970"] * 4, "obscured": ["No"] * 4, "eventTimestamp": [1, 2, 3, 4],
+        "sex": ["female", "female", "male", ""], "dp": ["track", "organism|track", "track", None],
+    })
+    animal = {**TAXON, "path": "Animalia_N/Danaus_1/Danaus_plexippus_2923970"}
+
+    def get(query=""):
+        with patch.object(taxa, "get_taxon_by_id", return_value=animal), \
+             patch("main.iter_descendants", return_value=[animal]), \
+             patch.object(main_module, "_taxon_observation_count", return_value=4), \
+             patch.object(main_module._storage, "read_rows", return_value=occurrences):
+            return client.get(f"/species/2923970/occurrences{query}")
+
+    assert get().json()["annotation_counts"] == {"sex": {"female": 2, "male": 1}, "evidence": {"track": 3, "organism": 1}}
+    female = get("?phenology=sex:Female|evidence:track").json()
+    assert [o["catalogNumber"] for o in female["occurrences"]] == ["1", "2"]
+    assert female["annotation_counts"] == {"sex": {"female": 2, "male": 1}, "evidence": {"track": 2, "organism": 1}}
+    assert get("?phenology=sex:female&start_ts=2").json()["annotation_counts"]["evidence"] == {"track": 1, "organism": 1}
+    assert get("?phenology=life_stage:adult").json()["occurrences"] == []  # not in this data
+    for wrong in ("colour:red", "sex:", "purple", "|", "sex:" + "x" * 300):
+        assert get(f"?phenology={wrong}").status_code == 400, wrong
 
 
 def test_get_taxon_by_slug():
@@ -1191,7 +1227,7 @@ def test_get_species_occurrences_leaf():
     with patch.object(taxa, "get_taxon_by_id", return_value=TAXON), \
          patch.object(taxa, "get_taxon_by_slug", return_value=None), \
          patch("main.iter_descendants", return_value=[TAXON]), \
-         patch.object(pq, "read_schema", return_value=_OCC_TABLE.schema), \
+         patch.object(main_module._storage, "read_rows", return_value=_OCC_TABLE), \
          patch.object(pq, "read_table", return_value=_OCC_TABLE):
         r = client.get("/species/2923970/occurrences")
     assert r.status_code == 200
@@ -1215,7 +1251,7 @@ def test_get_species_occurrences_subspecies():
     subspecies_taxon = {**TAXON, "rank": "SUBSPECIES"}
     with patch.object(taxa, "get_taxon_by_id", return_value=subspecies_taxon), \
          patch.object(taxa, "get_taxon_by_slug", return_value=None), \
-         patch.object(pq, "read_schema", return_value=_OCC_TABLE.schema), \
+         patch.object(main_module._storage, "read_rows", return_value=_OCC_TABLE), \
          patch.object(pq, "read_table", return_value=_OCC_TABLE):
         r = client.get("/species/2923970/occurrences")
     assert r.status_code == 200
@@ -1231,7 +1267,7 @@ def test_get_species_occurrences_nonleaf_rejected_as_large_taxon():
     with patch.object(taxa, "get_taxon_by_id", return_value=NONLEAF_TAXON), \
          patch.object(taxa, "get_taxon_by_slug", return_value=None), \
          patch("main.iter_descendants", return_value=[DESC_TAXON]), \
-         patch.object(pq, "read_schema", return_value=_OCC_TABLE.schema), \
+         patch.object(main_module._storage, "read_rows", return_value=_OCC_TABLE), \
          patch.object(pq, "read_table", return_value=_OCC_TABLE):
         r = client.get("/species/2923968/occurrences")
     assert r.status_code == 400
@@ -1259,7 +1295,7 @@ def test_get_species_occurrences_species_includes_subspecies():
     with patch.object(taxa, "get_taxon_by_id", return_value=TAXON), \
          patch.object(taxa, "get_taxon_by_slug", return_value=None), \
          patch("main.iter_descendants", return_value=[TAXON, subspecies]), \
-         patch.object(pq, "read_schema", return_value=combined_table.schema), \
+         patch.object(main_module._storage, "read_rows", return_value=combined_table), \
          patch.object(pq, "read_table", side_effect=_read_table_side_effect):
         r = client.get("/species/2923970/occurrences")
     assert r.status_code == 200
@@ -1280,7 +1316,7 @@ def test_get_species_occurrences_deduplication():
     with patch.object(taxa, "get_taxon_by_id", return_value=TAXON), \
          patch.object(taxa, "get_taxon_by_slug", return_value=None), \
          patch("main.iter_descendants", return_value=[TAXON]), \
-         patch.object(pq, "read_schema", return_value=dup_table.schema), \
+         patch.object(main_module._storage, "read_rows", return_value=dup_table), \
          patch.object(pq, "read_table", return_value=dup_table):
         r = client.get("/species/2923970/occurrences")
     assert len(r.json()["occurrences"]) == 1
@@ -1300,7 +1336,7 @@ def test_get_species_occurrences_includes_media():
     with patch.object(taxa, "get_taxon_by_id", return_value=TAXON), \
          patch.object(taxa, "get_taxon_by_slug", return_value=None), \
          patch("main.iter_descendants", return_value=[TAXON]), \
-         patch.object(pq, "read_schema", return_value=media_table.schema), \
+         patch.object(main_module._storage, "read_rows", return_value=media_table), \
          patch.object(pq, "read_table", return_value=media_table):
         r = client.get("/species/2923970/occurrences")
     assert r.status_code == 200
@@ -2427,7 +2463,7 @@ def test_ranking_options_taxon_not_found():
 
 
 def test_ranking_options_no_rankings_file(tmp_path, monkeypatch):
-    monkeypatch.setattr(main_module, "GLOBAL_STATS_DIR", tmp_path)
+    monkeypatch.setattr(rankings_module, "GLOBAL_STATS_DIR", tmp_path)
     with patch.object(taxa, "get_taxon_by_id", return_value=TAXON):
         r = client.get("/api/taxa/ranking-options?within_taxon=2923970&descendant_rank=SPECIES")
     assert r.status_code == 200
@@ -2437,8 +2473,8 @@ def test_ranking_options_no_rankings_file(tmp_path, monkeypatch):
 
 
 def test_ranking_options_corrupt_rankings_file(tmp_path, monkeypatch):
-    monkeypatch.setattr(main_module, "GLOBAL_STATS_DIR", tmp_path)
-    (tmp_path / main_module.RANKINGS_FILE).write_bytes(b"garbage")
+    monkeypatch.setattr(rankings_module, "GLOBAL_STATS_DIR", tmp_path)
+    (tmp_path / rankings_module.RANKING_OPTIONS_FILE).write_bytes(b"garbage")
     with patch.object(taxa, "get_taxon_by_id", return_value=TAXON):
         r = client.get("/api/taxa/ranking-options?within_taxon=2923970&descendant_rank=SPECIES")
     assert r.status_code == 200
@@ -2446,14 +2482,14 @@ def test_ranking_options_corrupt_rankings_file(tmp_path, monkeypatch):
 
 
 def test_ranking_options_returns_options(tmp_path, monkeypatch):
-    monkeypatch.setattr(main_module, "GLOBAL_STATS_DIR", tmp_path)
+    monkeypatch.setattr(rankings_module, "GLOBAL_STATS_DIR", tmp_path)
     pq.write_table(pa.table({
         "contextTaxonId": ["2923970", "2923970", "2923970", "2923970", "111"],
         "rank":           ["SPECIES", "SPECIES", "SPECIES", "SPECIES", "SPECIES"],
         "variable":       ["bio1", "bio1", "bio12", "bio12", "bio1"],
         "metric":         ["mean", "class_0", "median", "p10", "mean"],
         "count":          [100, 100, 100, 0, 999],
-    }), tmp_path / main_module.RANKINGS_FILE)
+    }), tmp_path / rankings_module.RANKING_OPTIONS_FILE)
     with patch.object(taxa, "get_taxon_by_id", return_value=TAXON), \
          patch.object(tiles, "load_layers", return_value=[
              {"id": "bio1", "display_name": "Temperature"},
@@ -2575,6 +2611,8 @@ def test_load_relative_ranks_reads_consolidated_positions_file(tmp_path):
         "count": pa.array([5, 40, 1], type=pa.int32()),
         "sampleCount": pa.array([30, 30, 1], type=pa.int32()),
         "contextTaxonId": pa.array(["genusX", "familyY", "genusX"]),
+        "value": pa.array([1.0, 1.0, 2.0]),
+        "rank": pa.array(["SPECIES"] * 3),
         "contextLabel": pa.array(["Genus X", "Family Y", "Genus X"]),
     }), positions_path)
     with patch.object(main_module, "GLOBAL_STATS_DIR", tmp_path):
@@ -3417,7 +3455,7 @@ def test_get_species_occurrences_bounded_lru_cached():
     with patch.object(taxa, "get_taxon_by_id", return_value=TAXON), \
          patch.object(taxa, "get_taxon_by_slug", return_value=None), \
          patch("main.iter_descendants", return_value=[TAXON]), \
-         patch.object(pq, "read_schema", return_value=_OCC_TABLE.schema), \
+         patch.object(main_module._storage, "read_rows", return_value=_OCC_TABLE), \
          patch.object(pq, "read_table", return_value=_OCC_TABLE) as mock_read:
         r1 = client.get("/species/2923970/occurrences")
         r2 = client.get("/species/2923970/occurrences")

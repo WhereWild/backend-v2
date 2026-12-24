@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from util import memory
 from util.isolation import run_isolated
 
 
@@ -45,3 +46,12 @@ def test_run_isolated_names_oom_kill():
 def test_run_isolated_returns_peak_rss_mb(tmp_path):
     peak = run_isolated(Path.touch, tmp_path / "ran")
     assert peak > 1
+
+
+def test_give_back_memory_only_after_growing(monkeypatch):
+    sizes = iter([5 << 30, 2 << 30, (3 << 30) - 1, 3 << 30, 3 << 30])
+    monkeypatch.setattr(memory, "_kept_bytes", 0)
+    monkeypatch.setattr(memory, "_resident_bytes", lambda: next(sizes))
+    assert memory.give_back_memory()  # 5 GB, of which 2 GB are still used
+    assert not memory.give_back_memory()
+    assert memory.give_back_memory()  # 1 GB more than the 2 GB

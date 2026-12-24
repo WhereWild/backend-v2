@@ -243,12 +243,21 @@ def _build_citation(gbif_meta: dict) -> str:
     return f"GBIF.org ({date_str}) GBIF Occurrence Download https://doi.org/{doi}"
 
 
-def poll_until_ready(download_key: str, interval: int = 30, timeout: int = 7200) -> dict:
-    """Poll until SUCCEEDED and return the full GBIF download metadata."""
+def poll_until_ready(download_key: str, interval: int = 30, timeout: int = 12 * 3600) -> dict:
+    """Poll until SUCCEEDED and return the full GBIF download metadata.
+
+    An export of all kingdoms takes GBIF hours. A failed request doesn't end the
+    wait: it only means asking again."""
     elapsed = 0
     while elapsed < timeout:
-        resp = httpx.get(f"{BASE_URL}/occurrence/download/{download_key}", timeout=30)
-        resp.raise_for_status()
+        try:
+            resp = httpx.get(f"{BASE_URL}/occurrence/download/{download_key}", timeout=30)
+            resp.raise_for_status()
+        except httpx.HTTPError as exc:
+            print(f"  [{elapsed}s] {exc}")
+            time.sleep(interval)
+            elapsed += interval
+            continue
         data = resp.json()
         status = data["status"]
         print(f"  [{elapsed}s] {status}")
@@ -285,11 +294,12 @@ def download_zip(url: str, dest_dir: Path | None = None) -> None:
     print(f"Saved to {d}/download.zip")
 
 
-def extract(src_dir: Path | None = None, output_name: str = "species_list.csv") -> None:
+def extract(src_dir: Path | None = None, output_name: str = "species_list.csv", members: tuple[str, ...] | None = None) -> None:
+    """Unpack download.zip, or only its given members, and delete it."""
     d = src_dir if src_dir is not None else CATALOG_DIR
     zip_file = d / "download.zip"
     with zipfile.ZipFile(zip_file, "r") as z:
-        z.extractall(d)
+        z.extractall(d, members)
     for f in d.glob("*.csv"):
         if f.name != output_name:
             f.rename(d / output_name)
@@ -326,13 +336,16 @@ def check_species_list_roots(csv_path: Path | None = None) -> None:
     )
 
 
+# All that is read of a DwC-A export; its verbatim.txt alone is ~140 GB at 178M rows.
+_OCCURRENCE_FILES = ("occurrence.txt", "multimedia.txt")
+
+
 def _cleanup_occurrences_dir() -> None:
-    """Delete everything in the occurrences dir except occurrence.txt and multimedia.txt."""
+    """Delete everything in the occurrences dir except _OCCURRENCE_FILES."""
     if not OCCURRENCES_DIR.exists():
         return
-    keep = {"occurrence.txt", "multimedia.txt"}
     for item in OCCURRENCES_DIR.iterdir():
-        if item.name in keep:
+        if item.name in _OCCURRENCE_FILES:
             continue
         if item.is_dir():
             shutil.rmtree(item)
@@ -392,7 +405,7 @@ def sync_occurrences() -> bool:
     download_key = request_occurrence_download(crawl_finished)
     gbif_meta = poll_until_ready(download_key)
     download_zip(gbif_meta["downloadLink"], OCCURRENCES_DIR)
-    extract(OCCURRENCES_DIR)
+    extract(OCCURRENCES_DIR, members=_OCCURRENCE_FILES)
     _cleanup_occurrences_dir()
 
     state["gbif_occurrences"] = _download_state_entry(crawl_finished, download_key, gbif_meta)
@@ -466,6 +479,7 @@ def sync_all() -> bool:
         gbif_meta = poll_until_ready(taxonomy_key)
         download_zip(gbif_meta["downloadLink"])
         extract()
+        check_species_list_roots()
         state["gbif_taxonomy"] = _download_state_entry(crawl_finished, taxonomy_key, gbif_meta)
         save_sync_state(state)
         print("Taxonomy sync done.")
@@ -473,7 +487,7 @@ def sync_all() -> bool:
     if occurrences_key:
         gbif_meta = poll_until_ready(occurrences_key)
         download_zip(gbif_meta["downloadLink"], OCCURRENCES_DIR)
-        extract(OCCURRENCES_DIR)
+        extract(OCCURRENCES_DIR, members=_OCCURRENCE_FILES)
         _cleanup_occurrences_dir()
         state["gbif_occurrences"] = _download_state_entry(crawl_finished, occurrences_key, gbif_meta)
         save_sync_state(state)

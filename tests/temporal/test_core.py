@@ -15,6 +15,7 @@ import numpy as np
 import pytest
 
 from util.temporal import (
+    _code_counts,
     _modes,
     grid_indices,
     vpd_kpa,
@@ -511,7 +512,7 @@ class TestWeatherCodeArray:
 class TestModes:
     def _mode(self, codes: list[float], at: list[int], steps: dict[int, int], latest: list[float] | None = None) -> np.ndarray:
         codes, at = np.array(codes), np.array(at, dtype=int)
-        return _modes(codes, at, codes[at] if latest is None else np.array(latest), steps)
+        return _modes(_code_counts(codes), at, codes[at] if latest is None else np.array(latest), steps)
 
     def test_picks_majority(self) -> None:
         assert self._mode([0, 0, 0, 65, 65], [4], {5: 5}).tolist() == [[0.0]]
@@ -532,6 +533,12 @@ class TestModes:
         assert got[0, 0] == 3
         assert np.isnan(got[0, 1])
         assert np.isnan(self._mode([np.nan] * 3, [2], {3: 3})).all()
+
+    def test_changed_hours(self) -> None:
+        # Counted as rain in hours 1, 2 and 4, but snow in hours 1 and 2
+        counts, at = _code_counts(np.array([3, 61, 61, 3, 61, 3])), np.array([2, 5])
+        got = _modes(counts, at, np.array([71, 3]), {2: 2, 3: 3}, (np.array([1, 2]), np.array([61, 61]), np.array([71, 71])))
+        assert got.tolist() == [[71.0, 71.0], [3.0, 3.0]]
 
     def test_no_observations(self) -> None:
         assert self._mode([1, 2, 3], [], {3: 3}).shape == (0, 1)

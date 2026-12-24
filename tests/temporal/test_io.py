@@ -544,6 +544,26 @@ class TestBuildPerLayerOccIndices:
         assert t["longitude"][0].as_py() == pytest.approx(13.40)
         assert t["timestamp"][0].as_py() == pytest.approx(1_000_000.0)
 
+    def test_each_layer_gets_its_own_rows_also_after_a_stopped_run(self, tmp_path, monkeypatch):
+        self._patch_catalog(monkeypatch)
+        have, none = 15.0, None
+        self._write_occ(tmp_path, {
+            "decimalLatitude": pa.array([52.0, 10.0, 30.0], type=pa.float64()),
+            "decimalLongitude": pa.array([13.0, 11.0, 12.0], type=pa.float64()),
+            "eventTimestamp": pa.array([1_000_000.0] * 3, type=pa.float64()),
+            "taxon_key": pa.array(["1"] * 3, type=pa.string()),
+            "a_avg_1h": pa.array([have, none, have]), "a_avg_24h": pa.array([have, have, none]),
+            "b_avg_1h": pa.array([have, have, none]), "b_avg_24h": pa.array([have, none, have]),
+            "c_avg_1h": pa.array([have, have, have]), "c_avg_24h": pa.array([have, have, have]),
+            "d_avg_1h": pa.array([have, have, have]),
+        })
+        layers = [self._layer(i, windows=(1, 24)) for i in "abcd"]
+        for _ in range(2):  # the second time over the files, some of them links to each other, of the first
+            counts, tables = self._run(tmp_path, tmp_path, layers)
+            assert counts == {"a": 2, "b": 2, "c": 0, "d": 3}
+            assert {i: t["row_idx"].to_pylist() for i, t in tables.items()} == {"a": [1, 2], "b": [1, 2], "c": [], "d": [1, 2, 0]}
+            assert np.isnan(tables["a"]["elevation"].to_numpy()).all()
+
     def test_fully_enriched_row_excluded(self, tmp_path, monkeypatch):
         self._patch_catalog(monkeypatch)
         self._write_occ(tmp_path, {
@@ -763,14 +783,13 @@ class TestBuildOccIndexElevation:
 
 
 class TestReadModelElevation:
-    def test_returns_nan_on_s3_failure(self, monkeypatch):
-        monkeypatch.setitem(util.temporal._MODEL_ELEV_CACHE, "bad_model", None)
-        # Clear so it tries to load
-        util.temporal._MODEL_ELEV_CACHE.pop("bad_model", None)
+    def test_raises_on_s3_failure_and_tries_again_next_time(self, monkeypatch):
+        monkeypatch.setattr(util.temporal, "_FETCH_RETRY_WAIT_S", 0)
         import fsspec as _fsspec
         monkeypatch.setattr(_fsspec, "open", lambda *a, **kw: (_ for _ in ()).throw(OSError("no s3")))
-        result = util.temporal._read_model_elevation("bad_model", np.array([0]), np.array([0]))
-        assert np.isnan(result[0])
+        with pytest.raises(OSError, match="no s3"):
+            util.temporal._read_model_elevation("bad_model", np.array([0]), np.array([0]))
+        assert "bad_model" not in util.temporal._MODEL_ELEV_CACHE
 
     def test_uses_cached_grid(self, monkeypatch):
         grid = np.array([[100.0, 200.0], [300.0, 400.0]])
@@ -780,9 +799,8 @@ class TestReadModelElevation:
         assert result[1] == pytest.approx(300.0)
         util.temporal._MODEL_ELEV_CACHE.pop("test_model")
 
-    def test_nodata_masked_at_load_time(self, monkeypatch):
-        # Simulate loading a grid that contains -999 nodata values from S3.
-        # _read_model_elevation must mask them to NaN before caching.
+    def test_sea_cells_are_at_sea_level(self, monkeypatch):
+        # -999 in the file: cells without land, like those of Maui or Guam.
         raw_grid = np.array([[-999.0, 50.0]])
         mock_reader = MagicMock()
         mock_reader.__getitem__ = MagicMock(return_value=raw_grid)
@@ -793,7 +811,7 @@ class TestReadModelElevation:
         monkeypatch.setattr(util.temporal, "OmFileReader", lambda fh: mock_reader)
         util.temporal._MODEL_ELEV_CACHE.pop("nodata_load_model", None)
         result = util.temporal._read_model_elevation("nodata_load_model", np.array([0, 0]), np.array([0, 1]))
-        assert np.isnan(result[0])
+        assert result[0] == 0.0
         assert result[1] == pytest.approx(50.0)
         util.temporal._MODEL_ELEV_CACHE.pop("nodata_load_model", None)
 

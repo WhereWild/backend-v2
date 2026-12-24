@@ -18,21 +18,26 @@ path), the correction is a no-op: obs_elev is NaN → offset is 0.
 """
 from __future__ import annotations
 
+import functools
 import hashlib
+import itertools
 import json
 import os
 import shutil
 import threading
 import time
+from bisect import bisect_right
 from collections import defaultdict, deque
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
+from weakref import WeakValueDictionary
 
+import aiohttp
 import duckdb
 import fsspec
 import numpy as np
@@ -40,10 +45,6 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 from omfiles import OmFileReader
-from rasterio.crs import CRS as _CRS
-from rasterio.transform import from_bounds as _from_bounds
-from rasterio.warp import Resampling as _Resampling
-from rasterio.warp import reproject as _reproject
 
 from config.config import load_config
 from util.memory import DUCKDB_MEMORY_LIMIT
@@ -67,37 +68,83 @@ ELEVATION_CORRECTABLE_VARS: frozenset[str] = frozenset({
     "soil_temperature_100_to_255cm",
 })
 
+# Without a value at sea, where 0 is the right one.
+ZERO_AT_SEA_VARS: frozenset[str] = frozenset({"snow_depth"})
+
 # Environmental lapse rate: T_corrected = T_ERA5 + (z_ERA5 − z_obs) × Γ
 # Adjusts ERA5 grid-cell temperature to the observation's actual elevation.
 # Γ = 6.5°C/km from U.S. Standard Atmosphere, 1976 (COESA) — https://www.pdas.com/atmos.html
 # Same constant and formula used by Open-Meteo (GenericReader.swift, https://github.com/open-meteo/open-meteo).
+_SEA = -999.0  # height of cells without land in HSURF.om
 _LAPSE_RATE = 0.0065  # °C per metre
 
 # Per-model HSURF elevation grid cache {model: np.ndarray shape (ny, nx)}.
 _MODEL_ELEV_CACHE: dict[str, np.ndarray] = {}
 
 
-def _read_model_elevation(model: str, lat_idx: np.ndarray, lon_idx: np.ndarray) -> np.ndarray:
-    """Return model surface elevation (m) at the given grid indices.
+def _model_heights(model: str) -> np.ndarray:
+    """Surface height (m) of every grid cell of a weather model; _SEA where a
+    cell is all sea.
 
-    Loads HSURF.om from S3 once per model and caches the full grid in RAM
-    (~8 MB for ERA5).  Returns NaN for nodata cells (value <= -900 m).
+    Loads HSURF.om from S3 once per model and keeps the full grid in RAM (8 MB
+    for ERA5, 50 MB for ERA5-Land). Raises if the file can't be read: without it
+    every temperature would silently go uncorrected.
     """
     grid = _MODEL_ELEV_CACHE.get(model)
     if grid is None:
         uri = f"s3://openmeteo/data/{model}/static/HSURF.om"
-        try:
+
+        def read() -> np.ndarray:
             with fsspec.open(uri, mode="rb", s3={"anon": True}) as fh:
-                reader = OmFileReader(fh)
-                grid = np.asarray(reader[:, :], dtype=np.float64)
-        except Exception:
-            grid = np.full((1, 1), np.nan)
-        grid = np.where(grid <= -900, np.nan, grid)
-        _MODEL_ELEV_CACHE[model] = grid
+                return np.asarray(OmFileReader(fh)[:, :], dtype=np.float64)
+
+        grid = _MODEL_ELEV_CACHE[model] = _retry(read)
+    return grid
+
+
+def _read_model_elevation(model: str, lat_idx: np.ndarray, lon_idx: np.ndarray) -> np.ndarray:
+    """Height (m) of the given grid cells. Sea is at 0 m, as in the Open-Meteo
+    API: an island too small for the grid still has mountains."""
+    grid = _model_heights(model)
     ny, nx = grid.shape
-    li = np.clip(lat_idx, 0, ny - 1)
-    lo = np.clip(lon_idx, 0, nx - 1)
-    return grid[li, lo]
+    height = grid[np.clip(lat_idx, 0, ny - 1), np.clip(lon_idx, 0, nx - 1)]
+    return np.where(height <= _SEA, 0.0, height)
+
+
+def _terrain_cells(
+    model: str, step: float, lats: np.ndarray, lons: np.ndarray, elevation: np.ndarray,
+    lat_idx: np.ndarray, lon_idx: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """The grid cell whose weather fits each place best, given the nearest one.
+
+    Same rule as the Open-Meteo API (findPointTerrainOptimised): the nearest cell
+    if its height is within 100 m of the place's. Else the land cell out of the
+    3x3 around it with the smallest difference in height, where every km of
+    distance counts as another 30 m. Places without an elevation (out at sea)
+    keep the nearest cell.
+    """
+    lat_idx, lon_idx = lat_idx.copy(), lon_idx.copy()
+    if not np.isfinite(elevation).any():
+        return lat_idx, lon_idx
+    grid = _model_heights(model)
+    ny, nx = grid.shape
+    best = np.abs(grid[lat_idx, lon_idx] - elevation)
+    look = np.flatnonzero(best > 100)
+    best, lat0, lon0, height = best[look], lat_idx[look], lon_idx[look], elevation[look]
+    lats, lons, to_lat, to_lon, found = lats[look], lons[look], lat0.copy(), lon0.copy(), np.zeros(len(look), dtype=bool)
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            y, x = lat0 + dy, lon0 + dx
+            inside = (y >= 0) & (y < ny) & (x >= 0) & (x < nx)
+            there = grid[np.clip(y, 0, ny - 1), np.clip(x, 0, nx - 1)]
+            km = 111 * np.hypot(y * step - 90 - lats, x * step - 180 - lons)
+            delta = np.abs(there - height) + 30 * km
+            better = inside & (there > _SEA) & (delta < best) & (km < 50)
+            best, to_lat, to_lon = np.where(better, delta, best), np.where(better, y, to_lat), np.where(better, x, to_lon)
+            found |= better
+    move = found & (best <= 1500)
+    lat_idx[look[move]], lon_idx[look[move]] = to_lat[move], to_lon[move]
+    return lat_idx, lon_idx
 
 
 # ---------------------------------------------------------------------------
@@ -119,6 +166,7 @@ class ChunkIndex:
     latest_end_time: float
     resolution: float           # seconds per step
     ranges: list[ChunkRange]    # sorted ascending by start
+    model: str = ""
 
 
 @dataclass
@@ -133,6 +181,9 @@ class TemporalLayer:
     grid_step: float = 0.25
     accumulated: bool = False
     source_accumulated: list[bool] = field(default_factory=list)
+    finer_model: str = ""  # used before `model` where it has data
+    freezing: bool = False  # its snow depends on the place's temperature, see layer_parts
+    part: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -173,6 +224,8 @@ def load_temporal_layers(catalog_path: str | Path) -> list[TemporalLayer]:
             grid_step=float(layer.get("grid_step", 0.25)),
             accumulated=bool(layer.get("accumulated", False)),
             source_accumulated=[accumulated_by_id.get(s, False) for s in sources],
+            finer_model=layer.get("finer_model", ""),
+            freezing=bool(layer.get("freezing", False)),
         ))
     return layers
 
@@ -301,7 +354,8 @@ def vpd_kpa(temp_c: Any, dew_c: Any) -> Any:
     """
     def _es(t: Any) -> Any:
         return 0.6108 * np.exp(17.27 * t / (t + 237.3))
-    result = _es(np.asarray(temp_c, dtype=float)) - _es(np.asarray(dew_c, dtype=float))
+    # A dew point above the temperature is noise; 0 then, as in the Open-Meteo API
+    result = np.maximum(_es(np.asarray(temp_c, dtype=float)) - _es(np.asarray(dew_c, dtype=float)), 0)
     # Return scalar float for scalar inputs so math.isnan() works
     if result.ndim == 0:
         return float(result)
@@ -451,40 +505,69 @@ def weather_code_array(
 
 
 # ---------------------------------------------------------------------------
-# Reading weather files one grid cell at a time, over the network.
+# Getting the needed parts of weather files.
 #
-# Files that only a few observations need are not downloaded whole. Their cells
-# are requested up front, many at once (fetch_cells), and kept: on disk for the
-# rest of the run, because layers share variables (temperature is read by three
-# of them), or in a dict for an upload.
+# A year of one variable is about 4 GB for the whole globe, and the observations
+# need a few percent of it. Inside a file the unit is a block: _BLOCK neighbouring
+# cells, compressed together, all hours of a block one after the other. So the
+# byte ranges of all needed blocks are looked up first, then requested together,
+# and written to the same place in a sparse local copy, which the .om reader opens
+# like the full file (fetch_blocks). Asking the reader for the blocks over the
+# network instead takes several round trips per block, one by one.
 #
-# A cell that can't be read after several tries is reported and has no series.
-# Whoever needs it must leave the row null, so that the next run tries again.
+# A sparse copy reads as zeros where nothing was fetched, so the blocks it has are
+# listed next to it, and SeriesReader refuses any other.
+#
+# The rebuild keeps the copies in its cache folder until no layer needs them, an
+# upload in a folder of its own until it is done. Files that the weather job has
+# whole (about the last year) aren't downloaded again.
 # ---------------------------------------------------------------------------
 
-Cell = tuple[int, int]  # (lat_idx, lon_idx)
+_BUCKET_URL = "https://openmeteo.s3.amazonaws.com/data"
 
-# Requests at the same time, over all files. The S3 client's own default is 10
-# connections, which is what limited this before.
-FETCH_WORKERS = int(os.environ.get("TEMPORAL_FETCH_WORKERS", "64"))
-S3_OPTIONS = {"anon": True, "config_kwargs": {"max_pool_connections": FETCH_WORKERS}}
-_UPLOAD_FETCH_WORKERS = 8  # per layer; an upload runs its layers side by side
+# Grid cells per compressed block, along longitude
+_BLOCK = 6
+_MAX_CELLS = 10_000  # more than a row of any grid has
+_BLOCK_ID = 10_000  # block id: latitude index * _BLOCK_ID + longitude index // _BLOCK
+
+# Requests at the same time, over all files
+FETCH_WORKERS = int(os.environ.get("TEMPORAL_FETCH_WORKERS", "256"))
 _FETCH_ATTEMPTS = 4
 _FETCH_RETRY_WAIT_S = 1.0
-# Kept per file, so that one file can't grow without limit over many batches.
-_MAX_KEPT_CELLS = 5_000
+# Unneeded bytes between two ranges that are cheaper to read than a second request
+_MERGE_GAP = 64 << 10
+_MAX_REQUEST = 8 << 20
+_WRITE_BYTES = 256 << 20   # held in memory before they are written, about
+_WRITE_REQUESTS = 4096
+# The latest files are replaced by newer ones of the same name, older ones aren't
+_FINAL_FILE_AGE_S = 7 * 86400
+_FILE_END = 4 << 10        # more than the description of the array behind the offset table
 
-_cell_pool: ThreadPoolExecutor | None = None
-_cell_pool_lock = threading.Lock()
-_file_locks: defaultdict[str, threading.Lock] = defaultdict(threading.Lock)
+# Whole weather files of the weather job (scripts/build_temporal.py)
+WEATHER_JOB_DIR = Path(load_config("global").temporal_raster_out_dir).parent / "chunks" / "chunks"
+
+_file_locks: WeakValueDictionary[str, threading.Lock] = WeakValueDictionary()
+_file_locks_lock = threading.Lock()
 
 
-def _shared_pool() -> ThreadPoolExecutor:
-    global _cell_pool
-    with _cell_pool_lock:
-        if _cell_pool is None:
-            _cell_pool = ThreadPoolExecutor(max_workers=FETCH_WORKERS, thread_name_prefix="cells")
-        return _cell_pool
+@functools.cache
+def _bucket() -> Any:
+    """The public bucket over plain HTTPS. The S3 client takes three times the CPU
+    per request, and thereby three times as long."""
+    async def client(loop: Any = None, **kwargs: Any) -> aiohttp.ClientSession:
+        return aiohttp.ClientSession(
+            connector=aiohttp.TCPConnector(limit=FETCH_WORKERS),
+            timeout=aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=60), **kwargs,
+        )
+    return fsspec.filesystem("https", get_client=client, skip_instance_cache=True)
+
+
+def _file_lock(path: Path) -> threading.Lock:
+    with _file_locks_lock:
+        lock = _file_locks.get(str(path))
+        if lock is None:
+            lock = _file_locks[str(path)] = threading.Lock()
+        return lock
 
 
 def _retry(read: Callable):
@@ -497,111 +580,226 @@ def _retry(read: Callable):
             time.sleep(_FETCH_RETRY_WAIT_S * 2**attempt)
 
 
-class CellStore:
-    """Series already fetched, per file: in `memory` if given, else on disk."""
+class _WouldReadError(Exception):
+    pass
 
-    def __init__(self, cache_dir: str, memory: dict | None = None) -> None:
-        self.memory = memory
-        self._dir = cells_dir(cache_dir)
 
-    def load(self, name: str) -> tuple[tuple[int, ...] | None, dict[Cell, np.ndarray]]:
-        """(grid shape or None, series by cell)"""
-        if self.memory is not None:
-            return self.memory.get(name, (None, {}))
-        # One mapped array, so that reading a few hours doesn't load all of it
+class _OffsetTable:
+    """Where the blocks of a remote .om file are stored.
+
+    The offsets are in a compressed table behind the data. Decoding it is left to
+    the .om reader: it gets this object as its file system, which answers with what
+    it holds of the table and otherwise only notes the byte range asked for."""
+
+    def __init__(self, fs: Any, path: str, size: int) -> None:
+        self._fs, self._path, self._size = fs, path, size
+        end = max(0, size - _FILE_END)
+        self.held: dict[int, bytes] = {end: _retry(lambda: fs.cat_file(path, start=end, end=size))}
+        self._starts = [end]
+        self._asked: tuple[int, int] | None = None
+        self._data_end = 0
+        self._reader = OmFileReader.from_fsspec(self, path)
+        self.shape = tuple(self._reader.shape)
+        chunks = tuple(self._reader.chunks)
+        if chunks[:2] != (1, _BLOCK):
+            raise ValueError(f"{path}: blocks of {chunks[:2]} cells, expected (1, {_BLOCK})")
+        # Whatever is read first is the start of the table; data ends there.
+        self._data_end = size
+        self._data_end = self._where(0, 0, 0)[0]
+
+    def size(self, _path: str) -> int:
+        return self._size
+
+    def cat_file(self, path: str, start: int, end: int) -> bytes:
+        if start >= self._data_end:
+            for at in reversed(self._starts[:bisect_right(self._starts, start)]):
+                if end <= at + len(self.held[at]):
+                    return self.held[at][start - at:end - at]
+        self._asked = (start, end)
+        raise _WouldReadError
+
+    def _where(self, lat: int, block: int, hour: int) -> tuple[int, int]:
+        self._asked, error = None, None
+        lons = slice(block * _BLOCK, min((block + 1) * _BLOCK, self.shape[1]))
         try:
-            kept = np.load(self._dir / f"{name}.npy", mmap_mode="r")
-        except FileNotFoundError:
-            return None, {}
-        cells = kept["cell"][1:].tolist()
-        return tuple(kept["cell"][0].tolist()), {(la, lo): kept["series"][i] for i, (la, lo) in enumerate(cells, 1)}
+            self._reader[lat, lons, slice(hour, hour + 1)]
+        except Exception as exc:
+            error = exc
+        if self._asked is None:
+            raise RuntimeError(f"no byte range for block {lat},{block} hour {hour}: {error!r}")
+        return self._asked
 
-    def save(self, name: str, shape: tuple[int, ...], series: dict[Cell, np.ndarray]) -> None:
-        if self.memory is not None:
-            self.memory[name] = (shape, series)
-            return
-        self._dir.mkdir(parents=True, exist_ok=True)
-        length = len(next(iter(series.values()))) if series else 0
-        table = np.zeros(len(series) + 1, dtype=[("cell", np.int32, (2,)), ("series", np.float32, (length,))])
-        table["cell"][0] = shape[:2]  # the first row holds the grid's size
-        for i, (cell, values) in enumerate(series.items(), 1):
-            table["cell"][i], table["series"][i] = cell, values
-        tmp = self._dir / f"{name}.tmp"
-        with tmp.open("wb") as f:
-            np.save(f, table)
-        tmp.replace(self._dir / f"{name}.npy")
-
-
-def cells_dir(cache_dir: str) -> Path:
-    return Path(cache_dir) / "cells"
-
-
-def clear_cells(cache_dir: str) -> None:
-    shutil.rmtree(cells_dir(cache_dir), ignore_errors=True)
+    def byte_ranges(self, blocks: np.ndarray) -> np.ndarray:
+        """(blocks, 2): first and last + 1 byte of each block, all hours. Gets the
+        parts of the table that takes, which are then in `held`."""
+        last_hour = self.shape[2] - 1
+        for _ in range(4):
+            asked = np.array([
+                (self._where(lat, block, 0), self._where(lat, block, last_hour))
+                for lat, block in (divmod(i, _BLOCK_ID) for i in blocks.tolist())
+            ], dtype=np.int64).reshape(-1, 2)
+            of_table = asked[asked[:, 0] >= self._data_end]
+            if not len(of_table):
+                return np.column_stack([asked[::2, 0], asked[1::2, 1]])
+            requests = _merge_ranges(np.unique(of_table, axis=0))
+            self.held.update(zip((start for start, _ in requests), _get_ranges(self._fs, self._path, requests)))
+            self._starts = sorted(self.held)
+        raise RuntimeError(f"{self._path}: can't find the offsets of its blocks")
 
 
-def drop_cells(cache_dir: str, model: str, variables: Iterable[str]) -> None:
+def _merge_ranges(ranges: np.ndarray) -> list[tuple[int, int]]:
+    """Requests that cover the ranges, close ones together."""
+    merged: list[tuple[int, int]] = []
+    for start, end in ranges[np.argsort(ranges[:, 0])].tolist():
+        if merged and start - merged[-1][1] <= _MERGE_GAP and end - merged[-1][0] <= _MAX_REQUEST:
+            merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _get_ranges(fs: Any, path: str, ranges: list[tuple[int, int]]) -> list[bytes]:
+    """The bytes of every range. Those that fail are asked for again."""
+    got: list[Any] = [None] * len(ranges)
+    todo = list(range(len(ranges)))
+    for attempt in range(_FETCH_ATTEMPTS + 2):
+        if attempt:
+            time.sleep(_FETCH_RETRY_WAIT_S * 2**attempt)
+        parts = fs.cat_ranges(
+            [path] * len(todo), [ranges[i][0] for i in todo], [ranges[i][1] for i in todo],
+            batch_size=FETCH_WORKERS, on_error="return",
+        )
+        failed, error = [], None
+        for i, part in zip(todo, parts):
+            if isinstance(part, bytes) and len(part) == ranges[i][1] - ranges[i][0]:
+                got[i] = part
+            else:
+                failed.append(i)
+                error = part if isinstance(part, Exception) else OSError(f"got {len(part)} bytes")
+        if not failed:
+            return got
+        todo = failed
+    raise RuntimeError(f"{path}: {len(todo)} of {len(ranges)} byte ranges failed") from error
+
+
+def blocks_dir(cache_dir: str) -> Path:
+    return Path(cache_dir) / "blocks"
+
+
+def _kept_blocks(folder: Path, name: str) -> tuple[np.ndarray, str, bool]:
+    """(ids of the blocks in a local copy, version of the file they are from,
+    whether that is the final one)"""
+    try:
+        with np.load(folder / f"{name}.npz") as kept:
+            return kept["blocks"], str(kept["version"]), bool(kept["final"])
+    except FileNotFoundError:
+        return np.empty(0, dtype=np.int64), "", False
+
+
+def _save_kept_blocks(folder: Path, name: str, blocks: np.ndarray, version: str, final: bool) -> None:
+    tmp = folder / f"{name}.npz.tmp"
+    with tmp.open("wb") as f:
+        np.savez(f, blocks=blocks, version=version, final=final)
+    tmp.replace(folder / f"{name}.npz")
+
+
+def _link_whole_file(size: int, modified: float, target: Path) -> bool:
+    """Use the weather job's copy of a file, if it has this version of it. A link,
+    as the job may replace or remove its own at any time."""
+    source, tmp = WEATHER_JOB_DIR / target.name, target.with_suffix(".tmp")
+    try:
+        found = source.stat()
+        if found.st_size != size or found.st_mtime < modified:
+            return False
+        tmp.unlink(missing_ok=True)
+        tmp.hardlink_to(source)
+    except OSError:  # none, or on another disk
+        return False
+    tmp.replace(target)
+    return True
+
+
+def _write_batches(requests: list[tuple[int, int]]) -> Iterator[list[tuple[int, int]]]:
+    batch, held = [], 0
+    for start, end in requests:
+        batch.append((start, end))
+        held += end - start
+        if held >= _WRITE_BYTES or len(batch) >= _WRITE_REQUESTS:
+            yield batch
+            batch, held = [], 0
+    if batch:
+        yield batch
+
+
+def fetch_blocks(name: str, url: str, blocks: np.ndarray, cache_dir: str) -> int:
+    """Add the given blocks of a weather file to its local copy (see above).
+    Returns the bytes downloaded."""
+    folder = blocks_dir(cache_dir)
+    fs = _bucket()
+    target = folder / f"{name}.om"
+    downloaded = 0
+    with _file_lock(target):
+        folder.mkdir(parents=True, exist_ok=True)
+        for _ in range(_FETCH_ATTEMPTS):
+            kept, version, final = _kept_blocks(folder, name)
+            if final and target.exists() and not len(np.setdiff1d(blocks, kept)):
+                return downloaded
+            # One copy never mixes two versions of a file.
+            info = _retry(lambda: fs.info(url))
+            size, modified = info["size"], parsedate_to_datetime(info["Last-Modified"]).timestamp()
+            final = time.time() - modified > _FINAL_FILE_AGE_S
+            same = version == info["ETag"] and target.exists()
+            wanted = np.setdiff1d(blocks, kept) if same else np.union1d(blocks, kept)
+            if not len(wanted):
+                return downloaded
+            if not same and _link_whole_file(size, modified, target):
+                ny, nx = OmFileReader(str(target)).shape[:2]
+                everything = np.add.outer(np.arange(ny) * _BLOCK_ID, np.arange(-(-nx // _BLOCK))).ravel()
+                _save_kept_blocks(folder, name, everything, info["ETag"], final)
+                return downloaded
+            offsets = _OffsetTable(fs, url, size)
+            requests = _merge_ranges(offsets.byte_ranges(wanted))
+            # Running workers may have the copy open: only add to it, or replace it.
+            out = target if same else target.with_suffix(".tmp")
+            with out.open("r+b" if same else "wb") as f:
+                if not same:
+                    f.truncate(size)
+                for position, table in offsets.held.items():
+                    f.seek(position)
+                    f.write(table)
+                for batch in _write_batches(requests):
+                    for (start, _), data in zip(batch, _get_ranges(fs, url, batch)):
+                        f.seek(start)
+                        f.write(data)
+                        downloaded += len(data)
+            if not final and _retry(lambda: fs.info(url))["ETag"] != info["ETag"]:
+                (folder / f"{name}.npz").unlink(missing_ok=True)  # replaced meanwhile
+                blocks = np.union1d(blocks, kept)
+                continue
+            if not same:
+                out.replace(target)
+            _save_kept_blocks(folder, name, np.union1d(kept, wanted), info["ETag"], final)
+            return downloaded
+    raise RuntimeError(f"{url} kept changing while it was read")
+
+
+def open_blocks(name: str, cache_dir: str) -> tuple[OmFileReader, np.ndarray]:
+    """Reader for a local copy, and the ids of the blocks it has, ascending."""
+    folder = blocks_dir(cache_dir)
+    kept, _, _ = _kept_blocks(folder, name)  # before the copy, which is replaced first
+    return OmFileReader(str(folder / f"{name}.om")), kept
+
+
+def drop_blocks(cache_dir: str, model: str, variables: Iterable[str]) -> int:
+    """Delete the local copies of these variables. Returns the bytes freed."""
+    freed = 0
     for var in variables:
         for prefix in ("chunk_", "year_"):
-            for path in cells_dir(cache_dir).glob(f"{model}_{var}_{prefix}*"):
-                path.unlink(missing_ok=True)
-
-
-def fetch_cells(
-    name: str, open_file: Callable, cells: Iterable[Cell], store: CellStore,
-) -> tuple[tuple[int, ...], dict[Cell, np.ndarray]]:
-    """The grid shape of a file and the full series of the given cells; cells
-    that couldn't be read are missing. Raises if none could be."""
-    with _file_locks[name]:
-        shape, kept = store.load(name)
-        reader = None
-        if shape is None:
-            reader = _retry(open_file)
-            shape = tuple(reader.shape)
-        ny, nx = shape[:2]
-        wanted = {(min(max(la, 0), ny - 1), min(max(lo, 0), nx - 1)) for la, lo in cells}
-        missing = sorted(wanted - kept.keys())
-        if not missing:
-            return shape, {c: kept[c] for c in wanted}
-        if reader is None:
-            reader = _retry(open_file)
-
-        # Neighbours stored in the same compressed block cost one request.
-        width = (getattr(reader, "chunks", None) or (1, 1))[1]
-        blocks: dict[Cell, list[int]] = defaultdict(list)
-        for la, lo in missing:
-            blocks[la, lo // width].append(lo)
-
-        def fetch(block: tuple[Cell, list[int]]):
-            (la, _), lons = block
-            first, last = lons[0], lons[-1]
-            try:
-                if first == last:
-                    return {(la, first): np.asarray(_retry(lambda: reader[la, first, :]))}
-                data = np.asarray(_retry(lambda: reader[la, first:last + 1, :]))
-                return {(la, lo): data[lo - first].copy() for lo in lons}
-            except Exception as exc:
-                return exc
-
-        if store.memory is None:
-            results = list(_shared_pool().map(fetch, blocks.items()))
-        else:
-            with ThreadPoolExecutor(max_workers=_UPLOAD_FETCH_WORKERS) as pool:
-                results = list(pool.map(fetch, blocks.items()))
-
-        fetched: dict[Cell, np.ndarray] = {}
-        failures = [r for r in results if isinstance(r, Exception)]
-        for r in results:
-            if not isinstance(r, Exception):
-                fetched.update(r)
-        if failures:
-            print(f"[cells] {name}: {len(missing) - len(fetched)} of {len(missing)} cells failed, left for the next run: {failures[0]!r}")
-            if not fetched and len(results) > 1:
-                raise failures[0]
-        found = {c: s for c, s in (kept | fetched).items() if c in wanted}
-        everything = kept | fetched
-        store.save(name, shape, everything if len(everything) <= _MAX_KEPT_CELLS else found)
-        return shape, found
+            for file in blocks_dir(cache_dir).glob(f"{model}_{var}_{prefix}*"):
+                found = file.stat()
+                freed += found.st_blocks * 512 if found.st_nlink == 1 else 0
+                file.unlink(missing_ok=True)
+    return freed
 
 
 # ---------------------------------------------------------------------------
@@ -746,14 +944,6 @@ def _open_chunk(entry: ChunkRange, model: str, variable: str, n_steps: int = -1)
     filename = _chunk_filename(entry)
     path = f"openmeteo/data/{model}/{variable}/{filename}"
     fs = fsspec.filesystem("s3", anon=True)
-    return OmFileReader.from_fsspec(fs, path)
-
-
-def _open_chunk_s3(entry: ChunkRange, model: str, variable: str) -> OmFileReader:
-    """Open a chunk directly from S3 via HTTP range requests — no local download."""
-    filename = _chunk_filename(entry)
-    path = f"openmeteo/data/{model}/{variable}/{filename}"
-    fs = fsspec.filesystem("s3", **S3_OPTIONS)
     return OmFileReader.from_fsspec(fs, path)
 
 
@@ -953,6 +1143,7 @@ def build_chunk_index(
         latest_end_time=float(end_time),
         resolution=resolution,
         ranges=ranges,
+        model=model,
     )
     _CHUNK_INDEX_CACHE[cache_key] = result
     return result
@@ -974,14 +1165,6 @@ def _chunk_entry_for_time(idx: ChunkIndex, ts: float) -> tuple[ChunkRange | None
 
 def cell_file_name(entry: ChunkRange, model: str, variable: str) -> str:
     return f"{model}_{variable}_{Path(_chunk_filename(entry)).stem}"
-
-
-def fetch_source_cells(
-    entry: ChunkRange, model: str, variable: str, cells: Iterable[Cell], store: CellStore,
-) -> tuple[tuple[int, ...], dict[Cell, np.ndarray]]:
-    return fetch_cells(
-        cell_file_name(entry, model, variable), lambda: _open_chunk_s3(entry, model, variable), cells, store,
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -1161,37 +1344,26 @@ def build_occ_index(
 
 _OCC_INDEX_DUCKDB_SPILL_DIR = Path("data/tmp/duckdb_spill")
 _OCC_INDEX_DUCKDB_MEMORY_LIMIT = DUCKDB_MEMORY_LIMIT
-_OCC_INDEX_BATCH_ROWS = 500_000
 
 
 def _occ_index_duckdb_connect() -> duckdb.DuckDBPyConnection:
-    """Connection for build_per_layer_occ_indices' scan.
-
-    threads=1 is required for correctness, not just a memory knob: row_idx
-    values are how updates find their rows later (apply_staged_updates), so
-    row_number() OVER () here must reproduce the exact physical row order of the source file — only guaranteed under
-    single-threaded execution. Do not "optimize" this to more threads.
-    """
     _OCC_INDEX_DUCKDB_SPILL_DIR.mkdir(parents=True, exist_ok=True)
     con = duckdb.connect()
     con.execute(f"PRAGMA memory_limit='{_OCC_INDEX_DUCKDB_MEMORY_LIMIT}'")
     con.execute(f"PRAGMA temp_directory='{_OCC_INDEX_DUCKDB_SPILL_DIR.as_posix()}'")
-    con.execute("PRAGMA threads=1")
+    con.execute("PRAGMA preserve_insertion_order=false")
+    con.execute("PRAGMA threads=6")
     return con
 
 
-def _sort_occ_index(source: Path, dest: Path, step: float) -> None:
-    con = _occ_index_duckdb_connect()
-    try:
-        con.execute("RESET threads")
-        con.execute(f"""
-            COPY (
-                SELECT * FROM read_parquet('{source.as_posix()}')
-                ORDER BY round(latitude / {step}), round(longitude / {step * _BLOCK}), longitude, "timestamp"
-            ) TO '{dest.as_posix()}' (FORMAT PARQUET, ROW_GROUP_SIZE 500000)
-        """)
-    finally:
-        con.close()
+def _sort_occ_index(con: duckdb.DuckDBPyConnection, source: Path, dest: Path, step: float, bit: int) -> None:
+    con.execute(f"""
+        COPY (
+            SELECT * EXCLUDE (needs) FROM read_parquet('{source.as_posix()}')
+            WHERE needs & {bit} <> 0
+            ORDER BY round(latitude / {step}), round(longitude / {step * _BLOCK}), longitude, "timestamp"
+        ) TO '{dest.as_posix()}' (FORMAT PARQUET, ROW_GROUP_SIZE 500000)
+    """)
 
 
 def build_per_layer_occ_indices(
@@ -1215,14 +1387,12 @@ def build_per_layer_occ_indices(
     ANY given root id is unknown, matching this function's existing
     single-root strictness.
 
-    Streamed via DuckDB in batches rather than pq.read_table(...).to_pandas()
-    on every skip-check column across every layer — that OOM-killed in
-    practice on the real ~60M-row, ~180-column occurrences.parquet (up to
-    ~77 skip columns loaded fully into memory at once across 11 active
-    layers x 7 windows each). row_number() is computed over the whole
-    unfiltered table before any filtering is applied, so it still reflects
-    true global file positions (matching what a plain sequential read would
-    assign) even though validity/scope filtering happens in the same query.
+    DuckDB does the whole scan: pq.read_table(...).to_pandas() on every
+    skip-check column across every layer OOM-killed in practice on the real
+    ~60M-row, ~180-column occurrences.parquet. The rows are written once, with
+    a bit per layer that still needs them, rather than once per layer.
+    file_row_number is the row's position in the file whatever order several
+    threads return the rows in, and each index is sorted by place afterwards.
     """
     if not layers:
         return {}
@@ -1249,109 +1419,79 @@ def build_per_layer_occ_indices(
         layer.id: [f"{layer.id}_{layer.agg}_{w}h" for w in layer.windows]
         for layer in layers
     }
-    all_skip_cols = list({c for cols in per_layer_cols.values() for c in cols})
-    contents = {layer.id: hashlib.sha256() for layer in layers}  # which rows each index holds
-
     t0 = time.monotonic()
-
-    with ExitStack() as stack:
-        writers: dict[str, pq.ParquetWriter] = {
-            layer.id: stack.enter_context(pq.ParquetWriter(index_paths[layer.id], _OCC_INDEX_SCHEMA))
-            for layer in layers
-        }
-
-        if occ_path.exists():
-            schema_names = set(pq.read_schema(occ_path).names)
-            has_elev = "elevation" in schema_names
-            present_skip = [c for c in all_skip_cols if c in schema_names]
-
-            select_cols = [_LAT_COL, _LON_COL, _TIME_COL, "taxon_key"]
-            if has_elev:
-                select_cols.append("elevation")
-            select_cols.extend(present_skip)
-            select_sql = ", ".join(f'"{c}"' for c in select_cols)
-
-            where_parts = [
-                f'"{_TIME_COL}" IS NOT NULL',
-                f'"{_LAT_COL}" IS NOT NULL',
-                f'"{_LON_COL}" IS NOT NULL',
-                '"taxon_key" IN (SELECT taxon_key FROM scope_keys)',
-            ]
-            if cutoff is not None:
-                where_parts.append(f'"{_TIME_COL}" >= {cutoff!r}')
-            where_sql = " AND ".join(where_parts)
-
-            con = _occ_index_duckdb_connect()
-            try:
-                con.register("scope_keys", pa.table({
-                    "taxon_key": pa.array(list(_scope_taxon_keys(roots)), type=pa.string()),
-                }))
-                reader = con.execute(f"""
-                    SELECT row_idx, {select_sql} FROM (
-                        SELECT row_number() OVER () - 1 AS row_idx, {select_sql}
-                        FROM read_parquet('{occ_path.as_posix()}')
-                    )
-                    WHERE {where_sql}
-                """).to_arrow_reader(_OCC_INDEX_BATCH_ROWS)
-
-                for record_batch in reader:
-                    batch = pa.Table.from_batches([record_batch])
-                    n_rows = batch.num_rows
-                    if n_rows == 0:
-                        continue
-                    row_idx_arr = batch["row_idx"].to_numpy()
-                    times = batch[_TIME_COL].to_numpy(zero_copy_only=False).astype(np.float64)
-                    lats = batch[_LAT_COL].to_numpy(zero_copy_only=False).astype(np.float64)
-                    lons = batch[_LON_COL].to_numpy(zero_copy_only=False).astype(np.float64)
-                    elevs = (
-                        batch["elevation"].to_numpy(zero_copy_only=False).astype(np.float64)
-                        if has_elev else np.full(n_rows, np.nan)
-                    )
-
-                    for layer in layers:
-                        layer_cols = per_layer_cols[layer.id]
-                        present_g = [c for c in layer_cols if c in present_skip]
-
-                        if layer_cols and len(present_g) == len(layer_cols):
-                            layer_done = np.ones(n_rows, dtype=bool)
-                            for c in present_g:
-                                layer_done &= np.asarray(pc.invert(pc.is_null(batch.column(c))))
-                            needs = ~layer_done
-                        else:
-                            needs = np.ones(n_rows, dtype=bool)  # columns absent → all rows need enrichment
-
-                        contents[layer.id].update(needs.tobytes())
-                        if not needs.any():
-                            continue
-
-                        writers[layer.id].write_table(pa.table({
-                            "taxon_path": pa.array([str(occ_path)] * int(needs.sum()), type=pa.string()),
-                            "row_idx":    pa.array(row_idx_arr[needs], type=pa.int64()),
-                            "latitude":   pa.array(lats[needs], type=pa.float64()),
-                            "longitude":  pa.array(lons[needs], type=pa.float64()),
-                            "timestamp":  pa.array(times[needs], type=pa.float64()),
-                            "elevation":  pa.array(elevs[needs], type=pa.float64()),
-                        }))
-                        counts[layer.id] += int(needs.sum())
-            finally:
-                con.close()
-
-    # By place, so that a batch holds all observations of a grid cell and its
-    # weather is read once. Layers that need the same rows share the sorted file.
-    done: dict[tuple, Path] = {}
     for layer in layers:
-        if not counts[layer.id]:
-            continue
-        path = index_paths[layer.id]
-        key = (contents[layer.id].digest(), layer.grid_step)
-        tmp = path.with_suffix(".tmp")
-        tmp.unlink(missing_ok=True)
-        if key in done:
-            os.link(done[key], tmp)
-        else:
-            _sort_occ_index(path, tmp, layer.grid_step)
-            done[key] = path
-        tmp.replace(path)
+        # Not written over: a stopped run leaves these as links to one file.
+        index_paths[layer.id].unlink(missing_ok=True)
+        pq.write_table(_OCC_INDEX_SCHEMA.empty_table(), index_paths[layer.id])
+
+    if occ_path.exists():
+        schema_names = set(pq.read_schema(occ_path).names)
+
+        elevation = "coalesce(elevation::DOUBLE, 'nan')" if "elevation" in schema_names else "'nan'::DOUBLE"
+
+        def missing(layer: TemporalLayer) -> str:
+            cols = per_layer_cols[layer.id]
+            if not cols or not schema_names.issuperset(cols):
+                return "true"  # columns absent → all rows need enrichment
+            return "(" + " OR ".join(f'"{c}" IS NULL' for c in cols) + ")"
+
+        bits = {layer.id: 1 << i for i, layer in enumerate(layers)}
+        needs_sql = " + ".join(f"CASE WHEN {missing(layer)} THEN {bits[layer.id]} ELSE 0 END" for layer in layers)
+        where_parts = [
+            f'"{_TIME_COL}" IS NOT NULL',
+            f'"{_LAT_COL}" IS NOT NULL',
+            f'"{_LON_COL}" IS NOT NULL',
+            '"taxon_key" IN (SELECT taxon_key FROM scope_keys)',
+        ]
+        if cutoff is not None:
+            where_parts.append(f'"{_TIME_COL}" >= {cutoff!r}')
+
+        scan = index_paths[layers[0].id].with_name("occ_index_scan.tmp")
+        con = _occ_index_duckdb_connect()
+        try:
+            con.register("scope_keys", pa.table({
+                "taxon_key": pa.array(list(_scope_taxon_keys(roots)), type=pa.string()),
+            }))
+            con.execute(f"""
+                COPY (
+                    SELECT * FROM (
+                        SELECT file_row_number AS row_idx,
+                            "{_LAT_COL}"::DOUBLE AS latitude, "{_LON_COL}"::DOUBLE AS longitude,
+                            "{_TIME_COL}"::DOUBLE AS "timestamp",
+                            {elevation} AS elevation,
+                            ({needs_sql})::BIGINT AS needs
+                        FROM read_parquet('{occ_path.as_posix()}', file_row_number=true)
+                        WHERE {" AND ".join(where_parts)}
+                    ) WHERE needs <> 0
+                ) TO '{scan.as_posix()}' (FORMAT PARQUET)
+            """)
+            combinations = con.execute(
+                f"SELECT needs, count(*) FROM read_parquet('{scan.as_posix()}') GROUP BY needs"
+            ).fetchall()
+
+            # By place, so that a batch holds all observations of a grid cell and
+            # its weather is read once. Layers that need the same rows share the
+            # sorted file.
+            done: dict[tuple, Path] = {}
+            for layer in layers:
+                wanted = {combo: n for combo, n in combinations if combo & bits[layer.id]}
+                counts[layer.id] = sum(wanted.values())
+                if not wanted:
+                    continue
+                path = index_paths[layer.id]
+                key = (frozenset(wanted), layer.grid_step)
+                tmp = path.with_suffix(".tmp")
+                tmp.unlink(missing_ok=True)
+                if key in done:
+                    os.link(done[key], tmp)
+                else:
+                    _sort_occ_index(con, scan, tmp, layer.grid_step, bits[layer.id])
+                    done[key] = path
+                tmp.replace(path)
+        finally:
+            con.close()
+            scan.unlink(missing_ok=True)
 
     elapsed = time.monotonic() - t0
     summary = "  ".join(f"{layer.id}:{counts[layer.id]}" for layer in layers)
@@ -1375,17 +1515,16 @@ def build_per_layer_occ_indices(
 #   window_values     the values
 # ---------------------------------------------------------------------------
 
-# Grid cells per compressed block, along longitude
-_BLOCK = 6
 # A window needs this share of its hours, else it has no value: a total over
 # half of the period would just look like a dry one.
 _MIN_COVERAGE = 0.95
 # A missing value counts as final when the data has moved on this far, and as
 # "not there yet" (null, tried again by the next run) before.
 _FINAL_AFTER_S = 30 * 86400
-# Temperatures inside VPD and weather codes are corrected to the observation's
-# elevation in steps of this many °C, one series per step.
-_ELEVATION_STEP = 0.5
+# Temperatures inside VPD are corrected to the observation's elevation in steps
+# of this many °C, one series per step; values in between are interpolated.
+_ELEVATION_STEP = 1.0
+_TEMPERATURE_STEPS = 20  # per °C in the weather files
 
 FileKey = tuple[str, str, int]  # variable, source, chunk_num
 
@@ -1400,6 +1539,9 @@ class Located:
     hour_accum: np.ndarray  # the hour whose accumulated value covers the time
     elevation: np.ndarray
     time: np.ndarray
+    temp_lat: np.ndarray    # cell of the temperature: only for `freezing` layers
+    temp_lon: np.ndarray    # may it be another one
+    freezing: np.ndarray    # whether snow depends on the temperature here
 
     def __len__(self) -> int:
         return len(self.row)
@@ -1426,34 +1568,98 @@ class Units:
 class FileNeed:
     variable: str
     entry: ChunkRange
-    cells: set[Cell] | None  # None: enough of them to download the whole file
+    blocks: np.ndarray  # ids of the grid blocks to read
+    model: str
 
     @property
     def key(self) -> FileKey:
         return self.variable, self.entry.source, self.entry.chunk_num
 
 
+_TEMPERATURE = "temperature_2m"
+
+
 def layer_variables(layer: TemporalLayer) -> list[str]:
-    return list(layer.sources) or [layer.id]
+    variables = list(layer.sources) or [layer.id]
+    return variables if _TEMPERATURE in variables or not layer.freezing else [*variables, _TEMPERATURE]
 
 
 def layer_indices(layer: TemporalLayer, min_date: str | None = None) -> dict[str, ChunkIndex]:
-    return {var: build_chunk_index(layer.model, var, min_date=min_date) for var in layer_variables(layer)}
+    return {
+        var: build_chunk_index(
+            layer.finer_model if layer.part == "finer" and var == _TEMPERATURE else layer.model, var, min_date=min_date,
+        ) for var in layer_variables(layer)
+    }
+
+
+def layer_parts(layer: TemporalLayer) -> list[TemporalLayer]:
+    """A layer with a finer model is done in two parts, each with its own
+    observations: those the finer model covers, and the rest from `model`. (Like
+    "ERA5-Seamless" of the Open-Meteo API, which has ERA5-Land and then ERA5.)
+
+    `freezing` layers have snow, which the finer model lacks: only their
+    temperature is from there."""
+    if not layer.finer_model:
+        return [layer]
+    finer = replace(layer, part="finer")
+    if not layer.freezing:
+        finer = replace(finer, model=layer.finer_model, grid_step=RASTER_GRIDS[layer.finer_model]["step"])
+    return [finer, replace(layer, part="rest")]
+
+
+def _grid_cells(occ_table: pa.Table, model: str, step: float, mode: str) -> tuple[np.ndarray, np.ndarray]:
+    lats, lons = (occ_table[c].to_numpy() for c in ("latitude", "longitude"))
+    ny, nx = int(round(180.0 / step)) + 1, int(round(360.0 / step))
+    lat, lon = _grid_indices_batch(lats, lons, ny, nx, mode, step)
+    if "elevation" not in occ_table.schema.names:
+        return lat, lon
+    return _terrain_cells(model, step, lats, lons, occ_table["elevation"].to_numpy(), lat, lon)
+
+
+def _in_part(times: np.ndarray, layer: TemporalLayer, height: np.ndarray) -> np.ndarray:
+    """Which observations belong to a layer's part. The finer model has data for
+    all windows on land, if the longest one fits and its last hour isn't over."""
+    indices = [
+        build_chunk_index(layer.finer_model, var)
+        for var in ([_TEMPERATURE] if layer.freezing else layer_variables(layer))
+    ]
+    first = max(index.ranges[0].start for index in indices) + max(layer.windows) * 3600
+    last = min(index.latest_end_time for index in indices)
+    covered = (height > _SEA) & (times >= first) & (times <= last)
+    return covered if layer.part == "finer" else ~covered
 
 
 def locate(occ_table: pa.Table, layer: TemporalLayer, resolution: float) -> Located:
-    lats, lons, times = (occ_table[c].to_numpy() for c in ("latitude", "longitude", "timestamp"))
-    ny, nx = int(round(180.0 / layer.grid_step)) + 1, int(round(360.0 / layer.grid_step))
-    lat, lon = _grid_indices_batch(lats, lons, ny, nx, layer.grid_mode, layer.grid_step)
-    hours = times / resolution
-    hour = np.floor(hours + 0.5).astype(np.int64)
+    """The observations on the layer's grid; of a layer's part, only its own."""
+    finer = None
+    if layer.part:
+        lat, lon = _grid_cells(occ_table, layer.finer_model, RASTER_GRIDS[layer.finer_model]["step"], layer.grid_mode)
+        height = _model_heights(layer.finer_model)[lat, lon]
+        mine = np.flatnonzero(_in_part(occ_table["timestamp"].to_numpy(), layer, height))
+        occ_table, finer = occ_table.take(pa.array(mine)).combine_chunks(), (lat[mine], lon[mine])
+    times = occ_table["timestamp"].to_numpy()
     elevation = (
         occ_table["elevation"].to_numpy() if "elevation" in occ_table.schema.names else np.full(len(times), np.nan)
     )
+    own_grid = layer.part != "finer" or layer.freezing
+    lat, lon = _grid_cells(occ_table, layer.model, layer.grid_step, layer.grid_mode) if own_grid else finer
+    temp_lat, temp_lon, freezing = lat, lon, np.zeros(len(times), dtype=bool)
+    if layer.freezing:
+        # As the API: only places that are more than 100 m off have their own
+        # temperature decide what is snow. Elsewhere the model's snow is right.
+        if finer is not None:
+            freezing = np.abs(_read_model_elevation(layer.finer_model, *finer) - elevation) > 100
+        else:
+            freezing = np.abs(_read_model_elevation(layer.model, lat, lon) - elevation) > 100
+        if layer.part == "finer":
+            temp_lat, temp_lon = finer
+    hours = times / resolution
+    hour = np.floor(hours + 0.5).astype(np.int64)
     order = np.lexsort((times, lon // _BLOCK, lat))
     return Located(
         row=occ_table["row_idx"].to_numpy(), lat=lat, lon=lon, hour=hour,
         hour_accum=np.ceil(hours).astype(np.int64), elevation=elevation, time=times,
+        temp_lat=temp_lat, temp_lon=temp_lon, freezing=freezing,
     ).take(order)
 
 
@@ -1478,56 +1684,56 @@ def _valid_hours(entry: ChunkRange, resolution: float) -> tuple[int, int]:
     return first, first + entry.time_len - 1
 
 
+def _temperature_blocks(obs: Located, units: Units) -> tuple[np.ndarray, np.ndarray]:
+    """(unit, block id) of the temperature that the units of a `freezing` layer need."""
+    need = np.flatnonzero(obs.freezing)
+    unit = np.repeat(np.arange(len(units)), units.end - units.start)[need]
+    per_unit = np.int64(100_000_000)  # more than there are block ids
+    pairs = np.unique(unit * per_unit + obs.temp_lat[need] * _BLOCK_ID + obs.temp_lon[need] // _BLOCK)
+    return pairs // per_unit, pairs % per_unit
+
+
 def plan_files(
-    indices: dict[str, ChunkIndex], batches: Iterable[tuple[Located, Units]], max_requests: float,
+    indices: dict[str, ChunkIndex], batches: Iterable[tuple[Located, Units]], freezing: bool = False,
 ) -> list[FileNeed]:
-    """Every file the units read, in time order. Files that at most
-    `max_requests` blocks need (for a year; less for shorter files) come with
-    the grid cells to request."""
-    cells, spans = [], []  # (lat, lon) and (block id, first, last) of every cell of every unit
+    """Every file the units read, in time order, and which blocks of it.
+    freezing: whether it is for a `freezing` layer."""
+    spans, temperature = [np.empty((0, 3), dtype=np.int64)], [np.empty((0, 3), dtype=np.int64)]
     for obs, units in batches:
-        unit = np.repeat(np.arange(len(units)), units.end - units.start)
-        pairs = np.unique(unit * 10_000 + obs.lon)
-        unit, lon = pairs // 10_000, pairs % 10_000
-        cells.append(np.column_stack([units.lat[unit], lon]))
-        spans.append(np.column_stack([units.lat[unit] * 10_000 + units.block[unit], units.first[unit], units.last[unit]]))
-    if not cells:
-        return []
-    cell, span = np.concatenate(cells), np.concatenate(spans)
+        spans.append(np.column_stack([units.lat * _BLOCK_ID + units.block, units.first, units.last]))
+        if freezing:
+            unit, block = _temperature_blocks(obs, units)
+            temperature.append(np.column_stack([block, units.first[unit], units.last[unit]]))
     needs = []
     for var, index in indices.items():
+        span = np.concatenate(temperature if freezing and var == _TEMPERATURE else spans)
         for entry in index.ranges:
             first, last = _valid_hours(entry, index.resolution)
             used = (span[:, 1] <= last) & (span[:, 2] >= first)
-            requests = len(np.unique(span[used, 0]))
-            if not requests:
-                continue
-            sparse = requests <= max_requests * min(1.0, (entry.file_offset + entry.time_len) / 8760)
-            needs.append(FileNeed(var, entry, {(la, lo) for la, lo in np.unique(cell[used], axis=0).tolist()} if sparse else None))
+            if used.any():
+                needs.append(FileNeed(var, entry, np.unique(span[used, 0]), index.model))
     return needs
 
 
-def fetch_file(need: FileNeed, model: str, cache_dir: str, memory: dict | None = None) -> None:
-    if need.cells is None:
-        _download_chunk(need.entry, model, need.variable, cache_dir)
-    else:
-        fetch_source_cells(need.entry, model, need.variable, need.cells, CellStore(cache_dir, memory))
+def fetch_file(need: FileNeed, cache_dir: str) -> int:
+    """Get what `need` asks for into cache_dir. Returns the bytes downloaded."""
+    return fetch_blocks(
+        cell_file_name(need.entry, need.model, need.variable),
+        f"{_BUCKET_URL}/{need.model}/{need.variable}/{_chunk_filename(need.entry)}", need.blocks, cache_dir,
+    )
 
 
 class CellUnavailableError(Exception):
-    """A grid cell couldn't be read; its observations stay null."""
+    """A block isn't there; its observations stay null."""
 
 
 class SeriesReader:
     """Continuous hourly series over all files of a layer's variables, once
     fetch_file has been through the plan."""
 
-    def __init__(
-        self, indices: dict[str, ChunkIndex], needs: Iterable[FileNeed], model: str, cache_dir: str,
-        memory: dict | None = None,
-    ) -> None:
-        self._model, self._store, self._cache_dir = model, CellStore(cache_dir, memory), cache_dir
-        self._whole = {need.key: need.cells is None for need in needs}
+    def __init__(self, indices: dict[str, ChunkIndex], cache_dir: str) -> None:
+        self._cache_dir = cache_dir
+        self._models = {var: index.model for var, index in indices.items()}
         self._files = {
             var: [(entry, *_valid_hours(entry, index.resolution)) for entry in index.ranges]
             for var, index in indices.items()
@@ -1538,11 +1744,7 @@ class SeriesReader:
         key = (var, entry.source, entry.chunk_num)
         source = self._open.get(key)
         if source is None:
-            if self._whole.get(key):
-                source = OmFileReader(str(_download_chunk(entry, self._model, var, self._cache_dir)))
-            else:
-                source = self._store.load(cell_file_name(entry, self._model, var))[1]
-            self._open[key] = source
+            source = self._open[key] = open_blocks(cell_file_name(entry, self._models[var], var), self._cache_dir)
         return source
 
     def read(self, var: str, lat: int, lons: np.ndarray, first: int, last: int) -> np.ndarray:
@@ -1552,18 +1754,15 @@ class SeriesReader:
             a, b = max(first, file_first), min(last, file_last)
             if a > b:
                 continue
-            source = self._source(var, entry)
+            file, blocks = self._source(var, entry)
             steps = slice(a - file_first + entry.file_offset, b - file_first + entry.file_offset + 1)
-            to = slice(a - first, b - first + 1)
-            if isinstance(source, dict):
-                for i, lon in enumerate(lons.tolist()):
-                    series = source.get((lat, lon))
-                    if series is None:
-                        raise CellUnavailableError(f"{var} {entry.source}_{entry.chunk_num} cell {lat},{lon}")
-                    out[i, to] = series[steps]
-            else:
-                base = int(lons[0])
-                out[:, to] = np.asarray(source[lat, base:int(lons[-1]) + 1, steps]).reshape(-1, b - a + 1)[lons - base]
+            base = int(lons[0])
+            wanted = lat * _BLOCK_ID + base // _BLOCK
+            at = int(np.searchsorted(blocks, wanted))
+            if at == len(blocks) or blocks[at] != wanted:
+                raise CellUnavailableError(f"{var} {entry.source}_{entry.chunk_num} block {lat},{base // _BLOCK}")
+            values = np.asarray(file[lat, base:int(lons[-1]) + 1, steps]).reshape(-1, b - a + 1)
+            out[:, a - first:b - first + 1] = values[lons - base]
         return out
 
 
@@ -1571,7 +1770,8 @@ def _elevation_offsets(layer: TemporalLayer, obs: Located) -> np.ndarray:
     """°C to add to the grid's temperature for each observation; 0 where unknown."""
     if not np.isfinite(obs.elevation).any():
         return np.zeros(len(obs))
-    offset = (_read_model_elevation(layer.model, obs.lat, obs.lon) - obs.elevation) * _LAPSE_RATE
+    model = layer.finer_model if layer.part == "finer" else layer.model
+    offset = (_read_model_elevation(model, obs.temp_lat, obs.temp_lon) - obs.elevation) * _LAPSE_RATE
     return np.where(np.isfinite(offset), offset, 0.0)
 
 
@@ -1586,7 +1786,7 @@ def _means(series: np.ndarray, at: np.ndarray, steps: dict[int, int], total: boo
 
 
 def _cell_values(
-    layer: TemporalLayer, series: dict[str, np.ndarray], at: np.ndarray, at_accum: np.ndarray,
+    layer: TemporalLayer, series: dict[str, Any], at: np.ndarray, at_accum: np.ndarray,
     offset: np.ndarray, steps: dict[int, int], resolution: float,
 ) -> np.ndarray:
     """Values of one grid cell's observations. at: their positions in the series."""
@@ -1598,49 +1798,124 @@ def _cell_values(
         u, v = (_means(np.where(gap, np.nan, x), at, steps) for x in (u, v))
         return np.degrees(np.arctan2(-u, -v)) % 360.0
 
-    if not layer.sources:
+    if layer.id == "vapor_pressure_deficit":
+        # Not linear in temperature: one series per elevation step, and between two of them a line
+        low = np.floor(offset / _ELEVATION_STEP)
+        share = (offset / _ELEVATION_STEP - low)[:, None]
+        out = np.zeros((len(at), len(steps)))
+        for step in np.unique(np.concatenate([low, low[share[:, 0] > 0] + 1])):
+            weight = np.where(low[:, None] == step, 1 - share, np.where(low[:, None] + 1 == step, share, 0))
+            which = np.flatnonzero(weight[:, 0])
+            add, (part, now, _) = step * _ELEVATION_STEP, _around(series, at[which], at_accum[which], steps)
+            out[which] += weight[which] * _means(vpd_kpa(part[_TEMPERATURE] + add, part["dew_point_2m"] + add), now, steps)
+        return out
+
+    if not layer.freezing:
         accumulated = layer.accumulated
         out = _means(series[layer.id], at_accum if accumulated else at, steps, total=layer.agg == "sum")
         return out + offset[:, None] if layer.id in ELEVATION_CORRECTABLE_VARS else out
 
-    # Not linear in temperature, so one series per elevation step
+    if layer.id == "weather_code_simple" and _TEMPERATURE not in series:
+        return series["codes"].modes(at, at_accum, steps)
+    if _TEMPERATURE not in series:
+        return _means(series["snowfall_water_equivalent"], at_accum, steps, total=True)
     out = np.full((len(at), len(steps)), np.nan)
-    offset = np.round(offset / _ELEVATION_STEP) * _ELEVATION_STEP
-    reach = max(steps.values())
+    # Only the side of 0 °C counts, so every offset between two steps of the file's
+    # temperatures gives the same as the middle.
+    offset = (0.5 - np.ceil(-offset * _TEMPERATURE_STEPS)) / _TEMPERATURE_STEPS
     for step in np.unique(offset):
         which = np.flatnonzero(offset == step)
-        lo = max(0, int(at[which].min()) - reach + 1)
-        hi = int(max(at[which].max(), at_accum[which].max())) + 1
-        part = {var: s[lo:hi] for var, s in series.items()}
-        now, now_accum = at[which] - lo, at_accum[which] - lo
-        temperature = part["temperature_2m"] + step
-        if layer.id == "vapor_pressure_deficit":
-            out[which] = _means(vpd_kpa(temperature, part["dew_point_2m"] + step), now, steps)
+        if layer.id == "weather_code_simple":
+            out[which] = series["codes"].modes(at[which], at_accum[which], steps, series[_TEMPERATURE], -step)
             continue
-        cloud, precip, snow = (part[v] for v in ("cloud_cover", "precipitation", "snowfall_water_equivalent"))
-        codes = weather_code_array(cloud, precip, snow, resolution, temp=temperature)
+        part, _, now_accum = _around(series, at[which], at_accum[which], steps)
+        temperature = part[_TEMPERATURE] + step
+        cut = np.where(np.isnan(temperature), np.nan, np.where(temperature < 0, part["snowfall_water_equivalent"], 0))
+        out[which] = _means(cut, now_accum, steps, total=True)
+    return out
+
+
+def _around(
+    series: dict[str, np.ndarray], at: np.ndarray, at_accum: np.ndarray, steps: dict[int, int],
+) -> tuple[dict[str, np.ndarray], np.ndarray, np.ndarray]:
+    """The part of the series these observations use, and their positions in it."""
+    lo = max(0, int(at.min()) - max(steps.values()) + 1)
+    hi = int(max(at.max(), at_accum.max())) + 1
+    return {var: s[lo:hi] for var, s in series.items()}, at - lo, at_accum - lo
+
+
+class _HourlyCodes:
+    """Weather codes of one grid cell. Observations at many heights share it, and
+    differ only in the hours whose code depends on the side of 0 °C."""
+
+    def __init__(self, series: dict[str, np.ndarray], resolution: float) -> None:
+        self._weather = [series[v] for v in ("cloud_cover", "precipitation", "snowfall_water_equivalent")]
+        self._resolution = resolution
+
+    def _codes(self, temperature: np.ndarray | float | None) -> np.ndarray:
+        return weather_code_array(*self._weather, self._resolution, temp=temperature)
+
+    @functools.cached_property
+    def _as_is(self) -> np.ndarray:
+        return _code_counts(self._codes(None))
+
+    @functools.cached_property
+    def _by_side(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Counts if it were always warm, the hours that have another code when it
+        is cold, and their codes when warm and when cold."""
+        warm, cold = self._codes(1.0), self._codes(-1.0)
+        hours = np.flatnonzero((warm != cold) & np.isfinite(warm))
+        return _code_counts(warm), hours, warm[hours], cold[hours]
+
+    def modes(
+        self, at: np.ndarray, at_accum: np.ndarray, steps: dict[int, int],
+        temperature: np.ndarray | None = None, freezing: float = 0.0,
+    ) -> np.ndarray:
+        """freezing: the grid's temperature at which it is 0 °C at the observations."""
         # In the last hour, use the accumulated values that cover the time.
-        latest = weather_code_array(cloud[now], precip[now_accum], snow[now_accum], resolution, temp=temperature[now])
-        out[which] = _modes(codes, now, latest, steps)
+        cloud, precip, snow = self._weather
+        latest = weather_code_array(
+            cloud[at], precip[at_accum], snow[at_accum], self._resolution,
+            temp=None if temperature is None else temperature[at] - freezing,
+        )
+        if temperature is None:
+            return _modes(self._as_is, at, latest, steps)
+        since = max(0, int(at.min()) - max(steps.values()) + 1)
+        if np.isnan(temperature[since:int(at.max()) + 1]).any():
+            return _modes(_code_counts(self._codes(temperature - freezing)), at, latest, steps)
+        counts, hours, warm, cold = self._by_side
+        a, b = np.searchsorted(hours, [since, int(at.max())])
+        cold_now = a + np.flatnonzero(temperature[hours[a:b]] < freezing)
+        return _modes(counts, at, latest, steps, (hours[cold_now], warm[cold_now], cold[cold_now]))
+
+
+_CODES = np.array([0, 1, 2, 3, 51, 53, 55, 61, 63, 65, 71, 73, 75])
+
+
+def _code_counts(codes: np.ndarray) -> np.ndarray:
+    """(hours + 1, codes): how often each code comes before an hour."""
+    out = np.zeros((len(codes) + 1, len(_CODES)), dtype=np.int32)
+    np.cumsum(codes[:, None] == _CODES, axis=0, out=out[1:])
     return out
 
 
-def _modes(codes: np.ndarray, at: np.ndarray, latest: np.ndarray, steps: dict[int, int]) -> np.ndarray:
+def _modes(
+    counts: np.ndarray, at: np.ndarray, latest: np.ndarray, steps: dict[int, int],
+    changes: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
+) -> np.ndarray:
     """Most frequent code per window (the lowest of equals), with `latest` in
-    place of the last hour's."""
-    known = np.unique(np.concatenate([codes[np.isfinite(codes)], latest[np.isfinite(latest)]]))
-    out = np.full((len(at), len(steps)), np.nan)
-    if not len(known):
-        return out
-    counts = np.empty((len(steps), len(at), len(known)), dtype=np.int32)
-    for k, code in enumerate(known):
-        upto = np.concatenate([[0], np.cumsum(codes == code, dtype=np.int32)])
-        for w, length in enumerate(steps.values()):
-            counts[w, :, k] = upto[at] - upto[np.maximum(at - length + 1, 0)] + (latest == code)
-    for w, length in enumerate(steps.values()):
-        enough = counts[w].sum(axis=1) >= length * _MIN_COVERAGE
-        out[enough, w] = known[counts[w].argmax(axis=1)][enough]
-    return out
+    place of the last hour's. counts: from _code_counts. changes: hours that have
+    another code than was counted, the counted one and the right one."""
+    length = np.array(list(steps.values()))[:, None]
+    first = np.maximum(at - length + 1, 0)
+    n = counts[at] - counts[first]  # (windows, observations, codes)
+    if changes is not None:
+        hours, counted, right = changes
+        moved = np.zeros((len(hours) + 1, len(_CODES)), dtype=np.int32)
+        np.cumsum((right[:, None] == _CODES).astype(np.int32) - (counted[:, None] == _CODES), axis=0, out=moved[1:])
+        n += moved[np.searchsorted(hours, at)] - moved[np.searchsorted(hours, first)]
+    n += latest[:, None] == _CODES
+    return np.where(n.sum(axis=2) >= length * _MIN_COVERAGE, _CODES[n.argmax(axis=2)], np.nan).T
 
 
 def window_values(
@@ -1653,22 +1928,43 @@ def window_values(
     done = np.zeros(len(obs), dtype=bool)
     offsets = _elevation_offsets(layer, obs)
     unread, error = 0, None
+    variables = [var for var in layer_variables(layer) if not (layer.freezing and var == _TEMPERATURE)]
     for start, end, lat, first, last in zip(*(getattr(units, f).tolist() for f in ("start", "end", "lat", "first", "last"))):
+
+        def compute(which: np.ndarray, series: dict[str, Any]) -> None:
+            values[which] = _cell_values(
+                layer, series, obs.hour[which] - first, obs.hour_accum[which] - first, offsets[which], steps, resolution,
+            )
+
         lons, cell = np.unique(obs.lon[start:end], return_inverse=True)
         try:
-            series = {var: reader.read(var, lat, lons, first, last) for var in layer_variables(layer)}
+            series = {var: reader.read(var, lat, lons, first, last) for var in variables}
+            freezing = start + np.flatnonzero(obs.freezing[start:end])
+            temp_cell = obs.temp_lat[freezing] * _MAX_CELLS + obs.temp_lon[freezing]
+            temperature: dict[int, np.ndarray] = {}
+            temp_block = obs.temp_lat[freezing] * _BLOCK_ID + obs.temp_lon[freezing] // _BLOCK
+            for block in np.unique(temp_block).tolist():
+                cells = np.unique(temp_cell[temp_block == block])
+                read = reader.read(_TEMPERATURE, block // _BLOCK_ID, cells % _MAX_CELLS, first, last)
+                temperature.update(zip(cells.tolist(), read))
         except CellUnavailableError as exc:
             unread, error = unread + end - start, exc
             continue
         done[start:end] = True
         for i in range(len(lons)):
-            which = start + np.flatnonzero(cell == i)
-            values[which] = _cell_values(
-                layer, {var: s[i] for var, s in series.items()},
-                obs.hour[which] - first, obs.hour_accum[which] - first, offsets[which], steps, resolution,
-            )
+            here = {var: s[i] for var, s in series.items()}
+            if layer.id == "weather_code_simple":
+                here["codes"] = _HourlyCodes(here, resolution)
+            which = start + np.flatnonzero((cell == i) & ~obs.freezing[start:end])
+            if len(which):
+                compute(which, here)
+            mine = cell[freezing - start] == i
+            for k in np.unique(temp_cell[mine]).tolist():
+                compute(freezing[mine & (temp_cell == k)], here | {_TEMPERATURE: temperature[k]})
     if unread:
         print(f"[cells] {layer.id}: {unread} observations left for the next run, e.g. {error}")
+    if layer.id in ZERO_AT_SEA_VARS:
+        values[done & (_model_heights(layer.model)[obs.lat, obs.lon] <= _SEA)] = 0.0
     # Recent hours that have no data yet also make the longer windows premature.
     recent = obs.time > latest_end - _FINAL_AFTER_S
     waiting = recent & np.isnan(values[:, int(np.argmin(list(steps.values())))])
@@ -1686,12 +1982,12 @@ def window_values(
 _worker: dict[str, Any] = {}
 
 
-def start_worker(layer: TemporalLayer, indices: dict[str, ChunkIndex], needs: list[FileNeed], cache_dir: str) -> None:
+def start_worker(layer: TemporalLayer, indices: dict[str, ChunkIndex], cache_dir: str) -> None:
     index = indices[layer_variables(layer)[0]]
     _worker.update(
         layer=layer, resolution=index.resolution, latest_end=index.latest_end_time,
         steps=window_steps(index.resolution, tuple(layer.windows)),
-        reader=SeriesReader(indices, needs, layer.model, cache_dir),
+        reader=SeriesReader(indices, cache_dir),
     )
 
 
@@ -1716,7 +2012,7 @@ def run_worker(obs: Located) -> dict[str, list[tuple[np.ndarray, np.ndarray]]]:
 # value: computed, but there is no weather data.
 # ---------------------------------------------------------------------------
 
-_ROW_COL = "row_idx"
+ROW_COL = "row_idx"
 _UPDATES_SOURCE = "source"  # fingerprint of the file the updates are for
 _UPDATE_BATCH_ROWS = 100_000
 
@@ -1742,30 +2038,42 @@ def _file_fingerprint(occ_path: Path) -> str:
         return hashlib.sha256(f.read(size)).hexdigest()
 
 
+def _row_key(ids: np.ndarray) -> bytes:
+    return np.asarray(ids, dtype=np.int64).tobytes()
+
+
 def stage_updates(updates: Updates) -> None:
     """Save one batch of updates, to be applied after the ones already saved."""
     for name, columns in updates.items():
-        pairs = [ids for pairs in columns.values() for ids, _ in pairs]
-        if not pairs:
+        # The windows of a layer nearly always have the same rows, and finding
+        # the place of millions of rows is slow, so do that once per set of rows.
+        sets = {_row_key(ids): ids for pairs in columns.values() for ids, _ in pairs}
+        if not sets:
             continue
-        rows = np.unique(np.concatenate(pairs)).astype(np.int64)
-        table = {_ROW_COL: pa.array(rows)}
+        rows, places = np.unique(np.concatenate(list(sets.values())).astype(np.int64), return_inverse=True)
+        ends = np.cumsum([len(ids) for ids in sets.values()])
+        places_of = dict(zip(sets, np.split(places, ends[:-1])))
+        table = {ROW_COL: pa.array(rows)}
         for column, pairs in columns.items():
             values, computed = np.zeros(len(rows), dtype=np.float32), np.zeros(len(rows), dtype=bool)
             for ids, vals in pairs:
-                at = np.searchsorted(rows, ids)
+                at = places_of[_row_key(ids)]
                 values[at], computed[at] = vals, True
             table[column] = pa.array(values, mask=~computed, from_pandas=False)
 
-        occ_path = Path(name)
-        staging = _updates_dir(occ_path)
-        staging.mkdir(exist_ok=True)
-        if not (staging / _UPDATES_SOURCE).exists():
-            (staging / _UPDATES_SOURCE).write_text(_file_fingerprint(occ_path))
-        dest = staging / f"{len(list(staging.glob('*.parquet'))):05d}.parquet"
-        tmp = dest.with_suffix(".tmp")
-        pq.write_table(pa.table(table), tmp, compression="zstd", row_group_size=_UPDATE_BATCH_ROWS)
-        tmp.replace(dest)
+        stage_table(Path(name), _updates_dir(Path(name)), pa.table(table))
+
+
+def stage_table(occ_path: Path, staging: Path, table: pa.Table) -> None:
+    """Save a table of new values for occ_path in the folder `staging`: ROW_COL,
+    ascending, and a column per variable, null where a row keeps what it has."""
+    staging.mkdir(parents=True, exist_ok=True)
+    if not (staging / _UPDATES_SOURCE).exists():
+        (staging / _UPDATES_SOURCE).write_text(_file_fingerprint(occ_path))
+    dest = staging / f"{len(list(staging.glob('*.parquet'))):05d}.parquet"
+    tmp = dest.with_suffix(".tmp")
+    pq.write_table(table, tmp, compression="zstd", row_group_size=_UPDATE_BATCH_ROWS)
+    tmp.replace(dest)
 
 
 class _StagedBatch:
@@ -1773,7 +2081,7 @@ class _StagedBatch:
 
     def __init__(self, path: Path) -> None:
         self._file = pq.ParquetFile(path)
-        self.columns = [c for c in self._file.schema_arrow.names if c != _ROW_COL]
+        self.columns = {f.name: f.type for f in self._file.schema_arrow if f.name != ROW_COL}
         self._batches = self._file.iter_batches(batch_size=_UPDATE_BATCH_ROWS)
         self._next = next(self._batches, None)
 
@@ -1781,7 +2089,7 @@ class _StagedBatch:
         """The rows not returned yet that are below position `end`."""
         while self._next is not None:
             batch = self._next
-            n = int(np.searchsorted(batch[_ROW_COL].to_numpy(), end))
+            n = int(np.searchsorted(batch[ROW_COL].to_numpy(), end))
             if n:
                 yield batch.slice(0, n)
             if n < batch.num_rows:
@@ -1793,54 +2101,62 @@ class _StagedBatch:
         self._file.close()
 
 
-def _patch_table(table: pa.Table, start: int, columns: list[str], updates: list[pa.RecordBatch]) -> pa.Table:
+def _patch_table(table: pa.Table, start: int, columns: dict[str, pa.DataType], updates: list[pa.RecordBatch]) -> pa.Table:
     """`table`, whose first row is at position `start`, with the updates applied
     in order. Every one of `columns` is in the result, null where unknown, in the
-    4-byte precision of the weather data."""
-    for column in columns:
+    given type (4-byte for weather data)."""
+    # Neighbours with the same columns are put in at once: enrich_tree has dozens
+    # of batches with rows in every row group, times a hundred columns.
+    merged: list[pa.Table] = []
+    for _, same in itertools.groupby(updates, key=lambda u: u.schema):
+        merged.append(pa.Table.from_batches(list(same)).combine_chunks())
+    for column, type_ in columns.items():
+        dtype = type_.to_pandas_dtype()
         at = table.schema.get_field_index(column)
         if at >= 0:
             current = table.column(at)
-            values = np.array(current.to_numpy(), dtype=np.float32)
+            values = np.array(current.to_numpy(), dtype=dtype)
             known = np.array(current.is_valid().to_numpy())
         else:
-            values, known = np.zeros(len(table), dtype=np.float32), np.zeros(len(table), dtype=bool)
-        for update in updates:
-            if column not in update.schema.names:
+            values, known = np.zeros(len(table), dtype=dtype), np.zeros(len(table), dtype=bool)
+        for update in merged:
+            if column not in update.schema.names or not len(update):
                 continue
-            new = update[column]
+            new = update[column].chunk(0)
             computed = new.is_valid().to_numpy(zero_copy_only=False)
-            rows = update[_ROW_COL].to_numpy()[computed] - start
+            rows = update[ROW_COL].to_numpy()[computed] - start
             values[rows], known[rows] = new.to_numpy(zero_copy_only=False)[computed], True
         result = pa.array(values, mask=~known, from_pandas=False)
         table = table.set_column(at, column, result) if at >= 0 else table.append_column(column, result)
     return table
 
 
-def apply_staged_updates(occ_path: Path) -> None:
-    """Rewrite occ_path with all staged updates, then delete them. Streams one
-    row group at a time: the file is far larger than memory."""
-    staging = _updates_dir(occ_path)
-    if not staging.exists():
-        return
+def apply_staged_updates(occ_path: Path, staging: Path | None = None, drop: Iterable[str] = ()) -> None:
+    """Rewrite occ_path with all staged updates (by default those of the weather)
+    and without the columns `drop`, then delete the updates. Streams one row group
+    at a time: the file is far larger than memory."""
+    staging = staging or _updates_dir(occ_path)
+    drop = list(drop)
     source, paths = staging / _UPDATES_SOURCE, sorted(staging.glob("*.parquet"))
-    if not (paths and source.exists() and occ_path.exists() and source.read_text() == _file_fingerprint(occ_path)):
-        if paths:
-            print(f"[updates] dropping {len(paths)} staged batches: {occ_path.name} is not the file they were made for")
-        shutil.rmtree(staging)
+    if paths and not (source.exists() and occ_path.exists() and source.read_text() == _file_fingerprint(occ_path)):
+        print(f"[updates] dropping {len(paths)} staged batches: {occ_path.name} is not the file they were made for")
+        paths = []
+    if not paths and not drop:
+        shutil.rmtree(staging, ignore_errors=True)
         return
 
     t0 = time.monotonic()
     print(f"[updates] applying {len(paths)} staged batches to {occ_path.name}")
     batches = [_StagedBatch(p) for p in paths]
-    columns = list(dict.fromkeys(c for b in batches for c in b.columns))
+    columns = {name: type_ for b in batches for name, type_ in b.columns.items()}
     source_file = pq.ParquetFile(occ_path)
+    kept = [c for c in source_file.schema_arrow.names if c not in drop]
     n_groups = source_file.metadata.num_row_groups
     starts = np.r_[0, np.cumsum([source_file.metadata.row_group(i).num_rows for i in range(n_groups)])].tolist()
 
     def patched(group: int) -> pa.Table:
         updates = [rows for b in batches for rows in b.rows_before(starts[group + 1])]
-        return _patch_table(source_file.read_row_group(group), starts[group], columns, updates)
+        return _patch_table(source_file.read_row_group(group, columns=kept), starts[group], columns, updates)
 
     tmp = occ_path.with_name(f".{occ_path.name}.updates.tmp")
     writer = None
@@ -1867,7 +2183,7 @@ def apply_staged_updates(occ_path: Path) -> None:
         for batch in batches:
             batch.close()
         tmp.unlink(missing_ok=True)
-    shutil.rmtree(staging)
+    shutil.rmtree(staging, ignore_errors=True)
     print(f"[updates] done ({time.monotonic() - t0:.0f}s)")
 
 
@@ -1928,8 +2244,6 @@ def derive_vpd(
 # Raster builder helpers
 # ---------------------------------------------------------------------------
 
-
-_WGS84 = _CRS.from_epsg(4326)
 
 # Per-model grid metadata. GFS ny/nx are determined at runtime from the .om shape
 # because its bounds don't align to exact integer steps.
@@ -2075,9 +2389,6 @@ def accumulate_vpd_raster_gfs(
 
     Returns (vpd_sum reprojected to dst_model: float64 (ny, nx), n_steps: int).
     """
-    gfs_grid = RASTER_GRIDS["ncep_gfs013"]
-    dst_grid = RASTER_GRIDS[dst_model]
-
     def value(t: np.ndarray, rh: np.ndarray) -> np.ndarray:
         td = _rh_to_dew_point(t, rh)
         return td if dew_point else vpd_kpa(t, td)
@@ -2087,10 +2398,7 @@ def accumulate_vpd_raster_gfs(
     )
 
     reprojected = reproject_to_grid(
-        total_sum_gfs.astype(np.float32),
-        gfs_grid["lat_min"], gfs_grid["lat_max"], gfs_grid["lon_min"], gfs_grid["lon_max"],
-        dst_grid["ny"], dst_grid["nx"],
-        dst_grid["lat_min"], dst_grid["lat_max"], dst_grid["lon_min"], dst_grid["lon_max"],
+        total_sum_gfs.astype(np.float32), RASTER_GRIDS["ncep_gfs013"], RASTER_GRIDS[dst_model],
     )
     return reprojected.astype(np.float64), n_steps
 
@@ -2136,50 +2444,65 @@ def accumulate_raster_mode(
     return {c: np.flipud(a) for c, a in counts.items()} if grid["flipud"] else counts
 
 
-def reproject_to_grid(
-    src: np.ndarray,
-    src_lat_min: float,
-    src_lat_max: float,
-    src_lon_min: float,
-    src_lon_max: float,
-    dst_ny: int,
-    dst_nx: int,
-    dst_lat_min: float,
-    dst_lat_max: float,
-    dst_lon_min: float,
-    dst_lon_max: float,
-    resampling: str = "bilinear",
+def reproject_to_grid(src: np.ndarray, src_grid: dict, dst_grid: dict, resampling: str = "bilinear") -> np.ndarray:
+    """src, a map of the whole world from south to north, on another such grid.
+
+    Values are at the coordinates of the grids, not beside them. Longitudes go
+    round, so there is no edge at 180°, and beyond the first and last latitude
+    of src its nearest row counts. resampling: "bilinear", or "nearest" for
+    counts."""
+    src = np.asarray(src, dtype=np.float32)
+    src_ny, src_nx = src.shape
+    ny, nx = dst_grid["ny"], dst_grid["nx"]
+    lats = np.linspace(dst_grid["lat_min"], dst_grid["lat_max"], ny)
+    y = ((lats - src_grid["lat_min"]) / (src_grid["lat_max"] - src_grid["lat_min"]) * (src_ny - 1)).clip(0, src_ny - 1)
+    x = (dst_grid["lon_min"] - src_grid["lon_min"] + np.arange(nx) * 360 / nx) / 360 * src_nx
+    if resampling == "nearest":
+        return src[np.ix_(np.floor(y + 0.5).astype(int), np.floor(x + 0.5).astype(int) % src_nx)]
+    south, west = np.floor(y).astype(int).clip(max=src_ny - 2), np.floor(x).astype(int)
+    to_north, to_east = (y - south)[:, None].astype(np.float32), (x - west).astype(np.float32)
+    rows = src[south] * (1 - to_north) + src[south + 1] * to_north
+    return rows[:, west % src_nx] * (1 - to_east) + rows[:, (west + 1) % src_nx] * to_east
+
+
+@functools.cache
+def _nearest_cells(fine: str, coarse: str) -> tuple[np.ndarray, np.ndarray]:
+    """The row and the column of the coarse grid nearest to each row and column of the fine one."""
+    a, b = RASTER_GRIDS[fine], RASTER_GRIDS[coarse]
+    rows = np.floor(np.arange(a["ny"]) * a["step"] / b["step"] + 0.5).astype(int).clip(max=b["ny"] - 1)
+    return rows, np.floor(np.arange(a["nx"]) * a["step"] / b["step"] + 0.5).astype(int) % b["nx"]
+
+
+def sea_from_coarse(
+    fine_total: np.ndarray, coarse_total: np.ndarray, fine: str, coarse: str, hours: int, lapse: bool,
 ) -> np.ndarray:
-    """Reproject src (lat-ascending float array) onto a new WGS84 grid.
+    """fine_total with the coarse model's sums where the fine one is all sea.
+    lapse: temperatures, which are brought from the height of the coarse cell to
+    sea level, so that the fine model's heights hold for the whole map."""
+    rows, cols = _nearest_cells(fine, coarse)
+    there = coarse_total[np.ix_(rows, cols)]
+    if lapse:
+        height = _model_heights(coarse)[np.ix_(rows, cols)]
+        there = there + hours * _LAPSE_RATE * np.where(height <= _SEA, 0.0, height)
+    return np.where(_model_heights(fine) <= _SEA, there, fine_total)
 
-    Both grids must be in geographic coordinates (degrees).  src must already
-    be lat-ascending (flipud applied before calling).
 
-    resampling: "bilinear" (default, for continuous data), "average"
-        (for count/integer data going fine→coarse), or "nearest"
-        (for same-resolution grids or classified/discrete data — no interpolation).
-    """
-    if resampling == "average":
-        _resamp = _Resampling.average
-    elif resampling == "nearest":
-        _resamp = _Resampling.nearest
-    else:
-        _resamp = _Resampling.bilinear
-    src_f = np.asarray(src, dtype=np.float32)
-    src_ny, src_nx = src_f.shape
+def zero_at_sea(var_id: str, model: str, totals: list[np.ndarray]) -> list[np.ndarray]:
+    """Maps on the grid of `model`; those of ZERO_AT_SEA_VARS with 0 at sea."""
+    if var_id not in ZERO_AT_SEA_VARS:
+        return totals
+    return [np.where(_model_heights(model) <= _SEA, 0.0, total) for total in totals]
 
-    src_transform = _from_bounds(src_lon_min, src_lat_min, src_lon_max, src_lat_max, src_nx, src_ny)
-    dst_transform = _from_bounds(dst_lon_min, dst_lat_min, dst_lon_max, dst_lat_max, dst_nx, dst_ny)
 
-    dst = np.empty((dst_ny, dst_nx), dtype=np.float32)
-    _reproject(
-        source=src_f, destination=dst,
-        src_transform=src_transform, src_crs=_WGS84,
-        dst_transform=dst_transform, dst_crs=_WGS84,
-        resampling=_resamp,
-        src_nodata=np.nan, dst_nodata=np.nan,
-    )
-    return dst
+@functools.cache
+def lapse_from_gfs(model: str) -> np.ndarray:
+    """°C to add to GFS temperatures on the grid of `model` for its heights."""
+    def heights(name: str) -> np.ndarray:
+        found = _model_heights(name)
+        return np.where(found <= _SEA, 0.0, found)
+
+    gfs = reproject_to_grid(heights("ncep_gfs013"), RASTER_GRIDS["ncep_gfs013"], RASTER_GRIDS[model])
+    return (gfs - heights(model)) * _LAPSE_RATE
 
 
 def compute_raster_final(
@@ -2248,12 +2571,16 @@ def compute_raster_final(
         result = combined / n_total
         if var_id == "cloud_cover":
             result = np.clip(result, 0.0, 100.0)
-        elif var_id in ("soil_moisture_0_to_7cm", "shortwave_radiation"):
+        elif var_id in ("soil_moisture_0_to_7cm", "shortwave_radiation", "snow_depth"):
             result = np.maximum(result, 0.0)
         return result.astype(np.float32)
     if var_id in ("precipitation", "snowfall_water_equivalent"):
         combined = np.maximum(combined, 0.0)
     return combined.astype(np.float32)
+
+
+# The sums aren't written as often as the maps, so they have their own meta.
+_SUMS_META = "__meta__"
 
 
 def load_raster_state(
@@ -2262,7 +2589,7 @@ def load_raster_state(
     window_label: str,
     suffix: str = "",
 ) -> tuple[dict[str, np.ndarray] | None, dict | None]:
-    """Load existing sums and meta for a var+window combination.
+    """Load existing sums and their meta for a var+window combination.
 
     Returns (sums, meta) or (None, None) if either file is missing.
     """
@@ -2274,6 +2601,8 @@ def load_raster_state(
     with open(meta_path) as fh:
         meta = json.load(fh)
     raw = dict(np.load(sums_path))
+    if (saved := raw.pop(_SUMS_META, None)) is not None:
+        meta = json.loads(str(saved))
     sums: dict = {}
     for k, v in raw.items():
         try:
@@ -2332,8 +2661,10 @@ def save_raster_state(
     sums: dict[str, np.ndarray],
     meta: dict,
     suffix: str = "",
+    with_sums: bool = True,
 ) -> None:
     """Write final .npy, .meta.json, and .sums.npz for a var+window combination.
+    Without with_sums the old .sums.npz stays, for the next build to go on from.
 
     The old sums go first and the new ones come last: if this is cut off, there
     are none, and the next build starts the window over instead of going on from
@@ -2346,7 +2677,8 @@ def save_raster_state(
 
     final = compute_raster_final(var_id, agg, sums, meta["n_era5"], meta["n_gfs"])
     _check_raster_bounds(final, var_id, window_label, suffix, meta)
-    sums_path.unlink(missing_ok=True)
+    if with_sums:
+        sums_path.unlink(missing_ok=True)
     np.save(npy_path, final)
     meta_out = dict(meta)
     if agg != "mode":
@@ -2354,7 +2686,9 @@ def save_raster_state(
         meta_out["render_max"] = float(np.nanmax(final)) if np.any(np.isfinite(final)) else 1.0
     with open(meta_path, "w") as fh:
         json.dump(meta_out, fh, indent=2)
+    if not with_sums:
+        return
     tmp = Path(str(base) + ".tmp.sums.npz")
-    np.savez(tmp, **{str(k): v for k, v in sums.items()})
+    np.savez(tmp, **{str(k): v for k, v in sums.items()}, **{_SUMS_META: np.array(json.dumps(meta_out))})
     tmp.replace(sums_path)
 

@@ -34,6 +34,8 @@ _BASE_ROW = {
     "dp": "",
     "vitality": "",
     "rcs": "",
+    "lifeStage": "adult",
+    "sex": "",
     "taxon_key": "2923970",
 }
 

@@ -124,7 +124,7 @@ class GlobalConfig:
     # Temporal enrichment
     # ERA5 starts 1940-01-01. Observations soon after it get no value for the
     # windows that would reach back further (see util.temporal._MIN_COVERAGE).
-    temporal_min_date: str = "1940-04-01"
+    temporal_min_date: str = "1940-01-01"
     temporal_worklist_batch_rows: int = 100_000
     temporal_cache_dir: str = "data/cache/temporal"
     temporal_overwrite_all: bool = False

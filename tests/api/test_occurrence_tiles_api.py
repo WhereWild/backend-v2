@@ -103,7 +103,7 @@ def test_summary_passes_filters_through():
     result = {"count": 3, "min_timestamp": 1, "max_timestamp": 2, "phenology_counts": {"flowers": 3}}
     with patch("util.occurrence_tiles.summarize", return_value=result) as summarize:
         r = client.get("/species/20/occurrences/summary?start_ts=5")
-    assert r.json() == result
+    assert r.json() == {**result, "annotation_counts": {}}
     assert summarize.call_args[0][1].start_ts == 5
 
 

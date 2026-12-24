@@ -42,12 +42,16 @@ from multiprocessing import get_context
 from pathlib import Path
 
 import duckdb
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
 
 from config.config import load_config
 from util.isolation import run_isolated
-from util.memory import DUCKDB_MEMORY_LIMIT
+from util.memory import DUCKDB_MEMORY_LIMIT, give_back_memory
 from util.rankings import (
     POSITION_FILE,
+    RANKING_OPTIONS_FILE,
     RANKINGS_FILE,
     RankingsSink,
     compute_relative_ranks,
@@ -63,6 +67,7 @@ from util.stats import (
     ORDINAL_STATS_FILE,
     TREE_ROOT,
     StatsSink,
+    child_paths_of,
     compute_taxon_stats,
     delete_acc,
     preload_stats_occurrence_cache,
@@ -72,7 +77,7 @@ from util.tiles import load_layers
 
 CONFIG = load_config("global")
 
-# Each worker needs roughly 2 GB, more near the root.
+# Each worker needs roughly 2 GB, more for the species with the most observations.
 STATS_WORKERS = int(os.environ.get("WW_STATS_WORKERS") or min(8, max(1, (os.cpu_count() or 2) // 2)))
 _STATS_CHUNK_TAXA = 400
 LOG_INTERVAL_S = 10.0
@@ -207,39 +212,117 @@ def _finalize_rankings(staging_dir: Path) -> None:
         position) — scoped ranking browse/search, pruned straight to the
         matching row group(s) and already in position order, so pagination
         never needs a live sort even for a near-root context.
-    Same DuckDB-out-of-core-ORDER-BY pattern as _finalize_stats, just two
-    passes (one per output sort order) over the same staged chunks instead
-    of one.
+    Two passes over the same staged chunks, one per sort order. A file that is
+    already newer than all chunks is kept: a rerun after a failure in the second
+    pass doesn't have to repeat the first.
     """
     GLOBAL_STATS_DIR.mkdir(parents=True, exist_ok=True)
     t0 = time.monotonic()
-    if not staging_dir.exists() or not any(staging_dir.glob("*.parquet")):
+    chunks = sorted(staging_dir.glob("*.parquet"))
+    if not chunks:
         print("[rankings] no position data staged, skipping")
         shutil.rmtree(staging_dir, ignore_errors=True)
         return
 
-    glob_pattern = (staging_dir / "*.parquet").as_posix()
+    staged_at = max(chunk.stat().st_mtime for chunk in chunks)
     con = _duckdb_connect()
     try:
         for filename, order_by in (
-            (POSITION_FILE, '"taxon_key", "variable"'),
-            (RANKINGS_FILE, '"contextTaxonId", "rank", "variable", "metric", "position"'),
+            (POSITION_FILE, ("taxon_key", "variable")),
+            (RANKINGS_FILE, ("contextTaxonId", "rank", "variable", "metric", "position")),
         ):
             dest = GLOBAL_STATS_DIR / filename
-            tmp_dest = dest.with_suffix(".parquet.tmp")
-            con.execute(f"""
-                COPY (
-                    SELECT * FROM read_parquet('{glob_pattern}', union_by_name=True)
-                    ORDER BY {order_by}
-                ) TO '{tmp_dest.as_posix()}'
-                (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE {_CONSOLIDATION_ROW_GROUP_SIZE})
-            """)
-            tmp_dest.replace(dest)
+            if dest.exists() and dest.stat().st_mtime > staged_at:
+                print(f"[rankings] {filename} is already there")
+                continue
+            _sort_in_parts(con, chunks, dest, order_by)
             size_mb = dest.stat().st_size / 1e6
             print(f"[rankings] {filename} -> {size_mb:.0f}MB  [{time.monotonic()-t0:.1f}s]")
     finally:
         con.close()
+    _write_ranking_options()
+    print(f"[rankings] {RANKING_OPTIONS_FILE}  [{time.monotonic()-t0:.1f}s]")
     shutil.rmtree(staging_dir, ignore_errors=True)
+
+
+def _write_ranking_options() -> None:
+    """Write RANKING_OPTIONS_FILE: the first row of every group in RANKINGS_FILE."""
+    keys = ["contextTaxonId", "rank", "variable", "metric"]
+    dest = GLOBAL_STATS_DIR / RANKING_OPTIONS_FILE
+    tmp = dest.with_suffix(".parquet.tmp")
+    schema = pa.schema([*((key, pa.string()) for key in keys), ("count", pa.int32())])
+    with (
+        pq.ParquetFile(GLOBAL_STATS_DIR / RANKINGS_FILE, read_dictionary=keys) as rankings,
+        pq.ParquetWriter(tmp, schema, compression="zstd") as writer,
+    ):
+        last = None  # a group can go on in the next batch
+        for start in range(0, rankings.num_row_groups, 40):
+            groups = range(start, min(start + 40, rankings.num_row_groups))
+            table = rankings.read_row_groups(groups, columns=[*keys, "count"]).unify_dictionaries().combine_chunks()
+            first = np.zeros(len(table), dtype=bool)
+            first[:1] = True
+            for key in keys:
+                codes = table[key].chunk(0).indices.to_numpy()
+                first[1:] |= codes[1:] != codes[:-1]
+            options = table.filter(pa.array(first)).select(schema.names).cast(schema)
+            if options.slice(0, 1).select(keys).to_pylist() == last:
+                options = options.slice(1)
+            last = table.slice(len(table) - 1).select(keys).cast(pa.schema(list(schema)[:-1])).to_pylist()
+            writer.write_table(options)
+    tmp.replace(dest)
+
+
+# Sorting takes about 120 bytes of memory or disk per ranking row, and there are
+# 5 billion of them.
+_SORT_PART_ROWS = 500_000_000
+# The API keeps the footers of these files in memory: with 50,000 rows a gigabyte each.
+_RANKINGS_ROW_GROUP_SIZE = 250_000
+
+
+def _sort_in_parts(
+    con: duckdb.DuckDBPyConnection, sources: list[Path], dest: Path, order_by: tuple[str, ...],
+    part_rows: int | None = None,
+) -> None:
+    """Sort parquet files into one, a range of the first column's values at a
+    time, so that only one part has to fit on the disk unsorted."""
+    part_rows = part_rows or _SORT_PART_ROWS
+    source = f"read_parquet({[f.as_posix() for f in sources]}, union_by_name=True)"
+    first, order = order_by[0], ", ".join(f'"{column}"' for column in order_by)
+    options = f"(FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE {_RANKINGS_ROW_GROUP_SIZE})"
+
+    ranges: list[list] = []  # [first value, last value, rows]
+    for value, rows in con.execute(f'SELECT "{first}", count(*) FROM {source} GROUP BY 1 ORDER BY 1').fetchall():
+        if ranges and ranges[-1][2] + rows <= part_rows:
+            ranges[-1][1:] = [value, ranges[-1][2] + rows]
+        else:
+            ranges.append([value, value, rows])
+
+    parts_dir = dest.with_name(f".{dest.name}.parts")
+    shutil.rmtree(parts_dir, ignore_errors=True)
+    parts_dir.mkdir()
+    tmp = dest.with_suffix(".parquet.tmp")
+    try:
+        parts = []
+        for i, (low, high, rows) in enumerate(ranges):
+            t0 = time.monotonic()
+            parts.append((parts_dir / f"{i:04d}.parquet").as_posix())
+            con.execute(
+                f"""COPY (SELECT * FROM {source} WHERE "{first}" BETWEEN '{low}' AND '{high}' ORDER BY {order})
+                TO '{parts[-1]}' {options}"""
+            )
+            print(f"  {dest.name}: part {i + 1}/{len(ranges)}, {rows:,} rows  [{time.monotonic() - t0:.1f}s]", flush=True)
+        con.execute("SET preserve_insertion_order=true")
+        con.execute(f"COPY (SELECT * FROM read_parquet({parts})) TO '{tmp.as_posix()}' {options}")
+        con.execute("SET preserve_insertion_order=false")
+        written, staged = (
+            con.execute(f"SELECT count(*) FROM {files}").fetchone()[0]
+            for files in (f"read_parquet('{tmp.as_posix()}')", source)
+        )
+        if written != staged:
+            raise RuntimeError(f"{dest.name}: {written:,} rows written of {staged:,}")
+        tmp.replace(dest)
+    finally:
+        shutil.rmtree(parts_dir, ignore_errors=True)
 
 
 def _finalize_stats(staging_dir: Path) -> None:
@@ -298,11 +381,6 @@ def run_consolidation() -> None:
         shutil.rmtree(TREE_ROOT)
         print("[consolidate] removed TREE_ROOT (all per-node intermediate state)")
 
-    cache_file = GLOBAL_STATS_DIR.parent / "stats_cache.pkl.gz"
-    if cache_file.exists():
-        cache_file.unlink()
-        print(f"[consolidate] removed {cache_file.name}")
-
     print(f"[consolidate] done — {time.monotonic() - t0:.1f}s total")
 
 
@@ -339,16 +417,21 @@ def _init_stats_worker() -> None:
     preload_stats_occurrence_cache(_worker_layers[1])
 
 
-def _stats_chunk(staging_dir: Path, chunk_id: str, taxa: list[TaxonRecord]) -> list[str]:
-    """Compute one chunk of a level into its own staged files. Returns the failures."""
+def _stats_chunk(
+    staging_dir: Path, chunk_id: str, taxa: list[TaxonRecord], child_paths: list[list[str]],
+) -> list[str]:
+    """Compute one chunk of a level into its own staged files. child_paths: those
+    of each taxon, so that not every worker has to hold the catalog. Returns the
+    failures."""
     layers, layer_meta = _worker_layers
     failures = []
     sink = StatsSink(staging_dir, chunk_id)
-    for node in taxa:
+    for node, children in zip(taxa, child_paths, strict=True):
         try:
-            compute_taxon_stats(node, layers=layers, layer_meta=layer_meta, sink=sink)
+            compute_taxon_stats(node, layers=layers, layer_meta=layer_meta, sink=sink, child_paths=children)
         except Exception as exc:
             failures.append(f"{_describe(node)}: {exc!r}")
+        give_back_memory()
     sink.close()
     return failures
 
@@ -375,7 +458,10 @@ def _compute_stats(staging_dir: Path, resume: bool) -> None:
             for stale in staging_dir.glob(f"*/{marker.name}_*.parquet"):
                 stale.unlink()
             futures = {
-                pool.submit(_stats_chunk, staging_dir, f"{marker.name}_{i:05d}", chunk): chunk
+                pool.submit(
+                    _stats_chunk, staging_dir, f"{marker.name}_{i:05d}", chunk,
+                    [child_paths_of(t["taxon_key"]) for t in chunk],
+                ): chunk
                 for i, chunk in enumerate(_chunks(taxa, STATS_WORKERS))
             }
             for future in as_completed(futures):

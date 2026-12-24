@@ -4,7 +4,10 @@
 
 from __future__ import annotations
 
+import functools
+import json
 import os
+import re
 import threading
 from collections.abc import Collection
 from concurrent.futures import ThreadPoolExecutor
@@ -19,15 +22,17 @@ import rasterio.windows
 # Ensure GDAL block cache is generous for the terrain tile reads.
 os.environ.setdefault("GDAL_CACHEMAX", "4096")
 
+from config.config import ZERO_NODATA_LAYERS
 from util.remote_layers import READERS, is_remote, retry_reads
 from util.temporal import (
     _LAPSE_RATE,
     ELEVATION_CORRECTABLE_VARS,
+    RASTER_GRIDS,
     _read_model_elevation,
+    _terrain_cells,
     grid_indices,
 )
 from util.tiles import (
-    _MODEL_GRID_PARAMS,
     LAYERS_DIR,
     TEMPORAL_RASTERS_DIR,
     _load_temporal_npy,
@@ -260,6 +265,10 @@ def sample_vector_batch(path: Path, field: str, lats: np.ndarray, lons: np.ndarr
     x, y = wgs84_to_mercator(lons, lats)
     geoms = gdf.geometry.values
     field_vals = gdf[field].to_numpy(dtype=np.float64)
+    # Prepared polygons (indexed edges) test many points ~20x faster. Copies:
+    # preparing changes a geometry in place, and the layer's own are shared
+    # between threads in the API.
+    prepared: dict = {}
 
     for start in range(0, n, _VECTOR_BATCH_CHUNK_SIZE):
         end = min(start + _VECTOR_BATCH_CHUNK_SIZE, n)
@@ -275,7 +284,10 @@ def sample_vector_batch(path: Path, field: str, lats: np.ndarray, lons: np.ndarr
         for cand_idx in candidates:
             if not unresolved.any():
                 break
-            hit = shapely.intersects(geoms[cand_idx], chunk_pts) & unresolved
+            if cand_idx not in prepared:
+                prepared[cand_idx] = shapely.from_wkb(shapely.to_wkb(geoms[cand_idx]))
+                shapely.prepare(prepared[cand_idx])
+            hit = shapely.intersects(prepared[cand_idx], chunk_pts) & unresolved
             if hit.any():
                 chunk_out[hit] = field_vals[cand_idx]
                 unresolved &= ~hit
@@ -320,66 +332,44 @@ def _sample_temporal_point(layer: dict, lat: float, lon: float, forecast_suffix:
         return None
 
     shape_to_model = {(721, 1440): "copernicus_era5", (1801, 3600): "copernicus_era5_land"}
-    grid = _MODEL_GRID_PARAMS.get(shape_to_model.get(arr.shape, model), _MODEL_GRID_PARAMS["copernicus_era5"])
-
-    row = round((lat - grid["lat_min"]) / (grid["lat_max"] - grid["lat_min"]) * (grid["ny"] - 1))
-    col = round((lon - grid["lon_min"]) / (grid["lon_max"] - grid["lon_min"]) * (grid["nx"] - 1))
-    if not (0 <= row < grid["ny"] and 0 <= col < grid["nx"]):
+    model = shape_to_model.get(arr.shape, model)
+    grid = RASTER_GRIDS[model]
+    if not (grid["lat_min"] <= lat <= grid["lat_max"] and -180 <= lon <= 180):
         return None
+    row, col = grid_indices(lat, lon, grid["ny"], grid["nx"], "lat_asc_lon_pm180", grid["step"])
+    elevation, correction = _point_elevation(lat, lon), 0.0
+    if np.isfinite(elevation):
+        # The same cell and correction as for observations
+        try:
+            rows, cols = _terrain_cells(
+                model, grid["step"], np.array([lat]), np.array([lon]), np.array([elevation]), np.array([row]), np.array([col]),
+            )
+            if var_id in ELEVATION_CORRECTABLE_VARS:
+                correction = (float(_read_model_elevation(model, rows, cols)[0]) - elevation) * _LAPSE_RATE
+            row, col = int(rows[0]), int(cols[0])
+        except Exception:
+            correction = 0.0  # no model heights: the nearest cell as it is
 
-    val = float(arr[row, col])
-    if not np.isfinite(val):
-        return None
-
-    if var_id in ELEVATION_CORRECTABLE_VARS:
-        step = layer.get("grid_step", 0.25)
-        mode = layer.get("grid_mode", "lat_asc_lon_pm180")
-        val = _apply_point_elevation_correction(val, lat, lon, model, step, mode)
-
-    return val
+    val = float(arr[row, col]) + correction
+    return val if np.isfinite(val) else None
 
 
-def _apply_point_elevation_correction(
-    val: float, lat: float, lon: float, model: str, step: float, mode: str,
-) -> float:
-    """Apply lapse-rate correction to a temporal value at a single point.
-
-    Samples the elevation COG for the true surface elevation, then looks up
-    the model's smoothed grid elevation (HSURF) at the same grid cell.
-    Correction = (model_elev - obs_elev) * LAPSE_RATE.
-    Returns val unchanged if either elevation is unavailable.
-    """
-    elev_layer = resolve_layer_path(LAYERS_DIR, "elevation.tif")
-    if not elev_layer.exists():
-        return val
-
+def _point_elevation(lat: float, lon: float) -> float:
+    """Elevation (m) of a place, NaN where it isn't known."""
+    path = resolve_layer_path(LAYERS_DIR, "elevation.tif")
+    if not path.exists():
+        return float("nan")
     try:
-        ds = _cached_open(elev_layer)
-        with _read_lock(elev_layer):
+        ds = _cached_open(path)
+        with _read_lock(path):
             r, c = ds.index(lon, lat)
             if not (0 <= r < ds.height and 0 <= c < ds.width):
-                return val
-            window = rasterio.windows.Window(c, r, 1, 1)
-            data = ds.read(1, window=window, masked=True)
-        if data.mask.all():
-            return val
-        obs_elev = float(data.data.flat[0])
+                return float("nan")
+            data = ds.read(1, window=rasterio.windows.Window(c, r, 1, 1), masked=True)
     except Exception:
-        return val
-
-    if not np.isfinite(obs_elev) or obs_elev <= -9000:
-        return val
-
-    ny = int(round(180.0 / step)) + 1
-    nx = int(round(360.0 / step)) + 1
-    li, lo = grid_indices(lat, lon, ny, nx, mode, step)
-    lat_arr = np.array([li], dtype=np.int32)
-    lon_arr = np.array([lo], dtype=np.int32)
-    model_elev = float(_read_model_elevation(model, lat_arr, lon_arr)[0])
-    if not np.isfinite(model_elev):
-        return val
-
-    return val + (model_elev - obs_elev) * _LAPSE_RATE
+        return float("nan")
+    elevation = float("nan") if data.mask.all() else float(data.data.flat[0])
+    return elevation if elevation > -9000 else float("nan")
 
 
 # ---------------------------------------------------------------------------
@@ -1006,3 +996,75 @@ def hilbert_index(latitude: float, longitude: float) -> int:
             x, y = y, x
         s >>= 1
     return d
+
+
+# ---------------------------------------------------------------------------
+# Every static layer, for the rebuild's enrichment and for uploads alike
+# ---------------------------------------------------------------------------
+
+_LEGENDS_DIR = Path("config/gis/legends")
+
+
+@functools.cache
+def _valid_class_ids(layer_id: str) -> frozenset[int] | None:
+    """Return valid class IDs from the legend file, or None if no legend exists."""
+    base_id = re.sub(r'_(avg|sum|mode|mean|min|max)_\d+h$', '', layer_id)
+    legend_path = _LEGENDS_DIR / f"{base_id}_legend.json"
+    if not legend_path.exists():
+        return None
+    try:
+        classes = json.loads(legend_path.read_text()).get("classes", [])
+        return frozenset(int(c["id"]) for c in classes if "id" in c)
+    except Exception:
+        return None
+
+
+def sample_raster(
+    path: Path, layer_id: str, lats: np.ndarray, lons: np.ndarray, scale: float, offset: float,
+) -> np.ndarray:
+    """A raster's values at the given coordinates, as float64 (NaN = nodata or
+    outside the raster). Raises if it can't be read."""
+    if len(lats) == 0:
+        return np.empty(0, dtype=np.float64)
+    with retry_reads(path, rasterio.open, path) as ds:
+        nodata = ds.nodata
+        rows, cols = rowcol(ds, lats, lons)
+    values = read_pixels(path, rows, cols)
+    # Read before scaling: ZERO_NODATA_LAYERS only applies to nodata pixels,
+    # not to points outside the raster.
+    no_data = values == nodata if nodata is not None else np.zeros(len(values), dtype=bool)
+    values = values * scale + offset
+    values[no_data] = offset if layer_id in ZERO_NODATA_LAYERS else np.nan
+    return values
+
+
+def sample_static_layer(layer: dict, lats: np.ndarray, lons: np.ndarray, layers_dir: Path = LAYERS_DIR) -> np.ndarray | None:
+    """A layer's value at every point (NaN: none there), or None if its file
+    isn't there. For all but terrain: see sample_terrain_layers. Raises if a
+    read fails."""
+    if layer["id"] in DERIVED_FROM_SOIL:
+        return soil_texture_array(lats, lons, strict=True)
+    path = resolve_layer_path(layers_dir, layer["filename"])
+    if not path.exists():
+        return None
+    if layer.get("vector_field"):
+        values = sample_vector_batch(path, layer["vector_field"], lats, lons)
+    else:
+        values = sample_raster(
+            path, layer["id"], lats, lons, layer.get("scale_factor") or 1.0, layer.get("add_offset") or 0.0,
+        )
+    if layer.get("value_type") in ("nominal", "ordinal") and (valid := _valid_class_ids(layer["id"])) is not None:
+        finite = np.isfinite(values)
+        classes = np.rint(np.where(finite, values, 0)).astype(np.int64)
+        values[finite & ~np.isin(classes, np.array(sorted(valid), dtype=np.int64))] = np.nan
+    return values
+
+
+def sample_terrain_layers(layers: list[dict], lats: np.ndarray, lons: np.ndarray) -> dict[str, np.ndarray]:
+    """{layer id: values} of elevation and the layers derived from it, from one
+    pass over elevation.tif. Raises if a read fails."""
+    out = terrain_arrays(lats, lons, [layer["id"] for layer in layers], strict=True)
+    for layer in layers:
+        if layer["id"] == "elevation" and layer.get("filename"):
+            out["elevation"] = out["elevation"] * (layer.get("scale_factor") or 1.0) + (layer.get("add_offset") or 0.0)
+    return out

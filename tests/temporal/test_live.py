@@ -144,7 +144,7 @@ PLACES: dict[str, dict[str, Any]] = {
 }
 # The API rounds every hour to one decimal, the archive has more
 PLACE_TOLERANCE = {
-    "soil_moisture_0_to_7cm": 0.001, "vapor_pressure_deficit": 0.006, "wind_direction_10m": 1.0, "weather_code_simple": 0.0,
+    "soil_moisture_0_to_7cm": 0.001, "snow_depth": 0.006, "vapor_pressure_deficit": 0.006, "wind_direction_10m": 1.0, "weather_code_simple": 0.0,
 }
 
 
@@ -374,6 +374,8 @@ def test_observation_matches_api(name: str, live_expected: dict[str, Any], tmp_p
             diff = np.minimum(diff, 360 - diff)
         # The sum of a year of rounded values is off by more than one of them
         tolerance = PLACE_TOLERANCE.get(layer.id, 0.06) + (0.001 * np.array(WINDOWS) if layer.agg == "sum" else 0)
-        if not (diff <= tolerance).all():
+        # Snow depth is only in ERA5-Land: none at sea and before 1950, there or here
+        same = (diff <= tolerance) | (np.isnan(got) & np.isnan(live_expected[name][layer.id]))
+        if not same.all():
             wrong[layer.id] = (got, live_expected[name][layer.id])
     assert not wrong

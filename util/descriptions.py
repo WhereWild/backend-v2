@@ -50,6 +50,18 @@ def _join_names(names: list[str], *, use_and: bool = True) -> str:
 # ---------------------------------------------------------------------------
 
 
+TAXON_LOCATIONS_FILE = "taxon_locations.parquet"
+
+
+def read_taxon_locations(storage, loc_taxa_path: Path, taxon_key: str):
+    """The (scope, gid, count) rows of a taxon. location_taxa.parquet is sorted by
+    location: finding a taxon there reads all of it, so next to it is a copy by taxon."""
+    by_taxon = loc_taxa_path.with_name(TAXON_LOCATIONS_FILE)
+    if by_taxon.exists():
+        return storage.read_sorted_table(by_taxon, ["scope", "gid", "count"], {"taxon_key": taxon_key})
+    return storage.read_table(loc_taxa_path, filters=[("taxon_key", "=", taxon_key)])
+
+
 def build_location_text(
     taxon_key: str | int,
     *,
@@ -68,7 +80,7 @@ def build_location_text(
         "California and other regions in the United States"
     """
     try:
-        table = storage.read_table(loc_taxa_path, filters=[("taxon_key", "=", str(taxon_key))])
+        table = read_taxon_locations(storage, loc_taxa_path, str(taxon_key))
     except Exception:
         return ""
     if table.num_rows == 0:

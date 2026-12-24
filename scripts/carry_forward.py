@@ -48,7 +48,7 @@ SYNC_STATE_PATH = Path("data/sync_state.json")
 _BASE_COLS = frozenset([
     "decimalLatitude", "decimalLongitude", "catalogNumber", "hilbertIdx",
     "eventTimestamp", "coordinateUncertaintyInMeters", "obscured",
-    "gbifRegion", "level0Gid", "level1Gid", "level2Gid", "dp", "vitality", "rcs",
+    "gbifRegion", "level0Gid", "level1Gid", "level2Gid", "dp", "vitality", "rcs", "lifeStage", "sex",
     "taxon_key", "mediaUrl", "mediaAttribution", "mediaLicense",
 ])
 

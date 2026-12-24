@@ -43,10 +43,10 @@ import hashlib
 import json
 import os
 import threading
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
 
@@ -56,6 +56,7 @@ import pandas as pd
 import pyarrow.parquet as pq
 
 from config.config import load_config
+from util.stats import ANNOTATION_COLUMNS, phenology_terms
 from util.taxa import TaxonRecord, get_ancestors, load_catalog
 
 CONFIG = load_config("global")
@@ -83,7 +84,7 @@ LEVELS: tuple[str, ...] = (
 )
 
 MEDIA_COLS = ("mediaUrl", "mediaAttribution", "mediaLicense")
-FILTER_COLS = ("level0Gid", "level1Gid", "level2Gid", "gbifRegion", "rcs", "eventTimestamp")
+FILTER_COLS = ("level0Gid", "level1Gid", "level2Gid", "gbifRegion", "rcs", "eventTimestamp", *ANNOTATION_COLUMNS.values())
 
 # Rows fed into on-the-fly stats for a filtered large taxon. The KDE itself
 # subsamples to 100k, so this comfortably preserves its accuracy.
@@ -199,7 +200,7 @@ def _slice_sql(slice_filter: dict) -> tuple[str, list]:
 class OccurrenceFilters:
     location_col: str | None = None
     location: str | None = None
-    phenology: str | None = None
+    phenology: str | None = None  # see util.stats.phenology_terms
     start_ts: int | None = None
     end_ts: int | None = None
     # Entries in util.stats.apply_chained_filters' shape, ANDed together.
@@ -215,7 +216,7 @@ class OccurrenceFilters:
         if self.location_col is not None:
             cols.add(self.location_col)
         if self.phenology is not None:
-            cols.add("rcs")
+            cols.update(column for column, _ in phenology_terms(self.phenology))
         if self.start_ts is not None or self.end_ts is not None:
             cols.add("eventTimestamp")
         return cols
@@ -227,9 +228,10 @@ class OccurrenceFilters:
             clauses.append(f'"{self.location_col}" = ?')
             params.append(str(self.location))
         if self.phenology is not None:
-            # The build normalizes rcs to "|value|value|", so whole-value matching is a substring check.
-            clauses.append("contains(rcs, ?)")
-            params.append(f"|{self.phenology}|")
+            # The build normalizes these to "|value|value|", so whole-value matching is a substring check.
+            for column, value in phenology_terms(self.phenology):
+                clauses.append(f'contains("{column}", ?)' if column in available_columns() else "?::VARCHAR IS NULL")
+                params.append(f"|{value}|")
         if self.start_ts is not None:
             clauses.append('"eventTimestamp" >= ?')
             params.append(self.start_ts)
@@ -410,7 +412,10 @@ class OccurrenceIndex:
         if filters.location_col is not None:
             rows = keep_codes(rows, filters.location_col, lambda v: v == str(filters.location))
         if filters.phenology is not None:
-            rows = keep_codes(rows, "rcs", lambda v: f"|{filters.phenology}|" in v)
+            for column, value in phenology_terms(filters.phenology):
+                if column not in self.filter_codes:
+                    return rows[:0]
+                rows = keep_codes(rows, column, lambda v, value=value: f"|{value}|" in v)
         if filters.start_ts is not None or filters.end_ts is not None:
             rows = rows[self.has_timestamp[rows]]
             times = self.timestamp[rows]
@@ -467,7 +472,7 @@ class OccurrenceIndex:
 
     def columns(self) -> frozenset[str]:
         if not hasattr(self, "_columns"):
-            self._columns = frozenset(self._metadata().schema.names)
+            self._columns = frozenset([*self._metadata().schema.names, *self.filter_codes])
         return self._columns
 
     def _metadata(self) -> pq.FileMetaData:
@@ -713,6 +718,45 @@ def summarize(taxon: TaxonRecord, filters: OccurrenceFilters | None = None) -> d
         "max_timestamp": max((int(r[3]) for r in rows if r[3] is not None), default=None),
         "phenology_counts": dict(sorted(phenology.items(), key=lambda kv: kv[1], reverse=True)),
     }
+
+
+def annotation_counts(taxon: TaxonRecord, filters: OccurrenceFilters | None = None) -> dict[str, dict[str, int]]:
+    """util.stats.compute_annotation_counts of a whole taxon. Nothing without the index."""
+    filters = filters or OccurrenceFilters()
+    index = _index()
+    columns = {n: c for n, c in ANNOTATION_COLUMNS.items() if index is not None and c in index.filter_codes}
+    if not columns:
+        return {}
+    level, _ = _taxon_scope(taxon)
+    values = {c: [None, *index.meta["filter_values"][c]] for c in columns.values()}
+    shape = tuple(len(v) for v in values.values())
+    # Observations per combination of all annotations, which few of them have
+    combinations = np.zeros(np.prod(shape), dtype=np.int64)
+    for rows in index.blocks(level, str(taxon["taxon_key"]), replace(filters, phenology=None)):
+        code = np.zeros(len(rows), dtype=np.int64)
+        for column in columns.values():
+            code = code * len(values[column]) + index.filter_codes[column][rows] + 1  # -1: no value
+        combinations += np.bincount(code, minlength=len(combinations))
+    combinations = combinations.reshape(shape)
+
+    terms = phenology_terms(filters.phenology) if filters.phenology is not None else []
+    counts = {}
+    for axis, (name, column) in enumerate(columns.items()):
+        chosen = combinations
+        for other_axis, other in enumerate(columns.values()):
+            wanted = [f"|{value}|" for c, value in terms if c == other]
+            if other_axis != axis and wanted:
+                keep = np.array([v is not None and all(w in v for w in wanted) for v in values[other]])
+                chosen = np.compress(keep, chosen, axis=other_axis).sum(axis=other_axis, keepdims=True)
+        found: Counter = Counter()
+        of_value = chosen.sum(axis=tuple(a for a in range(len(shape)) if a != axis))
+        for text, count in zip(values[column], of_value.tolist()):
+            for value in (text or "").strip("|").split("|") if count else ():
+                if value:
+                    found[value] += count
+        if found:
+            counts[name] = dict(found.most_common())
+    return counts
 
 
 def sample_rows(

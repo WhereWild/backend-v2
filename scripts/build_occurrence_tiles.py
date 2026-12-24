@@ -47,7 +47,7 @@ from util.occurrence_tiles import (
     morton_codes,
     zoom_column,
 )
-from util.stats import OCCURRENCES_FILE
+from util.stats import ANNOTATION_COLUMNS, OCCURRENCES_FILE
 from util.tiles import load_layers
 
 _DUCKDB_SPILL_DIR = Path("data/tmp/duckdb_spill")
@@ -58,9 +58,10 @@ _NO_TIER = MAX_TILE_ZOOM + 1
 
 # "Flowers | fruits" -> "|flowers|fruits|", so filtering on one value is a
 # substring check instead of a split and trim per row per request.
-_NORMALIZED_RCS_SQL = (
-    "CASE WHEN trim(o.rcs) <> '' "
-    "THEN '|' || regexp_replace(lower(trim(o.rcs)), '\\s*\\|\\s*', '|', 'g') || '|' END AS rcs"
+_LISTS = ("rcs", *ANNOTATION_COLUMNS.values())
+_NORMALIZED_LIST_SQL = (
+    "CASE WHEN trim(o.\"{0}\") <> '' "
+    "THEN '|' || regexp_replace(lower(trim(o.\"{0}\")), '\\s*\\|\\s*', '|', 'g') || '|' END AS \"{0}\""
 )
 
 
@@ -267,7 +268,7 @@ def main() -> None:
     base_cols = ["catalogNumber", "taxon_key", "decimalLatitude", "decimalLongitude"]
     copied = [*base_cols, *(c for c in (*MEDIA_COLS, *FILTER_COLS) if c in present), *variables]
     select = ", ".join([
-        *(_NORMALIZED_RCS_SQL if c == "rcs" else f'o."{c}"' for c in copied),
+        *(_NORMALIZED_LIST_SQL.format(c) if c in _LISTS else f'o."{c}"' for c in copied),
         *(f'k."{key_column(lv)}"' for lv in LEVELS),
         *(f'r."{zoom_column(lv)}"' for lv in LEVELS),
         "r.morton",

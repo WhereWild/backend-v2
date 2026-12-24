@@ -53,7 +53,7 @@ COLUMNS = [
     "decimalLatitude", "decimalLongitude", "catalogNumber",
     "coordinateUncertaintyInMeters", "eventDate", "eventTime",
     "informationWithheld", "dynamicProperties", "reproductiveCondition",
-    "vitality", "gbifRegion", "level0Gid", "level1Gid", "level2Gid",
+    "vitality", "lifeStage", "sex", "gbifRegion", "level0Gid", "level1Gid", "level2Gid",
 ]
 
 BASE_ROW = {
@@ -70,6 +70,8 @@ BASE_ROW = {
     "dynamicProperties": '{"evidenceOfPresence":"organism"}',
     "reproductiveCondition": "flowers",
     "vitality": "Alive",
+    "lifeStage": "Adult",
+    "sex": "Female",
     "gbifRegion": "NORTH_AMERICA",
     "level0Gid": "USA",
     "level1Gid": "USA.5",
@@ -278,7 +280,7 @@ def _parsed_row(**overrides) -> dict:
         "eventTimestamp": None, "coordinateUncertaintyInMeters": 10.0,
         "obscured": "No", "gbifRegion": None, "level0Gid": None,
         "level1Gid": None, "level2Gid": None,
-        "dp": "organism", "vitality": "alive", "rcs": "flowers",
+        "dp": "organism", "vitality": "alive", "rcs": "flowers", "lifeStage": "adult", "sex": "female",
         "taxon_key": "2923970", **overrides,
     }
 

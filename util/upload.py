@@ -32,25 +32,18 @@ import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
-import rasterio
 from fastapi import HTTPException
 
-from config.config import METRICS_BY_TYPE, ZERO_NODATA_LAYERS, ValueType, load_config
+from config.config import METRICS_BY_TYPE, ValueType, load_config
 from util import descriptions
 from util.gis import (
     COMPOSITION_CLASSIFIERS,
     DERIVED_FROM_ELEVATION,
     DERIVED_FROM_SOIL,
     hilbert_index,
-    sample_aspect_batch,
-    sample_convergence_batch,
     sample_elevation_terrain_batch,
-    sample_heat_load_batch,
-    sample_plan_curvature_batch,
-    sample_profile_curvature_batch,
-    sample_slope_batch,
-    sample_soil_texture_batch,
-    sample_vector_batch,
+    sample_static_layer,
+    sample_terrain_layers,
 )
 from util.rankings import (
     MIN_RANKING_SAMPLES,
@@ -99,19 +92,7 @@ _CATALOG_PATH = Path("config/gis/catalog.json")
 
 _CONFIG = load_config("global")
 
-_gadm_gdf = None
 _hierarchy: dict[str, dict] | None = None
-
-
-def _load_gadm_gdf():
-    global _gadm_gdf
-    if _gadm_gdf is not None:
-        return _gadm_gdf
-    if not _GADM_PATH.exists():
-        return None
-    gdf = gpd.read_file(_GADM_PATH, layer="gadm_410", engine="pyogrio", columns=["GID_0", "GID_1", "GID_2"])
-    _gadm_gdf = gdf
-    return _gadm_gdf
 
 
 def _load_hierarchy() -> dict[str, dict]:
@@ -672,16 +653,22 @@ def enrich_with_gadm(df: pd.DataFrame) -> pd.DataFrame:
     """Add level0Gid/level1Gid/level2Gid columns via point-in-polygon against GADM 4.1."""
     if df.empty:
         return df.copy()
-    gdf = _load_gadm_gdf()
-    if gdf is None:
+    if not _GADM_PATH.exists():
         return df.copy()
 
     points = gpd.GeoDataFrame(
-        {"_orig_index": df.index},
-        geometry=gpd.points_from_xy(df["decimalLongitude"], df["decimalLatitude"]),
-        crs="EPSG:4326",
+        index=df.index, geometry=gpd.points_from_xy(df["decimalLongitude"], df["decimalLatitude"]), crs="EPSG:4326",
     )
-    joined = gpd.sjoin(points, gdf[["GID_0", "GID_1", "GID_2", gdf.geometry.name]], how="left", predicate="within")
+    # Only the regions near the points: all of them take 6 GB of memory.
+    parts = []
+    for _, near in points.groupby([np.floor(points.geometry.y / 2), np.floor(points.geometry.x / 2)]):
+        regions = gpd.read_file(
+            _GADM_PATH, layer="gadm_410", engine="pyogrio", columns=["GID_0", "GID_1", "GID_2"], bbox=tuple(near.total_bounds),
+        )
+        parts.append(gpd.sjoin(near, regions, how="left", predicate="within"))
+    if not parts:
+        return df.copy()
+    joined = pd.concat(parts)
     # deduplicate in case a point lands on a shared boundary
     joined = joined[~joined.index.duplicated(keep="first")]
 
@@ -697,29 +684,6 @@ def enrich_with_gadm(df: pd.DataFrame) -> pd.DataFrame:
         .where(result["level1Gid"].notna() | result["level2Gid"].notna(), result["level0Gid"])
     )
     return result
-
-
-def _sample_layer(
-    path: Path,
-    lats: np.ndarray,
-    lons: np.ndarray,
-    scale: float,
-    offset: float,
-    nodata: float | None,
-    layer_id: str = "",
-) -> list[float | None]:
-    coords = list(zip(lons.tolist(), lats.tolist()))
-    zero_nodata = layer_id in ZERO_NODATA_LAYERS
-    with rasterio.open(path) as ds:
-        nd = ds.nodata if nodata is None else nodata
-        results: list[float | None] = []
-        for point in ds.sample(coords):
-            v = float(point[0])
-            if nd is not None and v == nd:
-                results.append(0.0 if zero_nodata else None)
-            else:
-                results.append(v * scale + offset)
-    return results
 
 
 def _load_legend(layer_id: str) -> list[dict]:
@@ -745,70 +709,33 @@ def _build_layer_meta() -> dict[str, dict]:
 
 
 def enrich_with_gis(df: pd.DataFrame) -> pd.DataFrame:
-    """Add static GIS layer values to every observation.
-
-    Rows are reordered by Hilbert index before sampling for COG spatial cache
-    locality, then restored to their original order.
-    """
+    """Add static GIS layer values to every observation, the way scripts/enrich_tree.py samples them."""
     if df.empty:
         return df.copy()
 
-    layers = [
-        layer for layer in _build_layer_meta().values()
-    ]
-
+    layers = _build_layer_meta().values()
+    terrain = [layer for layer in layers if layer["id"] == "elevation" or layer["id"] in DERIVED_FROM_ELEVATION]
     lats = df["decimalLatitude"].to_numpy(dtype=float)
     lons = df["decimalLongitude"].to_numpy(dtype=float)
-    order = np.argsort(
-        [hilbert_index(float(la), float(lo)) for la, lo in zip(lats, lons)],
-        kind="stable",
-    )
-    restore = np.argsort(order, kind="stable")
-    s_lats = lats[order]
-    s_lons = lons[order]
-
-    elev_path = resolve_layer_path(LAYERS_DIR, "elevation.tif")
+    values: dict[str, np.ndarray] = {}
+    if resolve_layer_path(LAYERS_DIR, "elevation.tif").exists():
+        try:
+            values.update(sample_terrain_layers(terrain, lats, lons))
+        except Exception:
+            logger.exception("upload: no terrain values")
+    for layer in layers:
+        if layer in terrain:
+            continue
+        try:
+            if (sampled := sample_static_layer(layer, lats, lons, LAYERS_DIR)) is not None:
+                values[layer["id"]] = sampled
+        except Exception:
+            logger.exception("upload: no values for layer %s", layer["id"])
 
     result = df.copy()
     for layer in layers:
-        layer_id = layer["id"]
-        try:
-            if layer_id in DERIVED_FROM_ELEVATION:
-                if not elev_path.exists():
-                    continue
-                if layer_id == "aspect":
-                    sorted_vals = sample_aspect_batch(s_lats, s_lons)
-                elif layer_id == "heat_load":
-                    sorted_vals = sample_heat_load_batch(s_lats, s_lons)
-                elif layer_id == "convergence":
-                    sorted_vals = sample_convergence_batch(s_lats, s_lons)
-                elif layer_id == "plan_curvature":
-                    sorted_vals = sample_plan_curvature_batch(s_lats, s_lons)
-                elif layer_id == "profile_curvature":
-                    sorted_vals = sample_profile_curvature_batch(s_lats, s_lons)
-                else:
-                    sorted_vals = sample_slope_batch(s_lats, s_lons)
-                result[layer_id] = [sorted_vals[i] for i in restore]
-            elif layer_id in DERIVED_FROM_SOIL:
-                sorted_vals = sample_soil_texture_batch(s_lats, s_lons)
-                result[layer_id] = [sorted_vals[i] for i in restore]
-            elif layer.get("vector_field"):
-                vec_path = resolve_layer_path(LAYERS_DIR, layer["filename"])
-                if not vec_path.exists():
-                    continue
-                sorted_arr = sample_vector_batch(vec_path, layer["vector_field"], s_lats, s_lons)
-                result[layer_id] = [None if np.isnan(sorted_arr[i]) else sorted_arr[i] for i in restore]
-            else:
-                cog_path = resolve_layer_path(LAYERS_DIR, layer["filename"])
-                if not cog_path.exists():
-                    continue
-                scale  = layer.get("scale_factor") or 1.0
-                offset = layer.get("add_offset")   or 0.0
-                sorted_vals = _sample_layer(cog_path, s_lats, s_lons, scale, offset, nodata=None, layer_id=layer_id)
-                result[layer_id] = [sorted_vals[i] for i in restore]
-        except Exception:
-            pass
-
+        if layer["id"] in values:
+            result[layer["id"]] = values[layer["id"]]
     return result
 
 

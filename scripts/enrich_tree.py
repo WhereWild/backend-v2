@@ -30,7 +30,6 @@ import functools
 import gc
 import json
 import os
-import re
 import shutil
 import time
 from collections.abc import Iterable
@@ -41,21 +40,12 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
-import rasterio
 
-from config.config import ZERO_NODATA_LAYERS, load_config
-from util.gis import (
-    DERIVED_FROM_ELEVATION,
-    DERIVED_FROM_SOIL,
-    read_pixels,
-    rowcol,
-    sample_vector_batch,
-    soil_texture_array,
-    terrain_arrays,
-)
+from config.config import load_config
+from util.gis import DERIVED_FROM_ELEVATION, DERIVED_FROM_SOIL, sample_static_layer, sample_terrain_layers
 from util.isolation import run_isolated
 from util.memory import DUCKDB_MEMORY_LIMIT
-from util.remote_layers import retry_reads, serve_remote_layers
+from util.remote_layers import serve_remote_layers
 from util.taxa import load_catalog
 from util.temporal import ROW_COL, apply_staged_updates, has_staged_updates, stage_table
 from util.tiles import resolve_layer_path
@@ -101,26 +91,10 @@ VARS_TO_ENRICH: list[str] | None = [v.strip() for v in _raw_vars.split(",") if v
 _BASE_COLS = frozenset([
     "decimalLatitude", "decimalLongitude", "catalogNumber", "hilbertIdx",
     "eventTimestamp", "coordinateUncertaintyInMeters", "obscured",
-    "gbifRegion", "level0Gid", "level1Gid", "level2Gid", "dp", "vitality", "rcs",
+    "gbifRegion", "level0Gid", "level1Gid", "level2Gid", "dp", "vitality", "rcs", "lifeStage", "sex",
     "mediaUrl", "mediaAttribution", "mediaLicense",
 ])
 _REQUIRED_COLS = ("decimalLatitude", "decimalLongitude", "catalogNumber", "hilbertIdx")
-
-_LEGENDS_DIR = Path("config/gis/legends")
-
-@functools.cache
-def _valid_class_ids(layer_id: str) -> frozenset[int] | None:
-    """Return valid class IDs from the legend file, or None if no legend exists."""
-    base_id = re.sub(r'_(avg|sum|mode|mean|min|max)_\d+h$', '', layer_id)
-    legend_path = _LEGENDS_DIR / f"{base_id}_legend.json"
-    if not legend_path.exists():
-        return None
-    try:
-        classes = json.loads(legend_path.read_text()).get("classes", [])
-        return frozenset(int(c["id"]) for c in classes if "id" in c)
-    except Exception:
-        return None
-
 
 def _load_layers() -> list[dict]:
     with open(CATALOG_PATH) as f:
@@ -290,30 +264,6 @@ def _read_worklist(worklist_path: Path, first: int, n: int, layer_ids: list[str]
     return table.select([ROW_COL, "hilbertIdx", "decimalLatitude", "decimalLongitude"]).append_column("missingLayers", missing_layers)
 
 
-def _sample_cog_batch(
-    path: Path,
-    layer_id: str,
-    lats: np.ndarray,
-    lons: np.ndarray,
-    scale: float,
-    offset: float,
-) -> np.ndarray:
-    """A raster's values at the given coordinates, as float64 (NaN = nodata or
-    outside the raster). Raises if it can't be read (see the module docstring)."""
-    if len(lats) == 0:
-        return np.empty(0, dtype=np.float64)
-    with retry_reads(path, rasterio.open, path) as ds:
-        nodata = ds.nodata
-        rows, cols = rowcol(ds, lats, lons)
-    values = read_pixels(path, rows, cols)
-    # Read before scaling: ZERO_NODATA_LAYERS only applies to nodata pixels,
-    # not to points outside the raster.
-    no_data = values == nodata if nodata is not None else np.zeros(len(values), dtype=bool)
-    values = values * scale + offset
-    values[no_data] = offset if layer_id in ZERO_NODATA_LAYERS else np.nan
-    return values
-
-
 def _process_batch(worklist: pa.Table, layers: list[dict]) -> pa.Table | None:
     """Sample all layers for every row in the worklist.
 
@@ -358,36 +308,10 @@ def _process_batch(worklist: pa.Table, layers: list[dict]) -> pa.Table | None:
             print(f"[warn] unknown layer {layer_id!r} in worklist; skipping")
             return layer_id, None
 
-        if layer_id in DERIVED_FROM_SOIL:
-            vals = soil_texture_array(lats[arr], lons[arr], strict=True)
-        elif layer.get("vector_field"):
-            vec_path = resolve_layer_path(LAYERS_DIR, layer["filename"])
-            if not vec_path.exists():
-                print(f"[warn] {vec_path.name} not found; skipping {layer_id}")
-                return layer_id, None
-            vals = sample_vector_batch(vec_path, layer["vector_field"], lats[arr], lons[arr])
-            vtype = layer.get("value_type", "")
-            if vtype in ("nominal", "ordinal"):
-                valid = _valid_class_ids(layer_id)
-                if valid is not None:
-                    finite = np.isfinite(vals)
-                    int_vals = np.rint(np.where(finite, vals, 0)).astype(np.int64)
-                    vals[finite & ~np.isin(int_vals, np.array(sorted(valid), dtype=np.int64))] = np.nan
-        else:
-            cog_path = resolve_layer_path(LAYERS_DIR, layer["filename"])
-            if not cog_path.exists():
-                print(f"[warn] {cog_path.name} not found; skipping {layer_id}")
-                return layer_id, None
-            scale = layer.get("scale_factor") or 1.0
-            offset = layer.get("add_offset") or 0.0
-            vals = _sample_cog_batch(cog_path, layer_id, lats[arr], lons[arr], scale, offset)
-            vtype = layer.get("value_type", "")
-            if vtype in ("nominal", "ordinal"):
-                valid = _valid_class_ids(layer_id)
-                if valid is not None:
-                    finite = np.isfinite(vals)
-                    int_vals = np.rint(np.where(finite, vals, 0)).astype(np.int64)
-                    vals[finite & ~np.isin(int_vals, np.array(sorted(valid), dtype=np.int64))] = np.nan
+        vals = sample_static_layer(layer, lats[arr], lons[arr], LAYERS_DIR)
+        if vals is None:
+            print(f"[warn] {layer['filename']} not found; skipping {layer_id}")
+            return layer_id, None
 
         full = np.full(len(lats), np.nan, dtype=np.float64)
         full[arr] = vals
@@ -401,10 +325,7 @@ def _process_batch(worklist: pa.Table, layers: list[dict]) -> pa.Table | None:
             return {}
         rows = np.unique(np.concatenate([layer_rows[lid] for lid in terrain_ids]))
         out: dict[str, np.ndarray] = {}
-        for lid, vals in terrain_arrays(lats[rows], lons[rows], terrain_ids, strict=True).items():
-            meta = layer_meta.get(lid) or {}
-            if lid == "elevation" and meta.get("filename"):
-                vals = vals * (meta.get("scale_factor") or 1.0) + (meta.get("add_offset") or 0.0)
+        for lid, vals in sample_terrain_layers([layer_meta.get(lid) or {"id": lid} for lid in terrain_ids], lats[rows], lons[rows]).items():
             out[lid] = np.full(len(lats), np.nan, dtype=np.float64)
             out[lid][rows] = vals
         return out
@@ -466,19 +387,6 @@ def _process_batch(worklist: pa.Table, layers: list[dict]) -> pa.Table | None:
     pa.default_memory_pool().release_unused()
     print(f"[process] batch done  rows_updated={staging.num_rows}  rss={_rss_mb():.0f}MB")
     return staging
-
-
-def _sample_cog(
-    path: Path,
-    layer_id: str,
-    lats: np.ndarray,
-    lons: np.ndarray,
-    scale: float,
-    offset: float,
-) -> list:
-    """Compatibility shim around _sample_cog_batch; returns list[float | None]."""
-    arr = _sample_cog_batch(path, layer_id, lats, lons, scale, offset)
-    return [None if np.isnan(v) else float(v) for v in arr]
 
 
 def _finalize_enrichment(layer_ids: list[str], occurrences_file: Path, staging_dir: Path) -> None:

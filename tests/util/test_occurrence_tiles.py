@@ -15,7 +15,7 @@ import pytest
 
 import scripts.build_occurrence_tiles as builder
 from util import occurrence_tiles as ot
-from util.stats import apply_chained_filters
+from util.stats import apply_chained_filters, compute_annotation_counts
 
 SPECIES = {"taxon_key": "30", "rank": "SPECIES", "path": "G_20/S_30"}
 GENUS = {"taxon_key": "20", "rank": "GENUS", "path": "G_20"}
@@ -34,6 +34,8 @@ def occurrences():
         "coordinateUncertaintyInMeters": 10.0,
         "obscured": "No",
         "rcs": np.where(np.arange(N) % 100 == 0, "Flowers | Fruits", None),
+        "dp": np.where(np.arange(N) % 50 == 0, "gall|track", np.where(np.arange(N) % 50 == 1, "track", "")),
+        "vitality": np.where(np.arange(N) % 100 < 2, "dead", "alive"),
         "eventTimestamp": np.arange(N, dtype="int64"),
         "mediaUrl": None,
         "mediaAttribution": None,
@@ -113,6 +115,25 @@ def test_filter_is_applied_before_thinning(index, occurrences):
     matching = occurrences[occurrences["rcs"].notna()]
     assert set(shown["catalogNumber"]) <= set(matching["catalogNumber"])
     assert set(_cells(shown, 0)) == set(_cells(matching, 0))
+
+
+def test_annotation_counts_are_what_choosing_each_value_gives(index, occurrences):
+    index()
+    if ot._index() is None:
+        assert ot.annotation_counts(SPECIES) == {}
+        return
+    assert ot.annotation_counts(SPECIES) == compute_annotation_counts(occurrences) == {
+        "evidence": {"track": N // 25, "gall": N // 50}, "vitality": {"alive": N // 100 * 98, "dead": N // 50},
+    }
+    for chosen in ("evidence:gall", "evidence:gall|vitality:dead", "vitality:dead", "vitality:undetermined"):
+        filters = ot.OccurrenceFilters(phenology=chosen, start_ts=1000)
+        counts = ot.annotation_counts(SPECIES, filters)
+        assert counts == compute_annotation_counts(occurrences.iloc[1000:], chosen)
+        for name in counts:
+            others = "|".join(t for t in chosen.split("|") if not t.startswith(name))
+            for value, count in counts[name].items():
+                both = ot.OccurrenceFilters(phenology="|".join(filter(None, [others, f"{name}:{value}"])), start_ts=1000)
+                assert ot.summarize(SPECIES, both)["count"] == count
 
 
 def test_filter_with_no_matches_returns_empty_frame(index):
@@ -252,7 +273,9 @@ def test_the_index_answers_like_the_file(occurrences, tmp_path, monkeypatch, lar
             assert got_counts == want_counts
             pd.testing.assert_frame_equal(got.astype(object).where(got.notna(), None), want.astype(object).where(want.notna(), None))
             for filters in (
-                ot.OccurrenceFilters(phenology="flowers"), ot.OccurrenceFilters(location_col="level0Gid", location="USA", start_ts=100),
+                ot.OccurrenceFilters(phenology="flowers"), ot.OccurrenceFilters(phenology="evidence:track|vitality:dead"),
+                ot.OccurrenceFilters(phenology="sex:female"),  # not in this data
+                ot.OccurrenceFilters(location_col="level0Gid", location="USA", start_ts=100),
                 ot.OccurrenceFilters(end_ts=5000, slices=({"variable": "bio1", "ranges": [{"min": 0, "max": 9}, {"min": 20, "max": 30}]},)),
                 ot.OccurrenceFilters(slices=({"variable": "bio1", "class_values": [float(df["bio1"].iloc[1])]},)),
                 ot.OccurrenceFilters(slices=({"variable": "nope", "min": 0, "max": 1},)),

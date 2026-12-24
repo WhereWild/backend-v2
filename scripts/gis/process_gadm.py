@@ -31,6 +31,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from config.config import load_config
+from util.descriptions import TAXON_LOCATIONS_FILE
 from util.memory import DUCKDB_MEMORY_LIMIT
 from util.taxa import load_catalog
 
@@ -291,6 +292,21 @@ def _ancestor_keys(taxon_key: str, parent_map: dict[str, str]) -> list[str]:
     return ancestors
 
 
+def _write_by_taxon(source: Path) -> None:
+    """The same rows sorted by taxon (see util.descriptions.read_taxon_locations)."""
+    dest = source.with_name(TAXON_LOCATIONS_FILE)
+    tmp = dest.with_suffix(".parquet.tmp")
+    con = _duckdb_connect()
+    try:
+        con.execute(f"""
+            COPY (SELECT taxon_key, scope, gid, count FROM read_parquet('{source.as_posix()}') ORDER BY taxon_key, scope, gid)
+            TO '{tmp.as_posix()}' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 50000)
+        """)
+    finally:
+        con.close()
+    tmp.replace(dest)
+
+
 def _build_catalog() -> None:
     out_path = LOCATIONS_DIR / "location_taxa.parquet"
     LOCATIONS_DIR.mkdir(parents=True, exist_ok=True)
@@ -329,6 +345,7 @@ def _build_catalog() -> None:
         "count": pa.array(rows_count, type=pa.int64()),
     })
     pq.write_table(table, out_path)
+    _write_by_taxon(out_path)
     unique_locations = len({(s, g) for s, g, _ in counts})
     print(
         f"Wrote {len(rows_taxon)} rows linking "

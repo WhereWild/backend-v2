@@ -22,10 +22,10 @@ from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
 
-import duckdb
 import httpx
 import pandas as pd
 import psutil
+import pyarrow.compute as pc
 from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
@@ -41,6 +41,7 @@ from scripts.build_tree import _is_usable_license, _normalize_license_url
 from util import citations, descriptions, download, gis, occurrence_tiles, taxa, tiles, units, upload
 from util.rankings import POSITION_FILE
 from util.stats import (
+    ANNOTATION_COLUMNS,
     CATALOG_NUMBER_INDEX_FILE,
     CIRCULAR_STATS_FILE,
     DENSITY_FILE,
@@ -56,13 +57,15 @@ from util.stats import (
     apply_polygon_filter,
     apply_timestamp_filter,
     collect_taxon_df,
+    compute_annotation_counts,
     compute_location_filtered_stats,
     compute_phenology_counts,
     numeric_range_mask,
     parse_polygon_param,
+    phenology_terms,
     read_phenology_counts,
 )
-from util.storage import ParquetStorageProxy
+from util.storage import ParquetStorageProxy, sorted_footer
 from util.taxa import format_common_name, iter_descendants, normalize_name, reload_catalog, taxon_slug
 from util.temporal import load_temporal_layers
 from util.ternary import build_ternary_classification_overlay, composition_group_members
@@ -228,6 +231,25 @@ def _taxon_observation_count(taxon: dict) -> int:
         return 0
 
 
+def _kingdom_key(taxon: dict) -> str:
+    return str([taxon, *taxa.get_ancestors(taxon)][-1]["taxon_key"])
+
+
+def _parse_phenology(phenology: str | None) -> str | None:
+    """The phenology parameter as the filters take it (see util.stats.phenology_terms)."""
+    if not phenology:
+        return None
+    try:
+        terms = phenology_terms(phenology)
+    except ValueError:
+        terms = []
+    if not terms or len(phenology) > 200 or any(
+        value not in _PHENOLOGY_VALUES if column == "rcs" else not value for column, value in terms
+    ):
+        raise HTTPException(status_code=400, detail=f"Invalid phenology value: {phenology!r}")
+    return phenology.strip().lower()
+
+
 def _is_expensive_subtree_taxon(taxon: dict, observation_count: int | None = None) -> bool:
     """True if this taxon's raw-occurrence-subtree endpoints should be
     rejected: rank at/above GENUS (see _EXPENSIVE_SUBTREE_RANKS), or —
@@ -353,13 +375,7 @@ def _scope_taxon_keys(taxon: dict) -> list[str]:
 def _read_occurrences_scoped(taxon: dict, columns: list[str] | None = None) -> pd.DataFrame:
     """Occurrence rows for taxon's scope, read from the consolidated occurrences file."""
     try:
-        schema_names = set(_storage.read_schema(OCCURRENCES_FILE).names)
-    except Exception:
-        return pd.DataFrame()
-    cols = [c for c in columns if c in schema_names] if columns is not None else None
-    keys = _scope_taxon_keys(taxon)
-    try:
-        table = _storage.read_table(OCCURRENCES_FILE, columns=cols, filters=[("taxon_key", "in", keys)])
+        table = _storage.read_rows(OCCURRENCES_FILE, "taxon_key", _scope_taxon_keys(taxon), columns)
     except Exception:
         return pd.DataFrame()
     return table.to_pandas()
@@ -368,10 +384,9 @@ def _read_occurrences_scoped(taxon: dict, columns: list[str] | None = None) -> p
 def _lookup_index_value(taxon: dict, variable_id: str, catalog_number: str) -> float | None:
     """Read an env value for a known observation directly from the consolidated occurrences file."""
     try:
-        tbl = _storage.read_table(
-            OCCURRENCES_FILE,
-            columns=["catalogNumber", variable_id],
-            filters=[("taxon_key", "=", str(taxon["taxon_key"])), ("catalogNumber", "=", catalog_number)],
+        tbl = _storage.read_sorted_table(
+            OCCURRENCES_FILE, ["catalogNumber", variable_id],
+            {"taxon_key": str(taxon["taxon_key"]), "catalogNumber": catalog_number},
         )
         if tbl.num_rows == 0 or variable_id not in tbl.schema.names:
             return None
@@ -492,6 +507,8 @@ def _preload() -> None:
         if (taxa.CATALOG_DIR / "taxon_catalog.pkl").exists():
             taxa.load_catalog()
         occurrence_tiles.preload()
+        if OCCURRENCES_FILE.exists() and not _storage.is_remote:
+            sorted_footer(_storage.current(), OCCURRENCES_FILE, "taxon_key")
         rankings.preload()
     except Exception:  # each is loaded on demand anyway
         logging.getLogger(__name__).exception("preload failed")
@@ -1561,7 +1578,9 @@ def _cached_get_taxon(taxon_id: str, unit_system: str | None, data_version: str)
         # though the whole-taxon /occurrences endpoint rejects it.
         "occurrence_tiles": occurrence_tiles.is_available(),
         # Flowers and fruits: only plants are annotated with these
-        "has_phenology": str([taxon, *taxa.get_ancestors(taxon)][-1]["taxon_key"]) == "P",
+        "has_phenology": _kingdom_key(taxon) == "P",
+        # Life stage, sex, evidence and alive or dead
+        "has_annotations": _kingdom_key(taxon) == "N",
     }
 
 
@@ -1592,36 +1611,18 @@ def _check_all_obscured(taxon: dict, location_gid: str | None) -> bool:
     if not keys:
         return False
     filter_col = _location_filter_col(location_gid) if location_gid else None
-    loc_clause = f'AND o."{filter_col}" = ?' if filter_col else ""
-    loc_params = [location_gid] if filter_col else []
-    con = duckdb.connect()
+    found = False
     try:
-        con.register("descendants", pd.DataFrame({"taxon_key": keys}))
-        has_any_row = con.execute(
-            f"""
-            SELECT 1 FROM read_parquet('{OCCURRENCES_FILE.as_posix()}') o
-            SEMI JOIN descendants d ON o."taxon_key" = d."taxon_key"
-            WHERE 1=1 {loc_clause}
-            LIMIT 1
-            """,
-            loc_params,
-        ).fetchone()
-        if has_any_row is None:
-            return False
-        has_unobscured_row = con.execute(
-            f"""
-            SELECT 1 FROM read_parquet('{OCCURRENCES_FILE.as_posix()}') o
-            SEMI JOIN descendants d ON o."taxon_key" = d."taxon_key"
-            WHERE o."obscured" = 'No' {loc_clause}
-            LIMIT 1
-            """,
-            loc_params,
-        ).fetchone()
-    except duckdb.Error:
+        columns = ["obscured", *([filter_col] if filter_col else [])]
+        for rows in _storage.iter_rows(OCCURRENCES_FILE, "taxon_key", keys, columns):
+            if filter_col:
+                rows = rows.filter(pc.field(filter_col) == location_gid)
+            if pc.any(pc.equal(rows["obscured"], "No")).as_py():
+                return False
+            found = found or len(rows) > 0
+    except Exception:
         return False
-    finally:
-        con.close()
-    return has_unobscured_row is None
+    return found
 
 
 @lru_cache(maxsize=4096)
@@ -2135,9 +2136,7 @@ def get_species_environment(
     if taxon is None:
         raise HTTPException(status_code=404, detail="Taxon not found")
 
-    phenology_norm = phenology.strip().lower() if phenology else None
-    if phenology_norm is not None and phenology_norm not in _PHENOLOGY_VALUES:
-        raise HTTPException(status_code=400, detail=f"Invalid phenology value: {phenology!r}")
+    phenology_norm = _parse_phenology(phenology)
     try:
         polygon_geom = parse_polygon_param(polygon)
     except ValueError as exc:
@@ -2481,9 +2480,7 @@ def _cached_get_species_occurrences(
     if taxon is None:
         raise HTTPException(status_code=404, detail="Taxon not found")
 
-    phenology_norm = phenology.strip().lower() if phenology else None
-    if phenology_norm is not None and phenology_norm not in _PHENOLOGY_VALUES:
-        raise HTTPException(status_code=400, detail=f"Invalid phenology value: {phenology!r}")
+    phenology_norm = _parse_phenology(phenology)
 
     _reject_if_large_taxon(taxon)
 
@@ -2495,6 +2492,8 @@ def _cached_get_species_occurrences(
     extra_cols: list[str] = []
     if filter_col:
         extra_cols.append(filter_col)
+    count_annotations = _kingdom_key(taxon) == "N"
+    extra_cols.extend(ANNOTATION_COLUMNS.values())
     # Always read rcs so we can fall back to live phenology counts if precomputed is missing
     extra_cols.append("rcs")
     extra_cols.append("eventTimestamp")
@@ -2504,6 +2503,7 @@ def _cached_get_species_occurrences(
     ts_min: int | None = None
     ts_max: int | None = None
     pheno_acc: Counter = Counter()
+    annotation_counts: dict[str, dict[str, int]] = {}
 
     df = _read_occurrences_scoped(taxon, columns=occ_columns)
     if df.empty:
@@ -2512,6 +2512,10 @@ def _cached_get_species_occurrences(
         df = _filter_occ_df(df)
         if filter_col is not None and filter_col in df.columns:
             df = df[df[filter_col].astype(str) == str(location)]
+        if count_annotations:
+            annotation_counts = compute_annotation_counts(
+                apply_timestamp_filter(df, start_ts, end_ts) if has_ts else df, phenology_norm,
+            )
         if phenology_norm is not None:
             df = apply_phenology_filter(df, phenology_norm)
         if "eventTimestamp" in df.columns:
@@ -2557,6 +2561,7 @@ def _cached_get_species_occurrences(
         "min_timestamp": ts_min,
         "max_timestamp": ts_max,
         "phenology_counts": pheno_counts,
+        "annotation_counts": annotation_counts,
     }
 
 
@@ -2577,9 +2582,7 @@ def _occurrence_filters(
     location: str | None, phenology: str | None, start_ts: int | None, end_ts: int | None,
     slices: list[dict] | None = None,
 ) -> occurrence_tiles.OccurrenceFilters:
-    phenology_norm = phenology.strip().lower() if phenology else None
-    if phenology_norm is not None and phenology_norm not in _PHENOLOGY_VALUES:
-        raise HTTPException(status_code=400, detail=f"Invalid phenology value: {phenology!r}")
+    phenology_norm = _parse_phenology(phenology)
     return occurrence_tiles.OccurrenceFilters(
         location_col=_location_filter_col(location) if location is not None else None,
         location=location, phenology=phenology_norm, start_ts=start_ts, end_ts=end_ts,
@@ -2723,9 +2726,13 @@ def _cached_occurrence_summary(
     start_ts: int | None, end_ts: int | None, extra: str | None, unit_system: str | None, data_version: str,
 ) -> dict:
     taxon = _occurrence_tile_taxon(taxon_id)
-    return occurrence_tiles.summarize(taxon, _occurrence_filters(
+    filters = _occurrence_filters(
         location, phenology, start_ts, end_ts, _parse_extra_variable_filters(extra, unit_system),
-    ))
+    )
+    return {
+        **occurrence_tiles.summarize(taxon, filters),
+        "annotation_counts": occurrence_tiles.annotation_counts(taxon, filters) if _kingdom_key(taxon) == "N" else {},
+    }
 
 
 @app.get("/species/{taxon_id}/occurrences/summary")
@@ -2737,7 +2744,7 @@ def get_species_occurrence_summary(
     extra: str | None = None, unit_system: str | None = None,
 ):
     """The whole-taxon figures a set of tiles can't provide: total count, time
-    range, and phenology counts under the same filters."""
+    range, and phenology and annotation counts under the same filters."""
     return _cached_occurrence_summary(taxon_id, location, phenology, start_ts, end_ts, extra, unit_system, _DATA_VERSION)
 
 
@@ -2811,7 +2818,7 @@ def _cached_get_species_locations(
 
     taxon_key = str(taxon["taxon_key"])
     try:
-        table = _storage.read_table(_LOC_TAXA_PATH, filters=[("taxon_key", "=", taxon_key)])
+        table = descriptions.read_taxon_locations(_storage, _LOC_TAXA_PATH, taxon_key)
     except Exception:
         return []
 
@@ -3060,9 +3067,7 @@ def get_species_environment_slice(
     if taxon is None:
         raise HTTPException(status_code=404, detail="Taxon not found")
     _reject_if_large_taxon(taxon)
-    phenology_norm = phenology.strip().lower() if phenology else None
-    if phenology_norm is not None and phenology_norm not in _PHENOLOGY_VALUES:
-        raise HTTPException(status_code=400, detail=f"Invalid phenology value: {phenology!r}")
+    phenology_norm = _parse_phenology(phenology)
     try:
         polygon_geom = parse_polygon_param(polygon)
     except ValueError as exc:
@@ -3124,9 +3129,7 @@ def get_species_environment_class_samples(
     if taxon is None:
         raise HTTPException(status_code=404, detail="Taxon not found")
     _reject_if_large_taxon(taxon)
-    phenology_norm = phenology.strip().lower() if phenology else None
-    if phenology_norm is not None and phenology_norm not in _PHENOLOGY_VALUES:
-        raise HTTPException(status_code=400, detail=f"Invalid phenology value: {phenology!r}")
+    phenology_norm = _parse_phenology(phenology)
     try:
         polygon_geom = parse_polygon_param(polygon)
     except ValueError as exc:

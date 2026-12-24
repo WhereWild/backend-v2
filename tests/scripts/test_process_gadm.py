@@ -16,6 +16,8 @@ import pytest
 
 import scripts.gis.process_gadm as pg
 from config.config import load_config
+from util.descriptions import read_taxon_locations
+from util.storage import ParquetStorage
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -363,6 +365,11 @@ def test_build_catalog(tmp_path, monkeypatch):
     assert "3" in taxon_keys
     assert "2" in taxon_keys
     assert "1" in taxon_keys
+    by_taxon = pq.read_table(tmp_path / "locations" / "taxon_locations.parquet").to_pandas()
+    assert by_taxon["taxon_key"].is_monotonic_increasing
+    for key, rows in df.groupby("taxon_key"):
+        found = read_taxon_locations(ParquetStorage("local", tmp_path, tmp_path, None, None, None), out, key).to_pandas()
+        assert sorted(found.itertuples(index=False, name=None)) == sorted(rows[["scope", "gid", "count"]].itertuples(index=False, name=None))
 
 
 def test_build_catalog_no_data(tmp_path, monkeypatch, capsys):

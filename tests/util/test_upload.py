@@ -7,16 +7,20 @@ import json
 import shutil
 import zipfile
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
+import geopandas as gpd
 import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+import rasterio
+import shapely
 from fastapi import HTTPException
 
 import util.upload as up
+from scripts import enrich_tree
 
 # ---------------------------------------------------------------------------
 # _norm
@@ -241,47 +245,6 @@ def test_check_reserved_columns_conflict_raises():
 
 
 # ---------------------------------------------------------------------------
-# _sample_layer
-# ---------------------------------------------------------------------------
-
-def _make_rasterio_sample_mock(values: list[float], nodata=None):
-    mock_ds = MagicMock()
-    mock_ds.nodata = nodata
-    mock_ds.sample.return_value = [[v] for v in values]
-    mock_open = MagicMock()
-    mock_open.return_value.__enter__.return_value = mock_ds
-    mock_open.return_value.__exit__.return_value = False
-    return mock_open, mock_ds
-
-
-def test_sample_layer_returns_scaled_values():
-    lats = np.array([45.0, 46.0])
-    lons = np.array([-120.0, -121.0])
-    mock_open, _ = _make_rasterio_sample_mock([10.0, 20.0])
-    with patch("util.upload.rasterio.open", mock_open):
-        result = up._sample_layer(Path("x.tif"), lats, lons, 2.0, 1.0, None)
-    assert result == [pytest.approx(21.0), pytest.approx(41.0)]
-
-
-def test_sample_layer_nodata_returns_none():
-    lats = np.array([45.0])
-    lons = np.array([-120.0])
-    mock_open, _ = _make_rasterio_sample_mock([-9999.0], nodata=-9999.0)
-    with patch("util.upload.rasterio.open", mock_open):
-        result = up._sample_layer(Path("x.tif"), lats, lons, 1.0, 0.0, None)
-    assert result == [None]
-
-
-def test_sample_layer_explicit_nodata_overrides_ds_nodata():
-    lats = np.array([45.0])
-    lons = np.array([-120.0])
-    mock_open, mock_ds = _make_rasterio_sample_mock([0.0], nodata=99.0)
-    with patch("util.upload.rasterio.open", mock_open):
-        result = up._sample_layer(Path("x.tif"), lats, lons, 1.0, 0.0, nodata=0.0)
-    assert result == [None]
-
-
-# ---------------------------------------------------------------------------
 # _load_legend
 # ---------------------------------------------------------------------------
 
@@ -361,48 +324,46 @@ def test_enrich_with_gis_empty_df_returns_copy():
     assert result.empty
 
 
-def test_enrich_with_gis_adds_layer_column():
-    df = pd.DataFrame({"decimalLatitude": [45.0, 46.0], "decimalLongitude": [-120.0, -121.0]})
-    fake = [({"id": "bio1", "filename": "bio1.tif", "scale_factor": 1.0, "add_offset": 0.0},
-             {"id": "bioclimate", "display_name": "Bioclimatic"})]
-    mock_path = MagicMock()
-    mock_path.exists.return_value = True
-    with patch("util.upload.load_layers_with_category", return_value=fake), \
-         patch("util.upload.LAYERS_DIR") as mock_dir, \
-         patch("util.upload._sample_layer", return_value=[1.0, 2.0]), \
-         patch("util.upload.hilbert_index", return_value=0):
-        mock_dir.__truediv__ = lambda _self, x: mock_path
+def _write_layer(path, value, nodata=65535.0):
+    with rasterio.open(
+        path, "w", driver="GTiff", width=360, height=180, count=1, dtype="float32", crs="EPSG:4326", nodata=nodata,
+        transform=rasterio.transform.from_origin(-180, 90, 1, 1),
+    ) as ds:
+        data = np.full((180, 360), value, dtype="float32")
+        data[:, 180:] = nodata
+        ds.write(data, 1)
+
+
+def test_enrich_with_gis_gives_the_values_the_rebuild_gives(tmp_path):
+    """Both sample with util.gis.sample_static_layer."""
+    layers = [
+        {"id": "bio1", "filename": "bio1.tif", "scale_factor": 0.1, "add_offset": -273.15, "value_type": "interval"},
+        {"id": "kg2", "filename": "kg2.tif", "value_type": "nominal"},
+        {"id": "swe", "filename": "swe.tif", "scale_factor": 0.1, "value_type": "ratio"},
+        {"id": "gone", "filename": "gone.tif", "value_type": "ratio"},
+        {"id": "broken", "filename": "broken.tif", "value_type": "ratio"},
+    ]
+    for layer_id, value in (("bio1", 2731), ("kg2", 99), ("swe", 7)):  # 99 isn't a climate class
+        _write_layer(tmp_path / f"{layer_id}.tif", value)
+    (tmp_path / "broken.tif").write_bytes(b"no raster")
+    df = pd.DataFrame({"decimalLatitude": [45.0, 46.0, 0.0], "decimalLongitude": [-120.0, 100.0, -20.5]}, index=[5, 2, 9])
+    with patch("util.upload.load_layers_with_category", return_value=[(layer, {"id": "x"}) for layer in layers]), \
+         patch("util.upload.LAYERS_DIR", tmp_path):
         result = up.enrich_with_gis(df)
-    assert "bio1" in result.columns
+    assert result.index.tolist() == [5, 2, 9]
+    assert not {"gone", "broken"} & set(result.columns)
+    np.testing.assert_allclose(result["bio1"], [-0.05, np.nan, -0.05], atol=1e-4)
+    assert result["kg2"].isna().all()
+    np.testing.assert_allclose(result["swe"], [0.7, 0.0, 0.7], atol=1e-6)
 
-
-def test_enrich_with_gis_skips_missing_cog():
-    df = pd.DataFrame({"decimalLatitude": [45.0], "decimalLongitude": [-120.0]})
-    fake = [({"id": "bio1", "filename": "bio1.tif", "scale_factor": 1.0, "add_offset": 0.0},
-             {"id": "bioclimate", "display_name": "Bioclimatic"})]
-    mock_path = MagicMock()
-    mock_path.exists.return_value = False
-    with patch("util.upload.load_layers_with_category", return_value=fake), \
-         patch("util.upload.LAYERS_DIR") as mock_dir, \
-         patch("util.upload.hilbert_index", return_value=0):
-        mock_dir.__truediv__ = lambda _self, x: mock_path
-        result = up.enrich_with_gis(df)
-    assert "bio1" not in result.columns
-
-
-def test_enrich_with_gis_sample_exception_skipped():
-    df = pd.DataFrame({"decimalLatitude": [45.0], "decimalLongitude": [-120.0]})
-    fake = [({"id": "bio1", "filename": "bio1.tif", "scale_factor": 1.0, "add_offset": 0.0},
-             {"id": "bioclimate", "display_name": "Bioclimatic"})]
-    mock_path = MagicMock()
-    mock_path.exists.return_value = True
-    with patch("util.upload.load_layers_with_category", return_value=fake), \
-         patch("util.upload.LAYERS_DIR") as mock_dir, \
-         patch("util.upload._sample_layer", side_effect=RuntimeError("oops")), \
-         patch("util.upload.hilbert_index", return_value=0):
-        mock_dir.__truediv__ = lambda _self, x: mock_path
-        result = up.enrich_with_gis(df)
-    assert "bio1" not in result.columns
+    worklist = pa.table({
+        "row_nr": [0, 1, 2], "hilbertIdx": [3, 1, 2], "decimalLatitude": df["decimalLatitude"].to_numpy(),
+        "decimalLongitude": df["decimalLongitude"].to_numpy(), "missingLayers": [["bio1", "kg2", "swe"]] * 3,
+    }).rename_columns([enrich_tree.ROW_COL, "hilbertIdx", "decimalLatitude", "decimalLongitude", "missingLayers"])
+    with patch.object(enrich_tree, "LAYERS_DIR", tmp_path):
+        rebuild = enrich_tree._process_batch(worklist, layers).to_pandas().sort_values(enrich_tree.ROW_COL)
+    for layer_id in ("bio1", "kg2", "swe"):
+        np.testing.assert_array_equal(rebuild[layer_id].to_numpy(dtype=float), result[layer_id].to_numpy())
 
 
 # ---------------------------------------------------------------------------
@@ -1379,3 +1340,26 @@ def test_uploads_of_many_places_go_without_the_longest_windows(weather_files, mo
     assert up._affordable_windows(_places(2), layer)[-1] == 8760
     assert 168 <= up._affordable_windows(_places(100), layer)[-1] < 8760
     assert up._affordable_windows(_places(480), layer)[-1] == 168
+
+
+# ---------------------------------------------------------------------------
+# enrich_with_gadm
+# ---------------------------------------------------------------------------
+
+def test_enrich_with_gadm_finds_the_region_of_every_point(tmp_path):
+    regions = gpd.GeoDataFrame(
+        {"GID_0": ["AAA", "AAA", "BBB"], "GID_1": ["AAA.1_1", "AAA.2_1", None], "GID_2": ["AAA.1.1_1", None, None]},
+        geometry=[shapely.box(0, 0, 5, 5), shapely.box(5, 0, 10, 5), shapely.box(100, 0, 110, 5)], crs="EPSG:4326",
+    )
+    regions.to_file(tmp_path / "gadm.gpkg", layer="gadm_410", driver="GPKG")
+    df = pd.DataFrame(
+        {"decimalLatitude": [1.0, 2.0, 3.0, 50.0], "decimalLongitude": [105.0, 1.0, 7.0, 50.0]}, index=[7, 3, 5, 1],
+    )
+    with patch("util.upload._GADM_PATH", tmp_path / "gadm.gpkg"):
+        result = up.enrich_with_gadm(df)
+    assert result.index.tolist() == [7, 3, 5, 1]
+    assert result["level0Gid"].tolist() == ["BBB", "AAA", "AAA", None]
+    assert result["level1Gid"].tolist() == [None, "AAA.1_1", "AAA.2_1", None]
+    assert result["locationGid"].tolist() == ["BBB", "AAA.1.1_1", "AAA.2_1", None]
+    with patch("util.upload._GADM_PATH", tmp_path / "none.gpkg"):
+        assert "level0Gid" not in up.enrich_with_gadm(df)

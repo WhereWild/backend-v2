@@ -4,7 +4,10 @@
 
 from __future__ import annotations
 
+import functools
+import json
 import os
+import re
 import threading
 from collections.abc import Collection
 from concurrent.futures import ThreadPoolExecutor
@@ -19,6 +22,7 @@ import rasterio.windows
 # Ensure GDAL block cache is generous for the terrain tile reads.
 os.environ.setdefault("GDAL_CACHEMAX", "4096")
 
+from config.config import ZERO_NODATA_LAYERS
 from util.remote_layers import READERS, is_remote, retry_reads
 from util.temporal import (
     _LAPSE_RATE,
@@ -992,3 +996,75 @@ def hilbert_index(latitude: float, longitude: float) -> int:
             x, y = y, x
         s >>= 1
     return d
+
+
+# ---------------------------------------------------------------------------
+# Every static layer, for the rebuild's enrichment and for uploads alike
+# ---------------------------------------------------------------------------
+
+_LEGENDS_DIR = Path("config/gis/legends")
+
+
+@functools.cache
+def _valid_class_ids(layer_id: str) -> frozenset[int] | None:
+    """Return valid class IDs from the legend file, or None if no legend exists."""
+    base_id = re.sub(r'_(avg|sum|mode|mean|min|max)_\d+h$', '', layer_id)
+    legend_path = _LEGENDS_DIR / f"{base_id}_legend.json"
+    if not legend_path.exists():
+        return None
+    try:
+        classes = json.loads(legend_path.read_text()).get("classes", [])
+        return frozenset(int(c["id"]) for c in classes if "id" in c)
+    except Exception:
+        return None
+
+
+def sample_raster(
+    path: Path, layer_id: str, lats: np.ndarray, lons: np.ndarray, scale: float, offset: float,
+) -> np.ndarray:
+    """A raster's values at the given coordinates, as float64 (NaN = nodata or
+    outside the raster). Raises if it can't be read."""
+    if len(lats) == 0:
+        return np.empty(0, dtype=np.float64)
+    with retry_reads(path, rasterio.open, path) as ds:
+        nodata = ds.nodata
+        rows, cols = rowcol(ds, lats, lons)
+    values = read_pixels(path, rows, cols)
+    # Read before scaling: ZERO_NODATA_LAYERS only applies to nodata pixels,
+    # not to points outside the raster.
+    no_data = values == nodata if nodata is not None else np.zeros(len(values), dtype=bool)
+    values = values * scale + offset
+    values[no_data] = offset if layer_id in ZERO_NODATA_LAYERS else np.nan
+    return values
+
+
+def sample_static_layer(layer: dict, lats: np.ndarray, lons: np.ndarray, layers_dir: Path = LAYERS_DIR) -> np.ndarray | None:
+    """A layer's value at every point (NaN: none there), or None if its file
+    isn't there. For all but terrain: see sample_terrain_layers. Raises if a
+    read fails."""
+    if layer["id"] in DERIVED_FROM_SOIL:
+        return soil_texture_array(lats, lons, strict=True)
+    path = resolve_layer_path(layers_dir, layer["filename"])
+    if not path.exists():
+        return None
+    if layer.get("vector_field"):
+        values = sample_vector_batch(path, layer["vector_field"], lats, lons)
+    else:
+        values = sample_raster(
+            path, layer["id"], lats, lons, layer.get("scale_factor") or 1.0, layer.get("add_offset") or 0.0,
+        )
+    if layer.get("value_type") in ("nominal", "ordinal") and (valid := _valid_class_ids(layer["id"])) is not None:
+        finite = np.isfinite(values)
+        classes = np.rint(np.where(finite, values, 0)).astype(np.int64)
+        values[finite & ~np.isin(classes, np.array(sorted(valid), dtype=np.int64))] = np.nan
+    return values
+
+
+def sample_terrain_layers(layers: list[dict], lats: np.ndarray, lons: np.ndarray) -> dict[str, np.ndarray]:
+    """{layer id: values} of elevation and the layers derived from it, from one
+    pass over elevation.tif. Raises if a read fails."""
+    out = terrain_arrays(lats, lons, [layer["id"] for layer in layers], strict=True)
+    for layer in layers:
+        if layer["id"] == "elevation" and layer.get("filename"):
+            out["elevation"] = out["elevation"] * (layer.get("scale_factor") or 1.0) + (layer.get("add_offset") or 0.0)
+    return out

@@ -12,9 +12,10 @@ import shutil
 import tempfile
 import threading
 from bisect import bisect_left, bisect_right
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import lru_cache, reduce
+from operator import and_
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -117,14 +118,37 @@ class ParquetStorage:
                 if (stats := footer.row_group(g).column(column).statistics) is None
                 or not stats.has_min_max or stats.min <= equal[key] <= stats.max
             ]
+        wanted = reduce(and_, (pc.field(key) == value for key, value in equal.items()))
+        yield from self._iter_groups(path, footer, groups, columns, keys, wanted, row_groups)
+
+    def read_rows(self, path: Path, key: str, values: Iterable[str], columns: list[str] | None = None) -> pa.Table:
+        """The rows whose `key` is one of `values`, from a file sorted by `key`,
+        with those of the columns that it has. The footer is kept, like
+        read_sorted_table's: that of the occurrences takes 1.7 GB of memory."""
+        return pa.concat_tables(self.iter_rows(path, key, values, columns))
+
+    def iter_rows(
+        self, path: Path, key: str, values: Iterable[str], columns: list[str] | None = None, row_groups: int = 20,
+    ) -> Iterator[pa.Table]:
+        """read_rows' rows in file order, some row groups at a time."""
+        footer, lows, highs = sorted_footer(self, path, key)
+        values = list(values)
+        groups = sorted({g for v in values for g in range(bisect_left(highs, v), bisect_right(lows, v))})
+        present = footer.schema.to_arrow_schema().names
+        columns = present if columns is None else [c for c in dict.fromkeys(columns) if c in present]
+        wanted = pc.field(key).isin(pa.array(values, type=pa.string()))
+        yield from self._iter_groups(path, footer, groups, columns, [key], wanted, row_groups)
+
+    def _iter_groups(
+        self, path: Path, footer: pq.FileMetaData, groups: list[int], columns: list[str], keys: list[str],
+        wanted: pc.Expression, row_groups: int,
+    ) -> Iterator[pa.Table]:
         with pq.ParquetFile(self.resolve(path), metadata=footer, filesystem=self.filesystem) as file:
             for start in range(0, max(len(groups), 1), row_groups):
                 table = file.read_row_groups(
                     groups[start:start + row_groups], columns=list(dict.fromkeys([*columns, *keys])),
                 )
-                for key, value in equal.items():
-                    table = table.filter(pc.field(key) == value)
-                yield table.select(columns)
+                yield table.filter(wanted).select(columns)
 
     def read_metadata(self, path: Path):
         resolved = self.resolve(path)
@@ -198,8 +222,14 @@ def sorted_footer(storage: ParquetStorage, path: Path, key: str) -> tuple[pq.Fil
             _sorted_footers.pop(path, None)
             footer = storage.read_metadata(path)
             column = footer.schema.names.index(key)
-            stats = [footer.row_group(g).column(column).statistics for g in range(footer.num_row_groups)]
-            kept = _sorted_footers[path] = (modified, (footer, [s.min for s in stats], [s.max for s in stats]))
+            lows: list = []
+            highs: list = []
+            for g in range(footer.num_row_groups):
+                stats = footer.row_group(g).column(column).statistics
+                known = stats is not None and stats.has_min_max  # not without rows
+                lows.append(stats.min if known else highs[-1] if highs else "")
+                highs.append(stats.max if known else lows[-1])
+            kept = _sorted_footers[path] = (modified, (footer, lows, highs))
         return kept[1]
 
 

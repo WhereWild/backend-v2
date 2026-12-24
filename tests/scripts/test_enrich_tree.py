@@ -15,6 +15,7 @@ import rasterio.errors
 import rasterio.transform
 
 import scripts.enrich_tree as et
+from util import gis
 from util.isolation import run_isolated
 
 # ---------------------------------------------------------------------------
@@ -290,52 +291,52 @@ def test_scope_taxon_keys_partial_unknown_root_returns_found_subset(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# _sample_cog
+# util.gis.sample_raster
 # ---------------------------------------------------------------------------
 
-def test_sample_cog_empty():
-    result = et._sample_cog(Path("x.tif"), "bio1", np.array([]), np.array([]), 1.0, 0.0)
-    assert result == []
+def test_sample_raster_empty():
+    result = gis.sample_raster(Path("x.tif"), "bio1", np.array([]), np.array([]), 1.0, 0.0)
+    assert len(result) == 0
 
 
-def test_sample_cog_applies_scale_offset(tmp_path):
+def test_sample_raster_applies_scale_offset(tmp_path):
     path = _write_raster(tmp_path / "bio1.tif", [2731.0, 2830.0], nodata=65535.0)
     lats = np.array([40.0, 41.0])
     lons = np.array([-105.0, -106.0])
-    result = et._sample_cog(path, "bio1", lats, lons, 0.1, -273.15)
+    result = gis.sample_raster(path, "bio1", lats, lons, 0.1, -273.15)
     assert pytest.approx(result[0], abs=0.01) == 2731.0 * 0.1 - 273.15
     assert pytest.approx(result[1], abs=0.01) == 2830.0 * 0.1 - 273.15
 
 
-def test_sample_cog_nodata_becomes_none(tmp_path):
+def test_sample_raster_nodata_becomes_nan(tmp_path):
     path = _write_raster(tmp_path / "bio1.tif", [65535.0], nodata=65535.0)
     lats = np.array([40.0])
     lons = np.array([-105.0])
-    result = et._sample_cog(path, "bio1", lats, lons, 0.1, -273.15)
-    assert result == [None]
+    result = gis.sample_raster(path, "bio1", lats, lons, 0.1, -273.15)
+    assert np.isnan(result).tolist() == [True]
 
 
-def test_sample_cog_swe_nodata_becomes_zero(tmp_path):
+def test_sample_raster_swe_nodata_becomes_zero(tmp_path):
     path = _write_raster(tmp_path / "swe.tif", [65535.0], nodata=65535.0)
     lats = np.array([40.0])
     lons = np.array([-105.0])
-    result = et._sample_cog(path, "swe", lats, lons, 0.1, 0.0)
+    result = gis.sample_raster(path, "swe", lats, lons, 0.1, 0.0)
     assert result == [0.0]
 
 
-def test_sample_cog_no_nodata(tmp_path):
+def test_sample_raster_no_nodata(tmp_path):
     path = _write_raster(tmp_path / "kg2.tif", [5.0], nodata=None)
     lats = np.array([40.0])
     lons = np.array([-105.0])
-    result = et._sample_cog(path, "kg2", lats, lons, 1.0, 0.0)
+    result = gis.sample_raster(path, "kg2", lats, lons, 1.0, 0.0)
     assert result == [5.0]
 
 
-def test_sample_cog_nominal_no_transform(tmp_path):
+def test_sample_raster_nominal_no_transform(tmp_path):
     path = _write_raster(tmp_path / "kg2.tif", [15.0], nodata=65535.0)
     lats = np.array([40.0])
     lons = np.array([-105.0])
-    result = et._sample_cog(path, "kg2", lats, lons, 1.0, 0.0)
+    result = gis.sample_raster(path, "kg2", lats, lons, 1.0, 0.0)
     assert result == [15.0]
 
 
@@ -441,7 +442,7 @@ def test_process_batch_derived_slope_success(tmp_path):
 
     with patch.object(et, "LAYERS_DIR", layers_dir), \
          patch.object(et, "DERIVED_FROM_ELEVATION", frozenset({"slope"})), \
-         patch.object(et, "terrain_arrays", return_value={"slope": np.array([5.5, 12.0])}):
+         patch.object(gis, "terrain_arrays", return_value={"slope": np.array([5.5, 12.0])}):
         staging = et._process_batch(worklist, layers)
     vals = dict(zip(staging.column("row_idx").to_pylist(), staging.column("slope").to_pylist()))
     assert pytest.approx(vals[0]) == 5.5
@@ -456,7 +457,7 @@ def test_process_batch_derived_heat_load_success(tmp_path):
     (layers_dir / "elevation.tif").touch()
 
     with patch.object(et, "LAYERS_DIR", layers_dir), \
-         patch.object(et, "terrain_arrays", return_value={"heat_load": np.array([0.25, 0.95])}):
+         patch.object(gis, "terrain_arrays", return_value={"heat_load": np.array([0.25, 0.95])}):
         staging = et._process_batch(worklist, layers)
     vals = dict(zip(staging.column("row_idx").to_pylist(), staging.column("heat_load").to_pylist()))
     assert pytest.approx(vals[0]) == 0.25
@@ -477,7 +478,7 @@ def test_process_batch_combined_terrain_pass_includes_derived_terrain(tmp_path):
         "plan_curvature": [-0.003, 0.002], "profile_curvature": [0.001, -0.004],
     }
     with patch.object(et, "LAYERS_DIR", layers_dir), \
-         patch.object(et, "terrain_arrays", return_value={k: np.array(v) for k, v in fake.items()}) as mock:
+         patch.object(gis, "terrain_arrays", return_value={k: np.array(v) for k, v in fake.items()}) as mock:
         staging = et._process_batch(worklist, layers)
     assert mock.call_count == 1
     assert set(mock.call_args.args[2]) == set(ids)

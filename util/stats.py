@@ -29,7 +29,6 @@ from collections import Counter, OrderedDict
 from collections.abc import Iterable, Iterator
 from pathlib import Path
 
-import duckdb
 import numpy as np
 import pandas as pd
 import pyarrow as pa
@@ -79,26 +78,7 @@ _OCC_BASE_COLS: frozenset[str] = frozenset({
 })
 
 
-_conn_local = threading.local()
-
-
-def _get_connection() -> duckdb.DuckDBPyConnection:
-    """One DuckDB connection per thread, reused across calls.
-
-    compute_taxon_stats runs once per taxon (hundreds of thousands at full
-    scale) — opening a fresh connection every call was a real, measurable
-    per-call cost multiplied by every taxon in the tree. STATS_WORKERS=1
-    means this is single-threaded in the batch pipeline; in the live API
-    each request thread gets its own connection, so no locking is needed.
-    """
-    conn = getattr(_conn_local, "conn", None)
-    if conn is None:
-        conn = duckdb.connect()
-        _conn_local.conn = conn
-    return conn
-
-
-_schema_cache: dict[str, tuple[float, set[str]]] = {}
+_LOCAL_STORAGE = ParquetStorage("local", Path("data"), Path("."), None, None, None)
 
 # Populated only for the run_stats() batch pass (see preload_stats_occurrence_cache
 # below, called from scripts/process_tree.py) — never touched by
@@ -135,25 +115,6 @@ _stats_rg_cache: OrderedDict[int, tuple[pd.DataFrame, dict[str, slice]]] = Order
 _STATS_RG_CACHE_SIZE = 3
 
 
-def _occurrences_schema_names() -> set[str]:
-    """Column names in OCCURRENCES_FILE, cached and invalidated on mtime change.
-
-    _select_cols used to call pq.read_schema on every single call — another
-    per-taxon disk read multiplied across the whole tree.
-    """
-    try:
-        mtime = OCCURRENCES_FILE.stat().st_mtime
-    except OSError:
-        return set()
-    key = str(OCCURRENCES_FILE)
-    cached = _schema_cache.get(key)
-    if cached is not None and cached[0] == mtime:
-        return cached[1]
-    names = set(pq.read_schema(OCCURRENCES_FILE).names)
-    _schema_cache[key] = (mtime, names)
-    return names
-
-
 def _scope_taxon_keys(taxon: TaxonRecord, *, include_self: bool) -> list[str]:
     """taxon_keys of taxon's descendants (and optionally itself), from the in-memory catalog.
 
@@ -177,18 +138,6 @@ def _scope_taxon_keys(taxon: TaxonRecord, *, include_self: bool) -> list[str]:
             if t["path"] == prefix or t["path"].startswith(prefix + "/")
         ]
     return [str(t["taxon_key"]) for t in catalog.values() if t["path"].startswith(prefix + "/")]
-
-
-def _select_cols(columns: list[str] | None) -> str:
-    """Column list for a SELECT, restricted to columns actually present in the
-    file — callers pass in the full set of columns they might want (base cols
-    + whatever GIS layers are being processed), but not every occurrence file
-    necessarily has every optional base column populated yet."""
-    if columns is None:
-        return "*"
-    existing = _occurrences_schema_names()
-    present = [c for c in columns if c in existing]
-    return ", ".join(f'"{c}"' for c in present)
 
 
 def _row_groups_for_key(key: str) -> list[int]:
@@ -263,22 +212,12 @@ def _read_own_rows(taxon_key: str, columns: list[str] | None = None) -> pa.Table
     """Rows for exactly this taxon (no descendants). Local storage only."""
     if not OCCURRENCES_FILE.exists():
         return pa.table({})
-    col_list = _select_cols(columns)
-    con = _get_connection()
-    return con.execute(
-        f'SELECT {col_list} FROM read_parquet(\'{OCCURRENCES_FILE.as_posix()}\') WHERE "taxon_key" = ?',
-        [str(taxon_key)],
-    ).to_arrow_table()
+    return _read_rows_for_keys([str(taxon_key)], columns)
 
 
 def _read_rows_for_keys(keys: list[str], columns: list[str] | None = None) -> pa.Table:
-    col_list = _select_cols(columns)
-    con = _get_connection()
-    con.register("scope_keys", pa.table({"taxon_key": pa.array(keys, type=pa.string())}))
-    return con.execute(
-        f"SELECT {col_list} FROM read_parquet('{OCCURRENCES_FILE.as_posix()}') "
-        'WHERE "taxon_key" IN (SELECT "taxon_key" FROM scope_keys)'
-    ).to_arrow_table()
+    """With those of the columns that the file has: not every occurrences file has all optional ones."""
+    return _LOCAL_STORAGE.read_rows(OCCURRENCES_FILE, "taxon_key", keys, columns)
 
 
 def preload_stats_occurrence_cache(layer_meta: dict[str, dict]) -> bool:
@@ -411,15 +350,51 @@ def _read_subtree_rows_via_storage(
     return filtered if filtered.num_rows > 0 else None
 
 
+# What observers note about animals besides the phenology of plants: the name the
+# API has for it, and its column. Values are separated by "|" like those of rcs.
+ANNOTATION_COLUMNS = {"life_stage": "lifeStage", "sex": "sex", "evidence": "dp", "vitality": "vitality"}
+
+
+def phenology_terms(phenology: str) -> list[tuple[str, str]]:
+    """The (column, value) pairs that a phenology filter wants an observation to
+    have, all of them: "flowers", or annotations as in "sex:female|evidence:track"."""
+    terms = []
+    for term in phenology.strip().lower().split("|"):
+        name, named, value = term.partition(":")
+        if named and name.strip() not in ANNOTATION_COLUMNS:
+            raise ValueError(f"unknown annotation {name!r}")
+        terms.append((ANNOTATION_COLUMNS[name.strip()], value.strip()) if named else ("rcs", name.strip()))
+    return terms
+
+
+def _split_values(text: object) -> set[str]:
+    return {part for v in text.split("|") if (part := v.strip().lower())} if isinstance(text, str) else set()
+
+
+def _with_terms(df: pd.DataFrame, terms: list[tuple[str, str]]) -> pd.DataFrame:
+    for column, value in terms:
+        if column not in df.columns:
+            return df.iloc[0:0]
+        df = df.loc[[value in _split_values(text) for text in df[column]]]
+    return df
+
+
 def apply_phenology_filter(df: pd.DataFrame, phenology: str) -> pd.DataFrame:
-    """Keep rows where the rcs column contains phenology (pipe-separated match)."""
-    if "rcs" not in df.columns:
-        return df.iloc[0:0]
-    pheno_lower = phenology.strip().lower()
-    mask = df["rcs"].apply(
-        lambda val: isinstance(val, str) and pheno_lower in {v.strip().lower() for v in val.split("|")}
-    )
-    return df.loc[mask]
+    """Keep the rows that have every one of phenology_terms."""
+    return _with_terms(df, phenology_terms(phenology))
+
+
+def compute_annotation_counts(df: pd.DataFrame, phenology: str | None = None) -> dict[str, dict[str, int]]:
+    """{annotation: {value: count}}, the most frequent first. What `phenology` says of
+    the other annotations applies: each count is what choosing that value gives."""
+    terms = phenology_terms(phenology) if phenology else []
+    counts = {
+        name: Counter(
+            value for text in _with_terms(df, [t for t in terms if t[0] != column])[column] for value in _split_values(text)
+        )
+        for name, column in ANNOTATION_COLUMNS.items() if column in df.columns
+    }
+    return {name: dict(found.most_common()) for name, found in counts.items() if found}
 
 
 def apply_timestamp_filter(
@@ -1736,9 +1711,8 @@ def collect_taxon_df(taxon: TaxonRecord, storage: ParquetStorage | None = None) 
     ``storage`` is accepted for callers that always pass the app's storage
     proxy (e.g. main.py); it's only actually needed for genuinely remote
     storage (B2/S3) — for local storage, even when a storage object is
-    passed, this queries the consolidated occurrences file directly via
-    DuckDB instead, since that's faster than the full-read-then-mask
-    fallback ``_read_subtree_rows_via_storage`` uses.
+    passed, this reads only the row groups with these taxa, which is
+    faster than the full-read-then-mask fallback ``_read_subtree_rows_via_storage`` uses.
     """
     rank = taxon["rank"]
     is_leaf = rank in CONFIG.subspecies_equivalents

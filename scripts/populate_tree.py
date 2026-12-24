@@ -104,6 +104,8 @@ SCHEMA = pa.schema([
     ("dp",                            pa.string()),
     ("vitality",                      pa.string()),
     ("rcs",                           pa.string()),
+    ("lifeStage",                     pa.string()),
+    ("sex",                           pa.string()),
     ("taxon_key",                     pa.string()),
     ("mediaUrl",                      pa.string()),
     ("mediaAttribution",              pa.string()),
@@ -118,6 +120,7 @@ _OCCURRENCE_COLUMNS = (
     "gbifID", "taxonKey", "scientificName", "taxonRank", "decimalLatitude", "decimalLongitude", "catalogNumber",
     "coordinateUncertaintyInMeters", "eventDate", "eventTime", "informationWithheld", "gbifRegion",
     "level0Gid", "level1Gid", "level2Gid", "dynamicProperties", "vitality", "reproductiveCondition",
+    "lifeStage", "sex",
 )
 _MULTIMEDIA_COLUMNS = ("gbifID", "identifier", "license", "rightsHolder", "creator")
 
@@ -392,7 +395,7 @@ def _parse_occurrence_part(path: Path, part: tuple[int, int], dest: Path) -> tup
     read = unmatched = ambiguous = 0
     for _, (
         gbif_id, taxon_key, name, reported_rank, lat_raw, lon_raw, catalog_number, uncertainty, date, time,
-        withheld, region, level0, level1, level2, properties, vitality, rcs,
+        withheld, region, level0, level1, level2, properties, vitality, rcs, life_stage, sex,
     ) in read_export(path, _OCCURRENCE_COLUMNS, part):
         read += 1
         rank, key = router.route(taxon_key, name, reported_rank)
@@ -411,7 +414,7 @@ def _parse_occurrence_part(path: Path, part: tuple[int, int], dest: Path) -> tup
         rows.add((
             int(gbif_id) if gbif_id else None, lat, lon, catalog_number, hilbert_index(lat, lon), _parse_timestamp(date, time),
             _float(uncertainty), _parse_obscured(withheld), region or None, level0 or None, level1 or None, level2 or None,
-            _parse_dp(properties), vitality.lower(), rcs, key,
+            _parse_dp(properties), vitality.lower(), rcs, life_stage.lower(), sex.lower(), key,
         ))
     rows.close()
     return read, rows.written, unmatched, ambiguous

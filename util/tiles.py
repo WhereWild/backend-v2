@@ -638,7 +638,7 @@ def _reproject_temporal_array(
     grid = _MODEL_GRID_PARAMS.get(detected, _MODEL_GRID_PARAMS["copernicus_era5"])
     # arr is lat-ascending (row 0 = south); flipud for rasterio north-up convention
     arr_nu = np.flipud(arr)
-    _cell_lon = (grid["lon_max"] - grid["lon_min"]) / (grid["nx"] - 1)
+    _cell_lon = (grid["lon_max"] - grid["lon_min"]) / grid["nx"]  # 180° is -180° again, not a column of its own
     _cell_lat = (grid["lat_max"] - grid["lat_min"]) / (grid["ny"] - 1)
     src_transform = from_origin(
         grid["lon_min"] - _cell_lon / 2,
@@ -779,7 +779,7 @@ def _nominal_tile_range_classes_temporal(
     detected = shape_to_model.get(arr.shape, model)
     grid = _MODEL_GRID_PARAMS.get(detected, _MODEL_GRID_PARAMS["copernicus_era5"])
     arr_nu = np.flipud(arr)
-    _cell_lon = (grid["lon_max"] - grid["lon_min"]) / (grid["nx"] - 1)
+    _cell_lon = (grid["lon_max"] - grid["lon_min"]) / grid["nx"]  # 180° is -180° again, not a column of its own
     _cell_lat = (grid["lat_max"] - grid["lat_min"]) / (grid["ny"] - 1)
     src_transform = from_origin(
         grid["lon_min"] - _cell_lon / 2,

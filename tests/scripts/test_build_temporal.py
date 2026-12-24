@@ -747,6 +747,21 @@ def test_main_empty_vars_uses_all(monkeypatch, tmp_path: Path):
     assert len(set(full_build_calls)) > 1
 
 
+@pytest.mark.parametrize("land", [False, True])
+def test_main_land_maps(land, monkeypatch, tmp_path: Path):
+    _patch_main_base(monkeypatch, tmp_path, force=True, vars_str="", windows_str="1h")
+    monkeypatch.setenv("WW_LAND_MAPS", str(int(land)))
+    built = {}
+    monkeypatch.setattr("scripts.build_temporal._build_window", lambda var, cfg, *a, **kw: built.update({var: (cfg, a)}))
+    bt.main()
+    assert built.keys() == bt.VAR_CONFIGS.keys() | ({"snow_depth"} if land else set())
+    cfg, (_, _, _, era5_end, _, era5, *_) = built["temperature_2m"]
+    # The files say when their data ends, which is the first hour without
+    assert era5_end == NOW_TS - 5 * 3600 - (3600 if land else 0)
+    assert set(era5) == {"temperature_2m"} | ({bt.FINER + "temperature_2m"} if land else set())
+    assert "finer_model" not in built["precipitation"][0]
+
+
 def test_main_empty_windows_uses_all(monkeypatch, tmp_path: Path):
     """Empty windows string → all WINDOW_HOURS used."""
     _patch_main_base(monkeypatch, tmp_path, force=True, vars_str="temperature_2m", windows_str="")
@@ -951,7 +966,8 @@ def small_world(monkeypatch):
             values[rng.random(values.shape) < 0.5] = 0.0
         return values
 
-    world = {("copernicus_era5", v): made_up(v) for v in ranges}
+    ranges |= {"snow_depth": (0, 2)}
+    world = {("copernicus_era5", v): made_up(v) for v in ranges} | {(bt.ERA5_LAND, v): made_up(v) for v in ranges}
     runs = {(v, cycle): made_up(v) for v in ranges for cycle in range(0, 400, 6)}
 
     def gfs(v):
@@ -966,7 +982,16 @@ def small_world(monkeypatch):
     for module in ("scripts.build_temporal", "util.temporal"):
         monkeypatch.setattr(f"{module}.reproject_to_grid", lambda src, *a, **kw: src)
     monkeypatch.setitem(temporal.RASTER_GRIDS["ncep_gfs013"], "flipud", False)
-    return world
+    # The first column is sea in ERA5-Land; all grids are the same here
+    heights = {bt.ERA5_LAND: _LAND_HEIGHTS, "copernicus_era5": np.full((2, 3), 100.0), "ncep_gfs013": np.full((2, 3), 300.0)}
+    monkeypatch.setattr("util.temporal._model_heights", heights.__getitem__)
+    monkeypatch.setattr("util.temporal._nearest_cells", lambda *a: (np.arange(2), np.arange(3)))
+    temporal.lapse_from_gfs.cache_clear()
+    yield world
+    temporal.lapse_from_gfs.cache_clear()
+
+
+_LAND_HEIGHTS = np.array([[temporal._SEA, 500.0, 0.0], [temporal._SEA, 800.0, 200.0]])
 
 
 def _slide_index() -> ChunkIndex:
@@ -976,6 +1001,7 @@ def _slide_index() -> ChunkIndex:
 
 _SLIDE_VARS = ["weather_code_simple", "temperature_2m", "precipitation", "dew_point_2m", "vapor_pressure_deficit",
                "wind_speed_10m", "wind_direction_10m"]
+_LAND_SLIDE_VARS = ["land:temperature_2m", "land:dew_point_2m", "land:vapor_pressure_deficit", "land:snow_depth", "land:weather_code_simple"]
 # (now, last ERA5 hour, GFS cycle): more hours, more ERA5, a new cycle, all of them at
 # once, a skipped cycle, ERA5 beyond the old cycle, a pause longer than a short window
 _SLIDE_STEPS = [(200, 180, 192), (201, 180, 192), (205, 184, 192), (206, 184, 198), (212, 195, 204), (213, 195, 204),
@@ -983,11 +1009,15 @@ _SLIDE_STEPS = [(200, 180, 192), (201, 180, 192), (205, 184, 192), (206, 184, 19
 
 
 def _slide_world(var_id):
-    cfg = bt.VAR_CONFIGS[var_id]
+    """var_id may start with "land:", for the maps with ERA5-Land."""
+    cfg = bt.map_configs(var_id.startswith("land:"))[var_id.removeprefix("land:")]
     if cfg["agg"] == "mode":
         gfs = {v: _slide_index() for v in ("cloud_cover", "precipitation", "snowfall_water_equivalent", "temperature_2m")}
         return cfg, {"_temperature_for_wc" if v == "temperature_2m" else v: index for v, index in gfs.items()}, gfs
-    return cfg, {v: _slide_index() for v in bt._era5_raw_vars(cfg)}, {v: _slide_index() for v in bt._gfs_raw_vars(cfg)}
+    era5 = {v: _slide_index() for v in bt._era5_raw_vars(cfg)}
+    if cfg.get("finer_model"):
+        era5 |= {bt.FINER + v: index for v, index in era5.items()}
+    return cfg, era5, {v: _slide_index() for v in bt._gfs_raw_vars(cfg)}
 
 
 def _assert_same_state(var_id, got_dir, want_dir, label, suffix=""):
@@ -1003,10 +1033,12 @@ def _assert_same_state(var_id, got_dir, want_dir, label, suffix=""):
         k: v for k, v in want_meta.items() if k.startswith(("n_", "gfs_", "era5_"))}, label
 
 
-@pytest.mark.parametrize("var_id", _SLIDE_VARS)
+@pytest.mark.parametrize("var_id", _SLIDE_VARS + _LAND_SLIDE_VARS)
 @pytest.mark.parametrize("window_h", [1, 8, 24, 168])
-def test_sliding_equals_a_fresh_build(var_id, window_h, small_world, tmp_path):
+def test_sliding_equals_a_fresh_build(var_id, window_h, small_world, tmp_path, monkeypatch):
     cfg, era5, gfs = _slide_world(var_id)
+    var_id = var_id.removeprefix("land:")
+    monkeypatch.setattr(bt, "_LAND_SUMS_EVERY_S", 0)
     slid = tmp_path / "slid"
 
     def build(step, where, state=(None, None)):
@@ -1064,6 +1096,57 @@ def test_a_window_is_what_its_hours_say(var_id, window_h, now, era5_end, cycle, 
             "wind_speed_10m": lambda: np.hypot(hours("wind_u_component_10m"), hours("wind_v_component_10m")).mean(axis=2),
         }[var_id]()
         np.testing.assert_allclose(result, want, atol=1e-3)
+
+
+@pytest.mark.parametrize(("window_h", "now", "era5_end"), [(24, 213, 195), (8, 213, 195), (24, 195, 195)])
+def test_a_land_map_is_what_its_hours_say(window_h, now, era5_end, small_world, tmp_path):
+    small_world["cycle"], start = 204, now - window_h + 1
+    maps = {}
+    for var_id in ("temperature_2m", "snow_depth"):
+        cfg, era5, gfs = _slide_world(f"land:{var_id}")
+        bt._build_window(var_id, cfg, window_h, "w", *(_SLIDE_T0 + h * 3600 for h in (now, era5_end, now)), era5, gfs, str(tmp_path),
+                         cycle_init_ts=_SLIDE_T0 + 204 * 3600)
+        maps[var_id] = np.load(tmp_path / f"{var_id}_w.npy")
+    sea, height = _LAND_HEIGHTS <= temporal._SEA, np.maximum(_LAND_HEIGHTS, 0)[:, :, None]
+
+    def gfs_hours(v):
+        return small_world["gfs"](v)[:, :, max(start, era5_end + 1):now + 1]
+
+    # Land's own temperature, at sea that of ERA5 brought down from its 100 m; GFS from its 300 m to the height of the cell
+    era5_t, land_t = small_world["copernicus_era5", "temperature_2m"], small_world[bt.ERA5_LAND, "temperature_2m"]
+    archive = np.where(sea[:, :, None], era5_t + 0.65, land_t)[:, :, start:era5_end + 1]
+    recent = gfs_hours("temperature_2m") + (300 - height) * 0.0065
+    np.testing.assert_allclose(maps["temperature_2m"], np.concatenate([archive, recent], axis=2).mean(axis=2), atol=1e-3)
+
+    # Snow depth like any other: Land and then GFS; 0 at sea
+    land_s = small_world[bt.ERA5_LAND, "snow_depth"]
+    want = np.concatenate([land_s[:, :, start:era5_end + 1], gfs_hours("snow_depth")], axis=2).mean(axis=2)
+    np.testing.assert_allclose(maps["snow_depth"], np.where(sea, 0, want), atol=1e-3)
+
+
+def test_sums_of_land_maps_are_written_every_few_hours_only(small_world, tmp_path):
+    cfg, era5, gfs = _slide_world("land:temperature_2m")
+    small_world["cycle"], written = 192, []
+    for hour in range(200, 208):
+        now = _SLIDE_T0 + hour * 3600
+        for where, state in (("slid", bt.load_raster_state(str(tmp_path / "slid"), "temperature_2m", "w")), ("fresh", (None, None))):
+            bt._build_window("temperature_2m", cfg, 24, "w", now, _SLIDE_T0 + 180 * 3600, now, era5, gfs, str(tmp_path / where),
+                             cycle_init_ts=_SLIDE_T0 + 192 * 3600, state=state)
+        written.append((tmp_path / "slid" / "temperature_2m_w.sums.npz").stat().st_mtime_ns)
+        np.testing.assert_allclose(*(np.load(tmp_path / where / "temperature_2m_w.npy") for where in ("slid", "fresh")), atol=1e-3)
+    assert len(set(written[:6])) == 1
+    assert len(set(written)) == 2
+
+
+def test_a_state_made_by_other_rules_is_not_built_on(small_world, tmp_path):
+    small_world["cycle"] = 192
+    times = [_SLIDE_T0 + h * 3600 for h in (200, 180, 200)]
+    for where, kinds in (("switched", ("", "land:")), ("fresh", ("land:",))):
+        for kind in kinds:
+            cfg, era5, gfs = _slide_world(f"{kind}temperature_2m")
+            bt._build_window("temperature_2m", cfg, 24, "w", *times, era5, gfs, str(tmp_path / where), cycle_init_ts=_SLIDE_T0 + 192 * 3600,
+                             state=bt.load_raster_state(str(tmp_path / where), "temperature_2m", "w"))
+    _assert_same_state("temperature_2m", tmp_path / "switched", tmp_path / "fresh", "switched")
 
 
 def test_updated_files_of_the_same_cycle_replace_the_forecast(small_world, tmp_path):

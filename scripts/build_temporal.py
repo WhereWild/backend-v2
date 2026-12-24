@@ -18,6 +18,8 @@ Sidecar files per raster:
 
 Sources:
   - ERA5 (copernicus_era5, 0.25°): temp, dew_point, soil, vpd, cloud, precip, swe, weather_code
+  - ERA5-Land (copernicus_era5_land, 0.1°), with WW_LAND_MAPS=1: as for observations,
+    goes before ERA5 where there is land. Such a map is on its grid as a whole.
   - GFS013 (ncep_gfs013, 0.125°): ~6-day ERA5 gap fill
 """
 from __future__ import annotations
@@ -41,6 +43,7 @@ import numpy as np
 
 from config.config import load_config
 from util.temporal import (
+    ELEVATION_CORRECTABLE_VARS,
     RASTER_GRIDS,
     RASTER_WC_CODES,
     RASTER_WIND_SPEED,
@@ -53,11 +56,14 @@ from util.temporal import (
     accumulate_vpd_raster,
     accumulate_vpd_raster_gfs,
     build_chunk_index,
+    lapse_from_gfs,
     load_raster_state,
     remove_unused_days,
     reproject_to_grid,
     save_raster_state,
+    sea_from_coarse,
     set_raster_chunk_cache,
+    zero_at_sea,
 )
 
 _TEMPORAL_STATUS_PUSH_URL = os.environ.get("WHEREWILD_STATUS_PUSH_URL", "")
@@ -239,6 +245,34 @@ VAR_CONFIGS: dict[str, dict] = {
     },
 }
 
+ERA5_LAND = "copernicus_era5_land"
+_LAND_VARS = (
+    "temperature_2m", "dew_point_2m", "soil_temperature_0_to_7cm", "soil_moisture_0_to_7cm", "vapor_pressure_deficit",
+)
+# Goes into the state of a map: sums made by other rules aren't gone on with
+_LAND_RULES = "era5-land 1"
+# The sums of ERA5-Land's grid are many GB for all maps, and going on from sums
+# that are some hours old takes little longer
+_LAND_SUMS_EVERY_S = 6 * 3600
+
+
+def map_configs(land: bool) -> dict[str, dict]:
+    """What the maps are made of. land: by the same rules as the values of observations."""
+    if not land:
+        return VAR_CONFIGS
+    configs = {
+        var: {**cfg, "finer_model": ERA5_LAND, "rules": _LAND_RULES} if var in _LAND_VARS else cfg
+        for var, cfg in VAR_CONFIGS.items()
+    }
+    # On a map, a cell is at the model's own height, so the model's snow is right
+    configs["weather_code_simple"] = {**VAR_CONFIGS["weather_code_simple"], "snow_as_is": True, "rules": _LAND_RULES}
+    configs["snow_depth"] = {
+        "era5_model": ERA5_LAND, "era5_var": "snow_depth", "gfs_var": "snow_depth", "agg": "avg",
+        "rules": _LAND_RULES,
+    }
+    return configs
+
+
 # ---------------------------------------------------------------------------
 # Helpers: raw variable lists
 # ---------------------------------------------------------------------------
@@ -353,6 +387,9 @@ def _moves(old: Hours, new: Hours, step: float) -> list[tuple[int, Hours]] | Non
     return moves if sum(_hour_count(hours, step) for _, hours in moves) < _hour_count(new, step) else None
 
 
+FINER = "finer:"  # before a variable's name: its index in the finer model
+
+
 def _bucket_keys(var_id: str, cfg: dict, bucket: str) -> list[str]:
     """Names of a bucket's sums, as compute_raster_final expects them."""
     if cfg["agg"] == "mode":
@@ -372,33 +409,53 @@ def _accumulate_hours(
     """Sums over the hours, in the order of _bucket_keys, on the variable's own
     grid, and how many hours there were; None if a source is missing."""
     start, end = hours
-    dst_model = cfg["era5_model"]
     is_era5 = bucket == "era5"
+    finer = cfg.get("finer_model", "")
+    map_model = finer or cfg["era5_model"]
+    lapse = var_id in ELEVATION_CORRECTABLE_VARS
 
     if cfg["agg"] == "mode":
         sources = [cidx.get(v) for v in ("cloud_cover", "precipitation", "snowfall_water_equivalent")]
         if not all(sources):
             return None
+        temperature = None if cfg.get("snow_as_is") else cidx.get("_temperature_for_wc" if is_era5 else "temperature_2m")
         if is_era5:
-            counts = accumulate_raster_mode(dst_model, start, end, *sources, cidx.get("_temperature_for_wc"))  # type: ignore[arg-type]
+            counts = accumulate_raster_mode(map_model, start, end, *sources, temperature)  # type: ignore[arg-type]
         else:
-            counts = _accum_gfs_mode_reproj(start, end, *sources, dst_model, cidx.get("temperature_2m"))
+            counts = _accum_gfs_mode_reproj(start, end, *sources, map_model, temperature)
         return [counts[c] for c in RASTER_WC_CODES], _hour_count(hours, sources[0].resolution)  # type: ignore[index, union-attr]
 
     raw_vars = _era5_raw_vars(cfg) if is_era5 else _gfs_raw_vars(cfg)
-    if not all(cidx.get(raw) for raw in raw_vars):
+    if not raw_vars or not all(cidx.get(raw) for raw in raw_vars):
         return None
-    if var_id == "vapor_pressure_deficit" and is_era5:
-        total, n = accumulate_vpd_raster(dst_model, start, end, *(cidx[raw] for raw in raw_vars))
-        return [total], n
-    if var_id in ("vapor_pressure_deficit", "dew_point_2m") and not is_era5:
-        total, n = accumulate_vpd_raster_gfs(start, end, *(cidx[raw] for raw in raw_vars), dst_model, dew_point=var_id == "dew_point_2m")
-        return [total], n
-    totals, n = [], 0
-    for raw in raw_vars:
-        total, n = accumulate_raster(dst_model if is_era5 else "ncep_gfs013", raw, start, end, cidx[raw])
-        totals.append(total if is_era5 else _reproject_gfs_to(total.astype(np.float32), dst_model).astype(np.float64))
-    return totals, n
+
+    def era5(model: str, indices: list[ChunkIndex]) -> tuple[list[np.ndarray], int]:
+        if var_id == "vapor_pressure_deficit":
+            total, n = accumulate_vpd_raster(model, start, end, *indices)
+            return [total], n
+        found = [accumulate_raster(model, raw, start, end, index) for raw, index in zip(raw_vars, indices)]
+        return [total for total, _ in found], found[-1][1]
+
+    if is_era5:
+        totals, n = era5(cfg["era5_model"], [cidx[raw] for raw in raw_vars])
+        if finer:
+            if not all(cidx.get(FINER + raw) for raw in raw_vars):
+                return None
+            fine, n = era5(finer, [cidx[FINER + raw] for raw in raw_vars])
+            totals = [sea_from_coarse(a, b, finer, cfg["era5_model"], n, lapse) for a, b in zip(fine, totals)]
+        return zero_at_sea(var_id, map_model, totals), n
+
+    if var_id in ("vapor_pressure_deficit", "dew_point_2m"):
+        total, n = accumulate_vpd_raster_gfs(start, end, *(cidx[raw] for raw in raw_vars), map_model, dew_point=var_id == "dew_point_2m")
+        totals = [total]
+    else:
+        totals, n = [], 0
+        for raw in raw_vars:
+            total, n = accumulate_raster("ncep_gfs013", raw, start, end, cidx[raw])
+            totals.append(_reproject_gfs_to(total.astype(np.float32), map_model).astype(np.float64))
+    if finer and lapse:
+        totals = [total + n * lapse_from_gfs(map_model) for total in totals]
+    return zero_at_sea(var_id, map_model, totals), n
 
 
 class _SharedSums:
@@ -475,7 +532,7 @@ def _build_window(
     agg = cfg["agg"]
     step = next((c.resolution for c in list(era5_cidx.values()) + list(gfs_cidx.values()) if c is not None), 3600.0)
     old_sums, old_meta = state
-    if old_sums is None or old_meta is None:
+    if old_sums is None or old_meta is None or old_meta.get("rules", "") != cfg.get("rules", ""):
         old_sums, old_meta = {}, {}
     old_cycle = float(old_meta.get("gfs_cycle_init_ts", 0.0))
     old_version = old_meta.get("gfs_version", "")
@@ -540,6 +597,10 @@ def _build_window(
         print(f"  [{window_label}] {var_id}: no data, skipping")
         return
 
+    sums_at = float(old_meta.get("sums_at", 0))
+    with_sums = not (
+        cfg.get("rules") and now_ts - sums_at < _LAND_SUMS_EVERY_S and cycle_init_ts == old_cycle and gfs_version == old_version
+    )
     save_raster_state(out_dir, var_id, window_label, agg, sums, {
         "var_id": var_id, "window_h": window_h, "window_label": window_label,
         "era5_window_start_ts": w_start, "era5_end_ts": era5_end_ts,
@@ -549,7 +610,8 @@ def _build_window(
         "n_era5": counts["era5"], "n_gfs": counts["stable"] + counts["forecast"],
         "n_gfs_stable": counts["stable"], "n_gfs_forecast": counts["forecast"],
         "built_at": datetime.fromtimestamp(now_ts, tz=UTC).isoformat(),
-    }, suffix=suffix)
+        **({"rules": cfg["rules"], "sums_at": now_ts if with_sums else sums_at} if cfg.get("rules") else {}),
+    }, suffix=suffix, **({} if with_sums else {"with_sums": False}))
     print(
         f"  [{window_label}] {var_id}{suffix}: {counts['era5']}h ERA5 + {counts['stable']}h GFS-stable + {counts['forecast']}h GFS-fc",
         flush=True,
@@ -754,7 +816,8 @@ def main() -> None:
 
     t_main = time.perf_counter()
 
-    var_configs = {k: v for k, v in VAR_CONFIGS.items() if only_vars is None or k in only_vars}
+    land = os.environ.get("WW_LAND_MAPS", "0") == "1"
+    var_configs = {k: v for k, v in map_configs(land).items() if only_vars is None or k in only_vars}
     windows = [(h, WINDOW_LABELS[h]) for h in WINDOW_HOURS if only_windows is None or WINDOW_LABELS[h] in only_windows]
 
     state_path = Path(out_dir) / "temporal_state.json"
@@ -792,6 +855,10 @@ def main() -> None:
 
     era5_meta   = _read_meta("copernicus_era5")
     era5_end_ts = float(era5_meta["data_end_time"])
+    if land:
+        # The files say when their data ends: the first hour that isn't there. Counted as
+        # there, it is a zero in every sum, and nothing puts its value in later on.
+        era5_end_ts = min(era5_end_ts, float(_read_meta(ERA5_LAND)["data_end_time"])) - 3600
     prev_era5_end = prior_state.get("era5_end_ts")
 
     if (not force
@@ -920,6 +987,7 @@ def main() -> None:
             # For weather_code, also pre-fetch temperature (ERA5 0.25° for snow/rain cutoff)
             if var_id == "weather_code_simple":
                 raw_vars = ["cloud_cover", "precipitation", "snowfall_water_equivalent"]
+            if var_id == "weather_code_simple" and not vcfg.get("snow_as_is"):
                 try:
                     era5_cidx["_temperature_for_wc"] = build_chunk_index("copernicus_era5", "temperature_2m")
                 except Exception as e:
@@ -928,6 +996,8 @@ def main() -> None:
                 try:
                     era5_cidx[rv] = _raster_index(era5_model, rv)
                     print(f"  ERA5 {var_id}/{rv}: {len(era5_cidx[rv].ranges)} range(s)")
+                    if vcfg.get("finer_model"):
+                        era5_cidx[FINER + rv] = _raster_index(vcfg["finer_model"], rv)
                 except Exception as e:
                     print(f"  ERA5 {var_id}/{rv}: {e}")
             era5_cidx_by_var[var_id] = era5_cidx
@@ -935,10 +1005,10 @@ def main() -> None:
         # Flatten ERA5 indices to (model, raw_var) → ChunkIndex for the prefetch.
         era5_cidx_flat: dict[tuple[str, str], ChunkIndex] = {}
         for var_id, vcfg in var_configs.items():
-            era5_model = vcfg["era5_model"]
             for rv, cidx in era5_cidx_by_var.get(var_id, {}).items():
                 if not rv.startswith("_"):
-                    era5_cidx_flat[(era5_model, rv)] = cidx
+                    model = vcfg["finer_model"] if rv.startswith(FINER) else vcfg["era5_model"]
+                    era5_cidx_flat[(model, rv.removeprefix(FINER))] = cidx
 
         old_era5_end_ts = float(prior_state.get("era5_end_ts") or 0)
 

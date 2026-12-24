@@ -187,7 +187,7 @@ def test_temporal_point_missing_npy_returns_none():
 def test_temporal_point_returns_grid_value():
     arr = _make_era5_arr(lat=40.0, lon=-105.0, value=15.0)
     with patch("util.gis._load_temporal_npy", return_value=arr), \
-         patch("util.gis._apply_point_elevation_correction", side_effect=lambda val, *a, **kw: val):
+         patch("util.gis._point_elevation", return_value=float("nan")):
         result = gis._sample_temporal_point(_TEMPORAL_LAYER, 40.0, -105.0)
     assert result == pytest.approx(15.0, abs=1e-5)
 
@@ -210,7 +210,7 @@ def test_temporal_point_out_of_bounds_returns_none():
 def test_temporal_point_era5_land_grid():
     arr = np.full((1801, 3600), 20.0, dtype=np.float32)
     with patch("util.gis._load_temporal_npy", return_value=arr), \
-         patch("util.gis._apply_point_elevation_correction", side_effect=lambda val, *a, **kw: val):
+         patch("util.gis._point_elevation", return_value=float("nan")):
         result = gis._sample_temporal_point(_TEMPORAL_LAYER, 40.0, -105.0)
     assert result == pytest.approx(20.0)
 
@@ -230,109 +230,57 @@ def test_sample_point_dispatches_to_slope():
 
 
 # ---------------------------------------------------------------------------
-# _apply_point_elevation_correction
+# _point_elevation, and what it does to a temporal value
 # ---------------------------------------------------------------------------
 
-def _make_elev_rasterio_mock(obs_elev=1749.9, row=50, col=50, height=100, width=100,
-                              masked=False, raise_exc=False):
-    import numpy.ma as ma_mod
-    mock_ds = MagicMock()
-    mock_ds.height = height
-    mock_ds.width = width
-    mock_ds.index.return_value = (row, col)
-    data_val = np.array([[obs_elev]], dtype=np.float32)
-    mock_ds.read.return_value = ma_mod.array(data_val, mask=[[masked]])
-    if raise_exc:
-        mock_ds.__enter__ = MagicMock(side_effect=Exception("io error"))
-    else:
-        mock_ds.__enter__ = lambda s: s
-    mock_ds.__exit__ = MagicMock(return_value=False)
-    mock_open = MagicMock(return_value=mock_ds)
-    return mock_open
+def _make_elev_rasterio_mock(obs_elev=1749.9, row=50, masked=False):
+    mock_ds = MagicMock(height=100, width=100)
+    mock_ds.index.return_value = (row, 50)
+    mock_ds.read.return_value = ma.array(np.array([[obs_elev]], dtype=np.float32), mask=[[masked]])
+    return MagicMock(return_value=mock_ds)
 
 
-def test_elevation_correction_no_file(tmp_path):
+@pytest.mark.parametrize("opener", [
+    _make_elev_rasterio_mock(row=-1), _make_elev_rasterio_mock(masked=True), _make_elev_rasterio_mock(obs_elev=-9999.0),
+    MagicMock(side_effect=Exception("disk error")),
+])
+def test_point_elevation_unknown(tmp_path, opener):
     with patch.object(gis, "LAYERS_DIR", tmp_path):
-        result = gis._apply_point_elevation_correction(15.0, 40.0, -105.0, "copernicus_era5", 0.25, "lat_asc_lon_pm180")
-    assert result == 15.0
+        assert np.isnan(gis._point_elevation(40.0, -105.0))  # no file
+        (tmp_path / "elevation.tif").touch()
+        with patch("util.gis.rasterio.open", opener):
+            assert np.isnan(gis._point_elevation(40.0, -105.0))
 
 
-def test_elevation_correction_out_of_bounds(tmp_path):
-    elev = tmp_path / "elevation.tif"
-    elev.touch()
-    mock_open = _make_elev_rasterio_mock(row=-1)
-    with patch.object(gis, "LAYERS_DIR", tmp_path), \
-         patch("util.gis.rasterio.open", mock_open):
-        result = gis._apply_point_elevation_correction(15.0, 91.0, 0.0, "copernicus_era5", 0.25, "lat_asc_lon_pm180")
-    assert result == 15.0
-
-
-def test_elevation_correction_masked_data(tmp_path):
-    elev = tmp_path / "elevation.tif"
-    elev.touch()
-    mock_open = _make_elev_rasterio_mock(masked=True)
-    with patch.object(gis, "LAYERS_DIR", tmp_path), \
-         patch("util.gis.rasterio.open", mock_open):
-        result = gis._apply_point_elevation_correction(15.0, 40.0, -105.0, "copernicus_era5", 0.25, "lat_asc_lon_pm180")
-    assert result == 15.0
-
-
-def test_elevation_correction_rasterio_raises(tmp_path):
-    elev = tmp_path / "elevation.tif"
-    elev.touch()
-    mock_open = MagicMock(side_effect=Exception("disk error"))
-    with patch.object(gis, "LAYERS_DIR", tmp_path), \
-         patch("util.gis.rasterio.open", mock_open):
-        result = gis._apply_point_elevation_correction(15.0, 40.0, -105.0, "copernicus_era5", 0.25, "lat_asc_lon_pm180")
-    assert result == 15.0
-
-
-def test_elevation_correction_obs_below_9000(tmp_path):
-    elev = tmp_path / "elevation.tif"
-    elev.touch()
-    mock_open = _make_elev_rasterio_mock(obs_elev=-9999.0)
-    with patch.object(gis, "LAYERS_DIR", tmp_path), \
-         patch("util.gis.rasterio.open", mock_open):
-        result = gis._apply_point_elevation_correction(15.0, 40.0, -105.0, "copernicus_era5", 0.25, "lat_asc_lon_pm180")
-    assert result == 15.0
-
-
-def test_elevation_correction_model_elev_nan(tmp_path):
-    elev = tmp_path / "elevation.tif"
-    elev.touch()
-    mock_open = _make_elev_rasterio_mock(obs_elev=1749.9)
-    with patch.object(gis, "LAYERS_DIR", tmp_path), \
-         patch("util.gis.rasterio.open", mock_open), \
-         patch("util.gis._read_model_elevation", return_value=np.array([np.nan])), \
-         patch("util.gis.grid_indices", return_value=(280, 300)):
-        result = gis._apply_point_elevation_correction(15.0, 40.0, -105.0, "copernicus_era5", 0.25, "lat_asc_lon_pm180")
-    assert result == 15.0
-
-
-def test_elevation_correction_model_elev_unreadable(tmp_path):
+def test_point_elevation(tmp_path):
     (tmp_path / "elevation.tif").touch()
-    with patch.object(gis, "LAYERS_DIR", tmp_path), \
-         patch("util.gis.rasterio.open", _make_elev_rasterio_mock(obs_elev=1749.9)), \
-         patch("util.gis._read_model_elevation", side_effect=OSError("no s3")), \
-         patch("util.gis.grid_indices", return_value=(280, 300)):
-        result = gis._apply_point_elevation_correction(15.0, 40.0, -105.0, "copernicus_era5", 0.25, "lat_asc_lon_pm180")
-    assert result == 15.0
+    with patch.object(gis, "LAYERS_DIR", tmp_path), patch("util.gis.rasterio.open", _make_elev_rasterio_mock()):
+        assert gis._point_elevation(40.0, -105.0) == pytest.approx(1749.9, abs=1e-3)
 
 
-def test_elevation_correction_applies_lapse_rate(tmp_path):
-    from util.temporal import _LAPSE_RATE
-    elev = tmp_path / "elevation.tif"
-    elev.touch()
-    obs_elev = 1749.9
-    model_elev = 1600.0
-    mock_open = _make_elev_rasterio_mock(obs_elev=obs_elev)
-    with patch.object(gis, "LAYERS_DIR", tmp_path), \
-         patch("util.gis.rasterio.open", mock_open), \
-         patch("util.gis._read_model_elevation", return_value=np.array([model_elev])), \
-         patch("util.gis.grid_indices", return_value=(280, 300)):
-        result = gis._apply_point_elevation_correction(15.0, 40.0, -105.0, "copernicus_era5", 0.25, "lat_asc_lon_pm180")
-    expected = 15.0 + (model_elev - obs_elev) * _LAPSE_RATE
-    assert result == pytest.approx(expected, abs=1e-6)
+@pytest.mark.parametrize(("shape", "step"), [((721, 1440), 0.25), ((1801, 3600), 0.1)])
+def test_temporal_point_has_the_cell_and_correction_of_an_observation(shape, step):
+    # The place is at 2000 m, its own cell at 1000 m, the next one to the north at 1900 m
+    row, col = round(130 / step), round(75 / step)
+    arr, heights = np.full(shape, 15.0, dtype=np.float32), np.full(shape, 1000.0)
+    arr[row + 1, col], heights[row + 1, col] = 10.0, 1900.0
+    with patch("util.gis._load_temporal_npy", return_value=arr), patch("util.gis._point_elevation", return_value=2000.0), \
+         patch("util.temporal._model_heights", return_value=heights):
+        assert gis._sample_temporal_point(_TEMPORAL_LAYER, 40.0, -105.0) == pytest.approx(10 - 0.65)
+        assert gis._sample_temporal_point({**_TEMPORAL_LAYER, "var_id": "cloud_cover"}, 40.0, -105.0) == pytest.approx(10)
+
+
+def test_temporal_point_without_model_heights_is_the_nearest_cell():
+    with patch("util.gis._load_temporal_npy", return_value=np.full((721, 1440), 15.0, dtype=np.float32)), \
+         patch("util.gis._point_elevation", return_value=2000.0), patch("util.temporal._model_heights", side_effect=OSError("no s3")):
+        assert gis._sample_temporal_point(_TEMPORAL_LAYER, 40.0, -105.0) == 15.0
+
+
+def test_temporal_point_in_the_far_east():
+    arr = np.arange(1440, dtype=np.float32) * np.ones((721, 1), dtype=np.float32)
+    with patch("util.gis._load_temporal_npy", return_value=arr), patch("util.gis._point_elevation", return_value=float("nan")):
+        assert gis._sample_temporal_point(_TEMPORAL_LAYER, 0.0, 174.75) == 1419
+        assert gis._sample_temporal_point(_TEMPORAL_LAYER, 0.0, 179.75) == 1439
 
 
 # ---------------------------------------------------------------------------

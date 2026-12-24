@@ -41,6 +41,7 @@ from omfiles import OmFileReader
 
 from scripts.enrich_temporal import CATALOG_PATH
 from util.temporal import (
+    ZERO_AT_SEA_VARS,
     TemporalLayer,
     grid_indices,
     load_temporal_layers,
@@ -142,6 +143,7 @@ PLACES: dict[str, dict[str, Any]] = {
     "before_era5_land": dict(lat=46.02, lon=7.75, elevation=1610.0, obs_ts=-757425600),  # 1945-12-31 12:00
     "recent": dict(lat=-41.31, lon=174.78, elevation=120.0, obs_ts=1774180800),  # 2026-03-22 12:00
 }
+SEA_PLACES = ("island_smaller_than_a_cell", "open_sea")
 # The API rounds every hour to one decimal, the archive has more
 PLACE_TOLERANCE = {
     "soil_moisture_0_to_7cm": 0.001, "snow_depth": 0.006, "vapor_pressure_deficit": 0.006, "wind_direction_10m": 1.0, "weather_code_simple": 0.0,
@@ -369,13 +371,17 @@ def test_observation_matches_api(name: str, live_expected: dict[str, Any], tmp_p
         found = list(pool.map(lambda layer: _process_one_layer(layer, occ, str(tmp_path), WINDOWS)["__upload__"], layers))
     for layer, columns in zip(layers, found):
         got = [float(columns[f"{layer.id}_{layer.agg}_{hours}h"][0][1][0]) for hours in WINDOWS]
-        diff = np.abs(np.array(got) - live_expected[name][layer.id])
+        want = np.array(live_expected[name][layer.id])
+        if layer.id in ZERO_AT_SEA_VARS and name in SEA_PLACES:
+            assert np.isnan(want).all()  # the API has the same cell, and no value for it
+            want = np.zeros(len(want))
+        diff = np.abs(np.array(got) - want)
         if layer.id == "wind_direction_10m":
             diff = np.minimum(diff, 360 - diff)
         # The sum of a year of rounded values is off by more than one of them
         tolerance = PLACE_TOLERANCE.get(layer.id, 0.06) + (0.001 * np.array(WINDOWS) if layer.agg == "sum" else 0)
-        # Snow depth is only in ERA5-Land: none at sea and before 1950, there or here
-        same = (diff <= tolerance) | (np.isnan(got) & np.isnan(live_expected[name][layer.id]))
+        # Snow depth is only in ERA5-Land: none before 1950, there or here
+        same = (diff <= tolerance) | (np.isnan(got) & np.isnan(want))
         if not same.all():
-            wrong[layer.id] = (got, live_expected[name][layer.id])
+            wrong[layer.id] = (got, want.tolist())
     assert not wrong

@@ -72,6 +72,9 @@ ELEVATION_CORRECTABLE_VARS: frozenset[str] = frozenset({
     "soil_temperature_100_to_255cm",
 })
 
+# Without a value at sea, where 0 is the right one.
+ZERO_AT_SEA_VARS: frozenset[str] = frozenset({"snow_depth"})
+
 # Environmental lapse rate: T_corrected = T_ERA5 + (z_ERA5 − z_obs) × Γ
 # Adjusts ERA5 grid-cell temperature to the observation's actual elevation.
 # Γ = 6.5°C/km from U.S. Standard Atmosphere, 1976 (COESA) — https://www.pdas.com/atmos.html
@@ -1963,6 +1966,8 @@ def window_values(
                 compute(freezing[mine & (temp_cell == k)], here | {_TEMPERATURE: temperature[k]})
     if unread:
         print(f"[cells] {layer.id}: {unread} observations left for the next run, e.g. {error}")
+    if layer.id in ZERO_AT_SEA_VARS:
+        values[done & (_model_heights(layer.model)[obs.lat, obs.lon] <= _SEA)] = 0.0
     # Recent hours that have no data yet also make the longer windows premature.
     recent = obs.time > latest_end - _FINAL_AFTER_S
     waiting = recent & np.isnan(values[:, int(np.argmin(list(steps.values())))])
@@ -2496,6 +2501,50 @@ def reproject_to_grid(
     return dst
 
 
+@functools.cache
+def _nearest_cells(fine: str, coarse: str) -> tuple[np.ndarray, np.ndarray]:
+    """The row and the column of the coarse grid nearest to each row and column of the fine one."""
+    a, b = RASTER_GRIDS[fine], RASTER_GRIDS[coarse]
+    rows = np.floor(np.arange(a["ny"]) * a["step"] / b["step"] + 0.5).astype(int).clip(max=b["ny"] - 1)
+    return rows, np.floor(np.arange(a["nx"]) * a["step"] / b["step"] + 0.5).astype(int) % b["nx"]
+
+
+def sea_from_coarse(
+    fine_total: np.ndarray, coarse_total: np.ndarray, fine: str, coarse: str, hours: int, lapse: bool,
+) -> np.ndarray:
+    """fine_total with the coarse model's sums where the fine one is all sea.
+    lapse: temperatures, which are brought from the height of the coarse cell to
+    sea level, so that the fine model's heights hold for the whole map."""
+    rows, cols = _nearest_cells(fine, coarse)
+    there = coarse_total[np.ix_(rows, cols)]
+    if lapse:
+        height = _model_heights(coarse)[np.ix_(rows, cols)]
+        there = there + hours * _LAPSE_RATE * np.where(height <= _SEA, 0.0, height)
+    return np.where(_model_heights(fine) <= _SEA, there, fine_total)
+
+
+def zero_at_sea(var_id: str, model: str, totals: list[np.ndarray]) -> list[np.ndarray]:
+    """Maps on the grid of `model`; those of ZERO_AT_SEA_VARS with 0 at sea."""
+    if var_id not in ZERO_AT_SEA_VARS:
+        return totals
+    return [np.where(_model_heights(model) <= _SEA, 0.0, total) for total in totals]
+
+
+@functools.cache
+def lapse_from_gfs(model: str) -> np.ndarray:
+    """°C to add to GFS temperatures on the grid of `model` for its heights."""
+    def heights(name: str) -> np.ndarray:
+        found = _model_heights(name)
+        return np.where(found <= _SEA, 0.0, found)
+
+    a, b = RASTER_GRIDS["ncep_gfs013"], RASTER_GRIDS[model]
+    gfs = reproject_to_grid(
+        heights("ncep_gfs013"), a["lat_min"], a["lat_max"], a["lon_min"], a["lon_max"],
+        b["ny"], b["nx"], b["lat_min"], b["lat_max"], b["lon_min"], b["lon_max"],
+    )
+    return (gfs - heights(model)) * _LAPSE_RATE
+
+
 def compute_raster_final(
     var_id: str,
     agg: str,
@@ -2562,12 +2611,16 @@ def compute_raster_final(
         result = combined / n_total
         if var_id == "cloud_cover":
             result = np.clip(result, 0.0, 100.0)
-        elif var_id in ("soil_moisture_0_to_7cm", "shortwave_radiation"):
+        elif var_id in ("soil_moisture_0_to_7cm", "shortwave_radiation", "snow_depth"):
             result = np.maximum(result, 0.0)
         return result.astype(np.float32)
     if var_id in ("precipitation", "snowfall_water_equivalent"):
         combined = np.maximum(combined, 0.0)
     return combined.astype(np.float32)
+
+
+# The sums aren't written as often as the maps, so they have their own meta.
+_SUMS_META = "__meta__"
 
 
 def load_raster_state(
@@ -2576,7 +2629,7 @@ def load_raster_state(
     window_label: str,
     suffix: str = "",
 ) -> tuple[dict[str, np.ndarray] | None, dict | None]:
-    """Load existing sums and meta for a var+window combination.
+    """Load existing sums and their meta for a var+window combination.
 
     Returns (sums, meta) or (None, None) if either file is missing.
     """
@@ -2588,6 +2641,8 @@ def load_raster_state(
     with open(meta_path) as fh:
         meta = json.load(fh)
     raw = dict(np.load(sums_path))
+    if (saved := raw.pop(_SUMS_META, None)) is not None:
+        meta = json.loads(str(saved))
     sums: dict = {}
     for k, v in raw.items():
         try:
@@ -2646,8 +2701,10 @@ def save_raster_state(
     sums: dict[str, np.ndarray],
     meta: dict,
     suffix: str = "",
+    with_sums: bool = True,
 ) -> None:
     """Write final .npy, .meta.json, and .sums.npz for a var+window combination.
+    Without with_sums the old .sums.npz stays, for the next build to go on from.
 
     The old sums go first and the new ones come last: if this is cut off, there
     are none, and the next build starts the window over instead of going on from
@@ -2660,7 +2717,8 @@ def save_raster_state(
 
     final = compute_raster_final(var_id, agg, sums, meta["n_era5"], meta["n_gfs"])
     _check_raster_bounds(final, var_id, window_label, suffix, meta)
-    sums_path.unlink(missing_ok=True)
+    if with_sums:
+        sums_path.unlink(missing_ok=True)
     np.save(npy_path, final)
     meta_out = dict(meta)
     if agg != "mode":
@@ -2668,7 +2726,9 @@ def save_raster_state(
         meta_out["render_max"] = float(np.nanmax(final)) if np.any(np.isfinite(final)) else 1.0
     with open(meta_path, "w") as fh:
         json.dump(meta_out, fh, indent=2)
+    if not with_sums:
+        return
     tmp = Path(str(base) + ".tmp.sums.npz")
-    np.savez(tmp, **{str(k): v for k, v in sums.items()})
+    np.savez(tmp, **{str(k): v for k, v in sums.items()}, **{_SUMS_META: np.array(json.dumps(meta_out))})
     tmp.replace(sums_path)
 

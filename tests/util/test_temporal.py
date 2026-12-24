@@ -321,6 +321,17 @@ def test_snow_with_the_temperature_of_the_finer_model(monkeypatch):
     assert code["weather_code_simple_mode_2160h"] == {0: 61.0, 1: 73.0, 2: 73.0, 3: 73.0}
 
 
+def test_snow_depth_is_zero_at_sea(monkeypatch):
+    def values(layer):
+        archive = _Archive(monkeypatch, {layer: np.where(np.isin(np.arange(1440), [_LON - 1, _LON + 1]), 0.5, np.nan)[:, None]}, 3000)
+        archive.heights["m"][_LAT - 1:_LAT + 2, _LON] = tu._SEA
+        # sea, a place on land for which the sea cell is the nearest, land, land without data
+        return archive.values(layer, [1000] * 4, [0, 0, 1, 2], [np.nan, 990, 1000, 1000], windows=(24,))[f"{layer}_avg_24h"]
+
+    assert values("snow_depth") == pytest.approx({0: 0.0, 1: 0.5, 2: 0.5, 3: np.nan}, nan_ok=True)
+    assert values("soil_moisture_0_to_7cm") == pytest.approx({0: np.nan, 1: 0.5, 2: 0.5, 3: np.nan}, nan_ok=True)
+
+
 def test_cell_is_the_nearest_unless_another_fits_the_height_better(monkeypatch):
     heights = np.full((721, 1440), 1000.0)
     monkeypatch.setattr(tu, "_model_heights", lambda model: heights)

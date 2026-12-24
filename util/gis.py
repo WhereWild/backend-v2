@@ -23,11 +23,12 @@ from util.remote_layers import READERS, is_remote, retry_reads
 from util.temporal import (
     _LAPSE_RATE,
     ELEVATION_CORRECTABLE_VARS,
+    RASTER_GRIDS,
     _read_model_elevation,
+    _terrain_cells,
     grid_indices,
 )
 from util.tiles import (
-    _MODEL_GRID_PARAMS,
     LAYERS_DIR,
     TEMPORAL_RASTERS_DIR,
     _load_temporal_npy,
@@ -327,69 +328,44 @@ def _sample_temporal_point(layer: dict, lat: float, lon: float, forecast_suffix:
         return None
 
     shape_to_model = {(721, 1440): "copernicus_era5", (1801, 3600): "copernicus_era5_land"}
-    grid = _MODEL_GRID_PARAMS.get(shape_to_model.get(arr.shape, model), _MODEL_GRID_PARAMS["copernicus_era5"])
-
-    row = round((lat - grid["lat_min"]) / (grid["lat_max"] - grid["lat_min"]) * (grid["ny"] - 1))
-    col = round((lon - grid["lon_min"]) / (grid["lon_max"] - grid["lon_min"]) * (grid["nx"] - 1))
-    if not (0 <= row < grid["ny"] and 0 <= col < grid["nx"]):
+    model = shape_to_model.get(arr.shape, model)
+    grid = RASTER_GRIDS[model]
+    if not (grid["lat_min"] <= lat <= grid["lat_max"] and -180 <= lon <= 180):
         return None
+    row, col = grid_indices(lat, lon, grid["ny"], grid["nx"], "lat_asc_lon_pm180", grid["step"])
+    elevation, correction = _point_elevation(lat, lon), 0.0
+    if np.isfinite(elevation):
+        # The same cell and correction as for observations
+        try:
+            rows, cols = _terrain_cells(
+                model, grid["step"], np.array([lat]), np.array([lon]), np.array([elevation]), np.array([row]), np.array([col]),
+            )
+            if var_id in ELEVATION_CORRECTABLE_VARS:
+                correction = (float(_read_model_elevation(model, rows, cols)[0]) - elevation) * _LAPSE_RATE
+            row, col = int(rows[0]), int(cols[0])
+        except Exception:
+            correction = 0.0  # no model heights: the nearest cell as it is
 
-    val = float(arr[row, col])
-    if not np.isfinite(val):
-        return None
-
-    if var_id in ELEVATION_CORRECTABLE_VARS:
-        step = layer.get("grid_step", 0.25)
-        mode = layer.get("grid_mode", "lat_asc_lon_pm180")
-        val = _apply_point_elevation_correction(val, lat, lon, model, step, mode)
-
-    return val
+    val = float(arr[row, col]) + correction
+    return val if np.isfinite(val) else None
 
 
-def _apply_point_elevation_correction(
-    val: float, lat: float, lon: float, model: str, step: float, mode: str,
-) -> float:
-    """Apply lapse-rate correction to a temporal value at a single point.
-
-    Samples the elevation COG for the true surface elevation, then looks up
-    the model's smoothed grid elevation (HSURF) at the same grid cell.
-    Correction = (model_elev - obs_elev) * LAPSE_RATE.
-    Returns val unchanged if either elevation is unavailable.
-    """
-    elev_layer = resolve_layer_path(LAYERS_DIR, "elevation.tif")
-    if not elev_layer.exists():
-        return val
-
+def _point_elevation(lat: float, lon: float) -> float:
+    """Elevation (m) of a place, NaN where it isn't known."""
+    path = resolve_layer_path(LAYERS_DIR, "elevation.tif")
+    if not path.exists():
+        return float("nan")
     try:
-        ds = _cached_open(elev_layer)
-        with _read_lock(elev_layer):
+        ds = _cached_open(path)
+        with _read_lock(path):
             r, c = ds.index(lon, lat)
             if not (0 <= r < ds.height and 0 <= c < ds.width):
-                return val
-            window = rasterio.windows.Window(c, r, 1, 1)
-            data = ds.read(1, window=window, masked=True)
-        if data.mask.all():
-            return val
-        obs_elev = float(data.data.flat[0])
+                return float("nan")
+            data = ds.read(1, window=rasterio.windows.Window(c, r, 1, 1), masked=True)
     except Exception:
-        return val
-
-    if not np.isfinite(obs_elev) or obs_elev <= -9000:
-        return val
-
-    ny = int(round(180.0 / step)) + 1
-    nx = int(round(360.0 / step)) + 1
-    li, lo = grid_indices(lat, lon, ny, nx, mode, step)
-    lat_arr = np.array([li], dtype=np.int32)
-    lon_arr = np.array([lo], dtype=np.int32)
-    try:
-        model_elev = float(_read_model_elevation(model, lat_arr, lon_arr)[0])
-    except Exception:
-        return val
-    if not np.isfinite(model_elev):
-        return val
-
-    return val + (model_elev - obs_elev) * _LAPSE_RATE
+        return float("nan")
+    elevation = float("nan") if data.mask.all() else float(data.data.flat[0])
+    return elevation if elevation > -9000 else float("nan")
 
 
 # ---------------------------------------------------------------------------

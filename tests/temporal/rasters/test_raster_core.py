@@ -549,41 +549,25 @@ class TestReprojectToGrid:
     _LAND_G = RASTER_GRIDS["copernicus_era5_land"]
     _GFS_G = RASTER_GRIDS["ncep_gfs013"]
 
-    def test_identity_round_trip(self) -> None:
-        # Reproject ERA5 to itself — values should be preserved
+    def test_same_grid_keeps_the_values(self) -> None:
         src = np.random.default_rng(7).uniform(0, 100, (self._ERA5_G["ny"], self._ERA5_G["nx"])).astype(np.float32)
-        g = self._ERA5_G
-        result = reproject_to_grid(
-            src,
-            g["lat_min"], g["lat_max"], g["lon_min"], g["lon_max"],
-            g["ny"], g["nx"],
-            g["lat_min"], g["lat_max"], g["lon_min"], g["lon_max"],
-        )
-        assert result.shape == (g["ny"], g["nx"])
-        # Interior values should be ~identical (bilinear of same grid)
-        assert np.nanmean(np.abs(result[10:-10, 10:-10] - src[10:-10, 10:-10])) < 0.1
+        for resampling in ("bilinear", "nearest"):
+            np.testing.assert_allclose(reproject_to_grid(src, self._ERA5_G, self._ERA5_G, resampling), src, atol=1e-3)
 
-    def test_gfs_to_era5_shape(self) -> None:
-        src = np.ones((721, 1440), dtype=np.float32)  # approximate GFS shape
-        g = self._GFS_G
-        dst = self._ERA5_G
-        result = reproject_to_grid(
-            src,
-            g["lat_min"], g["lat_max"], g["lon_min"], g["lon_max"],
-            dst["ny"], dst["nx"],
-            dst["lat_min"], dst["lat_max"], dst["lon_min"], dst["lon_max"],
-        )
-        assert result.shape == (dst["ny"], dst["nx"])
+    @pytest.mark.parametrize("dst", [_ERA5_G, _LAND_G])
+    def test_gfs_values_stay_where_they_are(self, dst) -> None:
+        # No blank edge at 180° or at the poles, and nothing moved sideways
+        def field(grid):
+            lat = np.linspace(grid["lat_min"], grid["lat_max"], grid["ny"])[:, None]
+            lon = np.radians(-180 + np.arange(grid["nx"]) * 360 / grid["nx"])
+            return lat + 50 * np.sin(lon) + 50 * np.cos(3 * lon)
 
-    def test_uniform_field_preserved(self) -> None:
-        # A uniform field should reproject to the same value everywhere
-        src = np.full((100, 200), 42.0, dtype=np.float32)
-        result = reproject_to_grid(
-            src, -90, 90, -180, 180, 50, 100, -90, 90, -180, 180,
-        )
-        finite = result[np.isfinite(result)]
-        assert len(finite) > 0
-        assert np.abs(finite - 42.0).max() < 0.01
+        got, want = reproject_to_grid(field(self._GFS_G), self._GFS_G, dst), field(dst)
+        assert got.shape == want.shape
+        np.testing.assert_allclose(got, want, atol=0.1)  # 0.1° of latitude are missing at the poles
+        np.testing.assert_allclose(got[5:-5], want[5:-5], atol=2e-3)
+        # Half a cell of GFS off at most
+        np.testing.assert_allclose(reproject_to_grid(field(self._GFS_G), self._GFS_G, dst, "nearest"), want, atol=0.3)
 
 
 # ---------------------------------------------------------------------------

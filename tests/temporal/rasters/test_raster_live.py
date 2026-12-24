@@ -482,9 +482,7 @@ def test_gfs_cycle_rederive_discards_stale_forecast(
                                                gfs_start, old_cycle_init_ts - 3600, gfs_cidx_obj)
         gfs_stable_sum = reproject_to_grid(
             acc.astype(np.float32),
-            gfs_g["lat_min"], gfs_g["lat_max"], gfs_g["lon_min"], gfs_g["lon_max"],
-            era5_g["ny"], era5_g["nx"],
-            era5_g["lat_min"], era5_g["lat_max"], era5_g["lon_min"], era5_g["lon_max"],
+            gfs_g, era5_g,
         ).astype(np.float64)
 
     # Corrupt gfs_forecast_cloud_cover with garbage — simulates stale old-cycle data
@@ -607,9 +605,7 @@ def test_gfs_cycle_rederive_mode_discards_stale_forecast(
         for c in RASTER_WC_CODES:
             stable_reproj[c] = np.round(reproject_to_grid(
                 stable_counts[c].astype(np.float32),
-                gfs_g["lat_min"], gfs_g["lat_max"], gfs_g["lon_min"], gfs_g["lon_max"],
-                era5_g["ny"], era5_g["nx"],
-                era5_g["lat_min"], era5_g["lat_max"], era5_g["lon_min"], era5_g["lon_max"],
+                gfs_g, era5_g,
                 resampling="nearest",
             )).astype(np.int32)
 

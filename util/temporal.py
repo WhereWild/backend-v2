@@ -45,10 +45,6 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 from omfiles import OmFileReader
-from rasterio.crs import CRS as _CRS
-from rasterio.transform import from_bounds as _from_bounds
-from rasterio.warp import Resampling as _Resampling
-from rasterio.warp import reproject as _reproject
 
 from config.config import load_config
 from util.memory import DUCKDB_MEMORY_LIMIT
@@ -2249,8 +2245,6 @@ def derive_vpd(
 # ---------------------------------------------------------------------------
 
 
-_WGS84 = _CRS.from_epsg(4326)
-
 # Per-model grid metadata. GFS ny/nx are determined at runtime from the .om shape
 # because its bounds don't align to exact integer steps.
 RASTER_GRIDS: dict[str, dict] = {
@@ -2395,9 +2389,6 @@ def accumulate_vpd_raster_gfs(
 
     Returns (vpd_sum reprojected to dst_model: float64 (ny, nx), n_steps: int).
     """
-    gfs_grid = RASTER_GRIDS["ncep_gfs013"]
-    dst_grid = RASTER_GRIDS[dst_model]
-
     def value(t: np.ndarray, rh: np.ndarray) -> np.ndarray:
         td = _rh_to_dew_point(t, rh)
         return td if dew_point else vpd_kpa(t, td)
@@ -2407,10 +2398,7 @@ def accumulate_vpd_raster_gfs(
     )
 
     reprojected = reproject_to_grid(
-        total_sum_gfs.astype(np.float32),
-        gfs_grid["lat_min"], gfs_grid["lat_max"], gfs_grid["lon_min"], gfs_grid["lon_max"],
-        dst_grid["ny"], dst_grid["nx"],
-        dst_grid["lat_min"], dst_grid["lat_max"], dst_grid["lon_min"], dst_grid["lon_max"],
+        total_sum_gfs.astype(np.float32), RASTER_GRIDS["ncep_gfs013"], RASTER_GRIDS[dst_model],
     )
     return reprojected.astype(np.float64), n_steps
 
@@ -2456,50 +2444,25 @@ def accumulate_raster_mode(
     return {c: np.flipud(a) for c, a in counts.items()} if grid["flipud"] else counts
 
 
-def reproject_to_grid(
-    src: np.ndarray,
-    src_lat_min: float,
-    src_lat_max: float,
-    src_lon_min: float,
-    src_lon_max: float,
-    dst_ny: int,
-    dst_nx: int,
-    dst_lat_min: float,
-    dst_lat_max: float,
-    dst_lon_min: float,
-    dst_lon_max: float,
-    resampling: str = "bilinear",
-) -> np.ndarray:
-    """Reproject src (lat-ascending float array) onto a new WGS84 grid.
+def reproject_to_grid(src: np.ndarray, src_grid: dict, dst_grid: dict, resampling: str = "bilinear") -> np.ndarray:
+    """src, a map of the whole world from south to north, on another such grid.
 
-    Both grids must be in geographic coordinates (degrees).  src must already
-    be lat-ascending (flipud applied before calling).
-
-    resampling: "bilinear" (default, for continuous data), "average"
-        (for count/integer data going fine→coarse), or "nearest"
-        (for same-resolution grids or classified/discrete data — no interpolation).
-    """
-    if resampling == "average":
-        _resamp = _Resampling.average
-    elif resampling == "nearest":
-        _resamp = _Resampling.nearest
-    else:
-        _resamp = _Resampling.bilinear
-    src_f = np.asarray(src, dtype=np.float32)
-    src_ny, src_nx = src_f.shape
-
-    src_transform = _from_bounds(src_lon_min, src_lat_min, src_lon_max, src_lat_max, src_nx, src_ny)
-    dst_transform = _from_bounds(dst_lon_min, dst_lat_min, dst_lon_max, dst_lat_max, dst_nx, dst_ny)
-
-    dst = np.empty((dst_ny, dst_nx), dtype=np.float32)
-    _reproject(
-        source=src_f, destination=dst,
-        src_transform=src_transform, src_crs=_WGS84,
-        dst_transform=dst_transform, dst_crs=_WGS84,
-        resampling=_resamp,
-        src_nodata=np.nan, dst_nodata=np.nan,
-    )
-    return dst
+    Values are at the coordinates of the grids, not beside them. Longitudes go
+    round, so there is no edge at 180°, and beyond the first and last latitude
+    of src its nearest row counts. resampling: "bilinear", or "nearest" for
+    counts."""
+    src = np.asarray(src, dtype=np.float32)
+    src_ny, src_nx = src.shape
+    ny, nx = dst_grid["ny"], dst_grid["nx"]
+    lats = np.linspace(dst_grid["lat_min"], dst_grid["lat_max"], ny)
+    y = ((lats - src_grid["lat_min"]) / (src_grid["lat_max"] - src_grid["lat_min"]) * (src_ny - 1)).clip(0, src_ny - 1)
+    x = (dst_grid["lon_min"] - src_grid["lon_min"] + np.arange(nx) * 360 / nx) / 360 * src_nx
+    if resampling == "nearest":
+        return src[np.ix_(np.floor(y + 0.5).astype(int), np.floor(x + 0.5).astype(int) % src_nx)]
+    south, west = np.floor(y).astype(int).clip(max=src_ny - 2), np.floor(x).astype(int)
+    to_north, to_east = (y - south)[:, None].astype(np.float32), (x - west).astype(np.float32)
+    rows = src[south] * (1 - to_north) + src[south + 1] * to_north
+    return rows[:, west % src_nx] * (1 - to_east) + rows[:, (west + 1) % src_nx] * to_east
 
 
 @functools.cache
@@ -2538,11 +2501,7 @@ def lapse_from_gfs(model: str) -> np.ndarray:
         found = _model_heights(name)
         return np.where(found <= _SEA, 0.0, found)
 
-    a, b = RASTER_GRIDS["ncep_gfs013"], RASTER_GRIDS[model]
-    gfs = reproject_to_grid(
-        heights("ncep_gfs013"), a["lat_min"], a["lat_max"], a["lon_min"], a["lon_max"],
-        b["ny"], b["nx"], b["lat_min"], b["lat_max"], b["lon_min"], b["lon_max"],
-    )
+    gfs = reproject_to_grid(heights("ncep_gfs013"), RASTER_GRIDS["ncep_gfs013"], RASTER_GRIDS[model])
     return (gfs - heights(model)) * _LAPSE_RATE
 
 

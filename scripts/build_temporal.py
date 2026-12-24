@@ -256,6 +256,11 @@ _LAND_RULES = "era5-land 1"
 _LAND_SUMS_EVERY_S = 6 * 3600
 
 
+# Goes into the state of a map too: sums of GFS that were put on the map's grid in
+# another way are made again
+_GFS_ON_GRID = 2
+
+
 def map_configs(land: bool) -> dict[str, dict]:
     """What the maps are made of. land: by the same rules as the values of observations."""
     if not land:
@@ -304,14 +309,7 @@ def _gfs_grid(model: str = "ncep_gfs013") -> dict:
 
 def _reproject_gfs_to(src: np.ndarray, dst_model: str) -> np.ndarray:
     """Reproject a lat-ascending GFS 0.125° grid to the target model's native grid."""
-    gfs = RASTER_GRIDS["ncep_gfs013"]
-    dst = RASTER_GRIDS[dst_model]
-    return reproject_to_grid(
-        src,
-        gfs["lat_min"], gfs["lat_max"], gfs["lon_min"], gfs["lon_max"],
-        dst["ny"], dst["nx"],
-        dst["lat_min"], dst["lat_max"], dst["lon_min"], dst["lon_max"],
-    )
+    return reproject_to_grid(src, RASTER_GRIDS["ncep_gfs013"], RASTER_GRIDS[dst_model])
 
 
 def _accum_gfs_mode_reproj(
@@ -324,16 +322,10 @@ def _accum_gfs_mode_reproj(
     if end < start or not (gfs_cc and gfs_pr and gfs_sw):
         return None
     counts = accumulate_raster_mode("ncep_gfs013", start, end, gfs_cc, gfs_pr, gfs_sw, gfs_temp)
-    gfs_g = RASTER_GRIDS["ncep_gfs013"]
-    dst_g = RASTER_GRIDS[dst_model]
     result = {}
     for c in RASTER_WC_CODES:
         result[c] = np.round(reproject_to_grid(
-            counts[c].astype(np.float32),
-            gfs_g["lat_min"], gfs_g["lat_max"], gfs_g["lon_min"], gfs_g["lon_max"],
-            dst_g["ny"], dst_g["nx"],
-            dst_g["lat_min"], dst_g["lat_max"], dst_g["lon_min"], dst_g["lon_max"],
-            resampling="nearest",
+            counts[c], RASTER_GRIDS["ncep_gfs013"], RASTER_GRIDS[dst_model], resampling="nearest",
         )).astype(np.int32)
     return result
 
@@ -534,6 +526,7 @@ def _build_window(
     old_sums, old_meta = state
     if old_sums is None or old_meta is None or old_meta.get("rules", "") != cfg.get("rules", ""):
         old_sums, old_meta = {}, {}
+    same_gfs_grid = old_meta.get("gfs_on_grid") == _GFS_ON_GRID
     old_cycle = float(old_meta.get("gfs_cycle_init_ts", 0.0))
     old_version = old_meta.get("gfs_version", "")
     cycle_init_ts, gfs_version = cycle_init_ts or old_cycle, gfs_version or old_version
@@ -565,7 +558,7 @@ def _build_window(
             old_n > 0
             and all(key in old_sums for key in keys)
             # A number of hours that doesn't fit means that it was moved wrongly
-            and (bucket == "era5" or old_n == _hour_count(old[bucket], step))
+            and (bucket == "era5" or (same_gfs_grid and old_n == _hour_count(old[bucket], step)))
             # Other files have other values for the same hours
             and (bucket != "forecast" or (cycle_init_ts == old_cycle and cycle_init_ts > 0 and gfs_version == old_version))
         )
@@ -599,14 +592,15 @@ def _build_window(
 
     sums_at = float(old_meta.get("sums_at", 0))
     with_sums = not (
-        cfg.get("rules") and now_ts - sums_at < _LAND_SUMS_EVERY_S and cycle_init_ts == old_cycle and gfs_version == old_version
+        cfg.get("rules") and now_ts - sums_at < _LAND_SUMS_EVERY_S
+        and cycle_init_ts == old_cycle and gfs_version == old_version and same_gfs_grid
     )
     save_raster_state(out_dir, var_id, window_label, agg, sums, {
         "var_id": var_id, "window_h": window_h, "window_label": window_label,
         "era5_window_start_ts": w_start, "era5_end_ts": era5_end_ts,
         "gfs_start_ts": new["stable"][0],
         "gfs_end_ts": gfs_end_ts,
-        "gfs_cycle_init_ts": cycle_init_ts, "gfs_version": gfs_version,
+        "gfs_cycle_init_ts": cycle_init_ts, "gfs_version": gfs_version, "gfs_on_grid": _GFS_ON_GRID,
         "n_era5": counts["era5"], "n_gfs": counts["stable"] + counts["forecast"],
         "n_gfs_stable": counts["stable"], "n_gfs_forecast": counts["forecast"],
         "built_at": datetime.fromtimestamp(now_ts, tz=UTC).isoformat(),

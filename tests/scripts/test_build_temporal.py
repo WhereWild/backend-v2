@@ -1149,6 +1149,32 @@ def test_a_state_made_by_other_rules_is_not_built_on(small_world, tmp_path):
     _assert_same_state("temperature_2m", tmp_path / "switched", tmp_path / "fresh", "switched")
 
 
+@pytest.mark.parametrize("name", ["land:temperature_2m", "precipitation"])
+def test_gfs_sums_on_the_grid_in_another_way_are_made_again(name, small_world, tmp_path, monkeypatch):
+    cfg, era5, gfs = _slide_world(name)
+    var_id = name.removeprefix("land:")
+    small_world["cycle"], maps = 192, {}
+
+    def build(folder, hour, state=(None, None)):
+        now = _SLIDE_T0 + hour * 3600
+        bt._build_window(var_id, cfg, 24, "w", now, _SLIDE_T0 + 190 * 3600, now, era5, gfs, str(tmp_path / folder),
+                         cycle_init_ts=_SLIDE_T0 + 192 * 3600, state=state)
+        maps[folder] = np.load(tmp_path / folder / f"{var_id}_w.npy")
+        return bt.load_raster_state(str(tmp_path / folder), var_id, "w")
+
+    for folder in ("old", "fresh"):
+        (tmp_path / folder).mkdir()
+    monkeypatch.setattr(bt, "_GFS_ON_GRID", 1)
+    sums, meta = build("old", 200)
+    broken = {key: value if key.startswith("era5") else value * np.nan for key, value in sums.items()}
+    monkeypatch.setattr(bt, "_GFS_ON_GRID", 2)
+    sums, meta = build("old", 201, (broken, meta))
+    build("fresh", 201)
+    np.testing.assert_allclose(maps["old"], maps["fresh"], atol=1e-4)
+    assert meta["gfs_on_grid"] == 2
+    assert all(np.isfinite(value).all() for value in sums.values())
+
+
 def test_updated_files_of_the_same_cycle_replace_the_forecast(small_world, tmp_path):
     cfg, era5, gfs = _slide_world("temperature_2m")
     times = [_SLIDE_T0 + h * 3600 for h in (200, 180, 200)]

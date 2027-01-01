@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 import scripts.rebuild as rebuild
+from scripts.sync_gbif import Crawl
 
 
 @pytest.fixture(autouse=True)
@@ -211,14 +212,14 @@ def test_release_inhibitor_none():
 # main — pipeline state transitions
 # ---------------------------------------------------------------------------
 
-def _patch_sync_check(new_crawl_ts="2026-05-15T15:54:14.220+00:00", existing_ts=None):
+def _patch_sync_check(new_crawl_ts="2026-05-15T15:54:14.220+00:00", existing_ts=None, is_latest=True):
     """Patch sync_gbif pre-check helpers used by rebuild."""
     state = {
         "gbif_taxonomy": {"crawl_finished": existing_ts},
         "gbif_occurrences": {"crawl_finished": existing_ts},
     } if existing_ts else {}
     return (
-        patch("scripts.sync_gbif.latest_crawl_finished", return_value=new_crawl_ts),
+        patch("scripts.sync_gbif.wait_for_latest_crawl", return_value=(Crawl(620, new_crawl_ts), is_latest)),
         patch("scripts.sync_gbif.load_sync_state", return_value=state),
     )
 
@@ -232,6 +233,15 @@ def test_main_already_up_to_date(tmp_path):
 
     mock_inhibitor.assert_not_called()  # inhibitor not acquired when nothing to do
     assert not (tmp_path / "data" / "sync_state.json").exists()  # state untouched
+
+
+def test_main_says_so_when_new_crawl_is_never_served(tmp_path):
+    ts = "2026-05-15T15:54:14.220+00:00"
+    check1, check2 = _patch_sync_check(new_crawl_ts=ts, existing_ts=ts, is_latest=False)
+    with check1, check2, patch("scripts.rebuild.notify") as notify:
+        rebuild.main()
+    assert notify.call_args.args[0] == "errored"
+    assert not (tmp_path / "data" / "sync_state.json").exists()
 
 
 def test_main_full_pipeline_completes(tmp_path):

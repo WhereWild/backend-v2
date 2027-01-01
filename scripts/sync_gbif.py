@@ -5,7 +5,7 @@
 """
 Sync GBIF species list for CONFIG.taxonomy_roots (full taxonomy, all ranks).
 
-Checks the iNaturalist crawl history on GBIF to detect new ingestions.
+Checks which iNaturalist crawl GBIF serves to detect new data.
 Only re-downloads if GBIF has processed new data since our last download.
 Credentials are read from environment variables loaded from .env
 
@@ -28,6 +28,7 @@ import time
 import zipfile
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import NamedTuple
 
 import httpx
 
@@ -54,19 +55,92 @@ OCCURRENCES_DIR = Path("data/occurrences")
 SYNC_STATE_PATH = Path("data/sync_state.json")
 
 
-def latest_crawl_finished() -> str:
-    """Return finishedCrawling timestamp of the most recent successful iNat crawl."""
+class Crawl(NamedTuple):
+    attempt: int
+    finished: str  # finishedCrawling, what sync_state.json records
+    served_since: str | None = None  # when GBIF interpreted it; downloads made earlier hold older data
+
+
+def _crawl_history() -> list[dict]:
     resp = httpx.get(
         f"{BASE_URL}/dataset/{INAT_DATASET_KEY}/process",
-        params={"limit": 10},
+        params={"limit": 50},
         timeout=30,
     )
     resp.raise_for_status()
-    results = resp.json()["results"]
-    for entry in results:
-        if entry.get("finishReason") == "NORMAL" and entry.get("finishedCrawling"):
-            return entry["finishedCrawling"]
+    return [e for e in resp.json()["results"] if e.get("finishReason") == "NORMAL" and e.get("finishedCrawling")]
+
+
+def _search(**params: object) -> dict:
+    resp = httpx.get(f"{BASE_URL}/occurrence/search", params={"datasetKey": INAT_DATASET_KEY, **params}, timeout=60)
+    resp.raise_for_status()
+    return resp.json()
+
+
+def latest_crawl() -> Crawl:
+    """The most recent successful iNat crawl, whether or not GBIF serves it yet."""
+    for entry in _crawl_history():
+        return Crawl(entry["crawlJob"]["attempt"], entry["finishedCrawling"])
     raise RuntimeError("No successful crawl found in recent history")
+
+
+def served_crawl() -> Crawl:
+    """The crawl whose records GBIF's searches and downloads give out.
+
+    Interpreting a finished crawl takes GBIF another ~12 hours, and until then
+    it serves the one before. Real incident, Jan 2027: a rebuild two hours after
+    a crawl finished downloaded the previous month's data again, and recorded
+    the new crawl as done.
+    """
+    found = _search(limit=1, facet="crawlId", facetLimit=10)
+    counts = {int(c["name"]): c["count"] for f in found["facets"] for c in f["counts"]}
+    if not counts:
+        raise RuntimeError("GBIF serves no iNat records")
+    # While GBIF is replacing one crawl with the next, it still counts as the old one.
+    attempt = max(counts, key=lambda a: counts[a])
+    if counts[attempt] < 0.999 * found["count"]:
+        attempt = min(counts)
+    for entry in _crawl_history():
+        if entry["crawlJob"]["attempt"] == attempt:
+            return Crawl(attempt, entry["finishedCrawling"], found["results"][0].get("lastInterpreted"))
+    raise RuntimeError(f"Served crawl {attempt} not found in recent history")
+
+
+def wait_for_latest_crawl(timeout: float = 20 * 3600, interval: float = 600) -> tuple[Crawl, bool]:
+    """Wait until GBIF serves its latest crawl. Returns the crawl it serves, and
+    whether that is the latest. Failed requests only mean asking again."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            latest, served = latest_crawl(), served_crawl()
+        except httpx.HTTPError as exc:
+            if time.monotonic() >= deadline:
+                raise
+            print(f"  GBIF: {exc}", flush=True)
+        else:
+            if served.attempt >= latest.attempt:
+                return served, True
+            if time.monotonic() >= deadline:
+                return served, False
+            print(
+                f"  {datetime.now(UTC):%Y-%m-%d %H:%M}Z crawl {latest.attempt} ({latest.finished}) is not served yet, "
+                f"GBIF still serves {served.attempt}",
+                flush=True,
+            )
+        time.sleep(interval)
+
+
+def _is_stale_export(gbif_meta: dict) -> bool:
+    """True if an occurrence export doesn't hold what GBIF serves right now.
+    Exports come from other tables than searches, which may be behind. The two
+    counts are equal when they aren't; a new crawl moves them by over 0.1%."""
+    served = _search(
+        limit=0, checklistKey=COL_XR_CHECKLIST_KEY, taxonKey=[str(r) for r in CONFIG.taxonomy_roots],
+        occurrenceStatus="PRESENT", hasCoordinate="true",
+    )["count"]
+    exported = gbif_meta["totalRecords"]
+    print(f"  export has {exported:,} records, GBIF serves {served:,}")
+    return abs(exported - served) > 0.0002 * served
 
 
 def load_sync_state() -> dict:
@@ -146,8 +220,8 @@ def _find_existing_download(
     before local state is persisted burns a fresh ~1hr download every time,
     and can exhaust GBIF's small per-account concurrent-download quota.
 
-    min_created (the crawl_finished timestamp of the crawl we're syncing for)
-    rejects any export GBIF built *before* that crawl finished: the predicate
+    min_created (when GBIF began to serve the crawl we're syncing for)
+    rejects any export GBIF built *before* that: the predicate
     alone can't tell a fresh export from a weeks-old one for the same taxa,
     and reusing a stale one silently rebuilds the whole tree from data that
     predates the "new crawl" the freshness check just detected (real
@@ -182,8 +256,8 @@ def _find_existing_download(
     return fallback
 
 
-def request_download(crawl_finished: str | None = None) -> str:
-    existing = _find_existing_download("SPECIES_LIST", has_coordinate=False, min_created=crawl_finished)
+def request_download(min_created: str | None = None) -> str:
+    existing = _find_existing_download("SPECIES_LIST", has_coordinate=False, min_created=min_created)
     if existing:
         print(f"Reusing existing download: {existing}")
         return existing
@@ -353,8 +427,8 @@ def _cleanup_occurrences_dir() -> None:
             item.unlink()
 
 
-def request_occurrence_download(crawl_finished: str | None = None) -> str:
-    existing = _find_existing_download("DWCA", has_coordinate=True, min_created=crawl_finished)
+def request_occurrence_download(min_created: str | None = None) -> str:
+    existing = _find_existing_download("DWCA", has_coordinate=True, min_created=min_created)
     if existing:
         print(f"Reusing existing occurrence download: {existing}")
         return existing
@@ -393,7 +467,8 @@ def sync_occurrences() -> bool:
         raise OSError("GBIF_USER, GBIF_PASSWORD, and GBIF_EMAIL must be set")
 
     print("Checking GBIF iNat crawl history (occurrences)...")
-    crawl_finished = latest_crawl_finished()
+    crawl = served_crawl()
+    crawl_finished = crawl.finished
     state = load_sync_state()
 
     if state.get("gbif_occurrences", {}).get("crawl_finished") == crawl_finished:
@@ -402,7 +477,7 @@ def sync_occurrences() -> bool:
 
     print(f"New crawl detected: {crawl_finished}")
 
-    download_key = request_occurrence_download(crawl_finished)
+    download_key = request_occurrence_download(crawl.served_since)
     gbif_meta = poll_until_ready(download_key)
     download_zip(gbif_meta["downloadLink"], OCCURRENCES_DIR)
     extract(OCCURRENCES_DIR, members=_OCCURRENCE_FILES)
@@ -420,7 +495,8 @@ def main() -> bool:
         raise OSError("GBIF_USER, GBIF_PASSWORD, and GBIF_EMAIL must be set")
 
     print("Checking GBIF iNat crawl history...")
-    crawl_finished = latest_crawl_finished()
+    crawl = served_crawl()
+    crawl_finished = crawl.finished
     state = load_sync_state()
 
     if state.get("gbif_taxonomy", {}).get("crawl_finished") == crawl_finished:
@@ -429,7 +505,7 @@ def main() -> bool:
 
     print(f"New crawl detected: {crawl_finished}")
 
-    download_key = request_download(crawl_finished)
+    download_key = request_download(crawl.served_since)
     gbif_meta = poll_until_ready(download_key)
     download_zip(gbif_meta["downloadLink"])
     extract()
@@ -439,6 +515,9 @@ def main() -> bool:
     save_sync_state(state)
     print("Done.")
     return True
+
+
+_MAX_EXPORT_ATTEMPTS = 12
 
 
 def sync_all() -> bool:
@@ -460,7 +539,8 @@ def sync_all() -> bool:
         raise OSError("GBIF_USER, GBIF_PASSWORD, and GBIF_EMAIL must be set")
 
     print("Checking GBIF iNat crawl history...")
-    crawl_finished = latest_crawl_finished()
+    crawl = served_crawl()
+    crawl_finished = crawl.finished
     state = load_sync_state()
 
     need_taxonomy = state.get("gbif_taxonomy", {}).get("crawl_finished") != crawl_finished
@@ -472,8 +552,22 @@ def sync_all() -> bool:
 
     print(f"New crawl detected: {crawl_finished}")
 
-    taxonomy_key = request_download(crawl_finished) if need_taxonomy else None
-    occurrences_key = request_occurrence_download(crawl_finished) if need_occurrences else None
+    min_created = crawl.served_since
+    for attempt in range(1, _MAX_EXPORT_ATTEMPTS + 1):
+        taxonomy_key = request_download(min_created) if need_taxonomy else None
+        occurrences_key = request_occurrence_download(min_created) if need_occurrences else None
+        if not occurrences_key:
+            break
+        # Before anything is downloaded: an export from before the new crawl is
+        # ~90 GB of what we already have.
+        occurrences_meta = poll_until_ready(occurrences_key)
+        if not _is_stale_export(occurrences_meta):
+            break
+        if attempt == _MAX_EXPORT_ATTEMPTS:
+            raise RuntimeError(f"GBIF export {occurrences_key} still holds older data than GBIF serves")
+        print("  export holds older data than GBIF serves, requesting another in an hour", flush=True)
+        time.sleep(3600)
+        min_created = datetime.now(UTC).isoformat()
 
     if taxonomy_key:
         gbif_meta = poll_until_ready(taxonomy_key)
@@ -485,11 +579,10 @@ def sync_all() -> bool:
         print("Taxonomy sync done.")
 
     if occurrences_key:
-        gbif_meta = poll_until_ready(occurrences_key)
-        download_zip(gbif_meta["downloadLink"], OCCURRENCES_DIR)
+        download_zip(occurrences_meta["downloadLink"], OCCURRENCES_DIR)
         extract(OCCURRENCES_DIR, members=_OCCURRENCE_FILES)
         _cleanup_occurrences_dir()
-        state["gbif_occurrences"] = _download_state_entry(crawl_finished, occurrences_key, gbif_meta)
+        state["gbif_occurrences"] = _download_state_entry(crawl_finished, occurrences_key, occurrences_meta)
         save_sync_state(state)
         print("Occurrences sync done.")
 

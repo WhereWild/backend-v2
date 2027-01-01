@@ -5,7 +5,8 @@
 """
 Full taxonomy rebuild pipeline.
 
-Checks GBIF for new iNat crawl data. If new data is available, wipes the
+Checks GBIF for new iNat crawl data, and waits (up to 20 hours) for GBIF to
+serve it if it is still processing. If new data is available, wipes the
 data directory (preserving sync_state.json) and runs the full pipeline:
   1. sync_gbif     — download taxonomy + occurrence data from GBIF
   2. build_tree    — build catalog, ID maps, names, and images
@@ -467,11 +468,17 @@ def main() -> None:
         else:
             # Only check for new crawl data on a fresh (non-resume) run.
             print("Checking for new GBIF crawl...")
-            crawl_ts = sync_gbif.latest_crawl_finished()
+            crawl, is_latest = sync_gbif.wait_for_latest_crawl()
+            crawl_ts = crawl.finished
             state = sync_gbif.load_sync_state()
             taxonomy_current = state.get("gbif_taxonomy", {}).get("crawl_finished") == crawl_ts
             occurrences_current = state.get("gbif_occurrences", {}).get("crawl_finished") == crawl_ts
             if taxonomy_current and occurrences_current:
+                if not is_latest:
+                    message = "GBIF has a newer iNat crawl but still doesn't serve it. Nothing was rebuilt; run again later."
+                    print(message)
+                    notify("errored", {"error": {"stage": "sync_gbif", "message": message, "traceback": ""}})
+                    return
                 print("Already up to date")
                 return
             print(f"New crawl detected: {crawl_ts}")

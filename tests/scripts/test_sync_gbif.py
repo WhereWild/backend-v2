@@ -31,8 +31,29 @@ def patch_creds(monkeypatch):
     monkeypatch.setattr(sync_gbif, "GBIF_EMAIL", "test@example.com")
 
 
-def _crawl_response(finish_reason="NORMAL", ts=CRAWL_TS):
-    return {"results": [{"finishReason": finish_reason, "finishedCrawling": ts}]}
+SERVED_SINCE = "2026-05-16T04:00:00.000+00:00"
+CRAWL = sync_gbif.Crawl(620, CRAWL_TS, SERVED_SINCE)
+
+
+def _history(*crawls):
+    return {"results": [
+        {"finishReason": reason, "finishedCrawling": ts, "crawlJob": {"attempt": attempt}} for attempt, reason, ts in crawls
+    ]}
+
+
+def _served(**counts):
+    """A search response, as in _served(c620=1000)."""
+    return {
+        "count": sum(counts.values()), "results": [{"lastInterpreted": SERVED_SINCE}],
+        "facets": [{"field": "CRAWL_ID", "counts": [{"name": k[1:], "count": n} for k, n in counts.items()]}],
+    }
+
+
+@pytest.fixture
+def served_crawl():
+    with patch("scripts.sync_gbif.served_crawl", return_value=CRAWL), \
+         patch("scripts.sync_gbif._is_stale_export", return_value=False):
+        yield
 
 
 def _make_zip(catalog_dir: Path, content: bytes = b"data") -> None:
@@ -59,29 +80,72 @@ def test_build_citation_bad_date():
     assert "not-a-date" in result
 
 
-# --- latest_crawl_finished ---
+# --- latest_crawl / served_crawl / wait_for_latest_crawl ---
 
-def test_latest_crawl_finished(httpx_mock: HTTPXMock):
-    httpx_mock.add_response(json=_crawl_response())
-    assert sync_gbif.latest_crawl_finished() == CRAWL_TS
+OLD_TS = "2026-05-01T00:00:00.000+00:00"
 
 
-def test_latest_crawl_finished_skips_non_normal(httpx_mock: HTTPXMock):
-    httpx_mock.add_response(json={
-        "results": [
-            {"finishReason": "ABORT", "finishedCrawling": CRAWL_TS},
-            {"finishReason": "NORMAL", "finishedCrawling": "2026-01-01T00:00:00.000+00:00"},
-        ]
-    })
-    assert sync_gbif.latest_crawl_finished() == "2026-01-01T00:00:00.000+00:00"
+def test_latest_crawl_skips_non_normal(httpx_mock: HTTPXMock):
+    httpx_mock.add_response(json=_history((621, "NOT_MODIFIED", CRAWL_TS), (620, "NORMAL", OLD_TS)))
+    assert sync_gbif.latest_crawl() == (620, OLD_TS, None)
 
 
-def test_latest_crawl_finished_none_normal(httpx_mock: HTTPXMock):
-    httpx_mock.add_response(
-        json={"results": [{"finishReason": "ABORT", "finishedCrawling": CRAWL_TS}]}
-    )
+def test_latest_crawl_none_normal(httpx_mock: HTTPXMock):
+    httpx_mock.add_response(json=_history((620, "ABORT", CRAWL_TS)))
     with pytest.raises(RuntimeError, match="No successful crawl"):
-        sync_gbif.latest_crawl_finished()
+        sync_gbif.latest_crawl()
+
+
+@pytest.mark.parametrize(("counts", "attempt"), [
+    ({"c620": 1_000_000}, 620),  # the newer crawl isn't processed yet
+    ({"c622": 1_000_000}, 622),
+    ({"c622": 700_000, "c620": 300_000}, 620),  # being replaced
+    ({"c622": 999_990, "c620": 10}, 622),  # leftovers
+])
+def test_served_crawl(httpx_mock: HTTPXMock, counts, attempt):
+    httpx_mock.add_response(json=_served(**counts))
+    httpx_mock.add_response(json=_history((622, "NORMAL", CRAWL_TS), (620, "NORMAL", OLD_TS)))
+    assert sync_gbif.served_crawl() == (attempt, {620: OLD_TS, 622: CRAWL_TS}[attempt], SERVED_SINCE)
+
+
+def test_served_crawl_not_in_history(httpx_mock: HTTPXMock):
+    httpx_mock.add_response(json=_served(c1=5))
+    httpx_mock.add_response(json=_history((620, "NORMAL", CRAWL_TS)))
+    with pytest.raises(RuntimeError, match="not found"):
+        sync_gbif.served_crawl()
+
+
+def test_served_crawl_no_records(httpx_mock: HTTPXMock):
+    httpx_mock.add_response(json={"count": 0, "results": [], "facets": [{"counts": []}]})
+    with pytest.raises(RuntimeError, match="no iNat records"):
+        sync_gbif.served_crawl()
+
+
+def test_wait_for_latest_crawl_waits_until_served():
+    old, new = sync_gbif.Crawl(620, OLD_TS), sync_gbif.Crawl(622, CRAWL_TS)
+    with patch("scripts.sync_gbif.latest_crawl", return_value=new), \
+         patch("scripts.sync_gbif.served_crawl", side_effect=[old, httpx.ConnectError("down"), new]), \
+         patch("scripts.sync_gbif.time.sleep") as sleep:
+        assert sync_gbif.wait_for_latest_crawl() == (new, True)
+    assert sleep.call_count == 2
+
+
+def test_wait_for_latest_crawl_gives_up():
+    old, new = sync_gbif.Crawl(620, OLD_TS), sync_gbif.Crawl(622, CRAWL_TS)
+    with patch("scripts.sync_gbif.latest_crawl", return_value=new), patch("scripts.sync_gbif.served_crawl", return_value=old):
+        assert sync_gbif.wait_for_latest_crawl(timeout=0) == (old, False)
+
+
+def test_wait_for_latest_crawl_raises_if_gbif_stays_down():
+    with patch("scripts.sync_gbif.latest_crawl", side_effect=httpx.ConnectError("down")), pytest.raises(httpx.ConnectError):
+        sync_gbif.wait_for_latest_crawl(timeout=0)
+
+
+@pytest.mark.parametrize(("exported", "stale"), [(177_454_610, False), (177_454_000, False), (177_100_000, True)])
+def test_is_stale_export(httpx_mock: HTTPXMock, exported, stale):
+    httpx_mock.add_response(json={"count": 177_454_610})
+    assert sync_gbif._is_stale_export({"totalRecords": exported}) is stale
+    assert httpx_mock.get_requests()[0].url.params.get_list("taxonKey") == [str(r) for r in sync_gbif.CONFIG.taxonomy_roots]
 
 
 # --- load_sync_state / save_sync_state ---
@@ -468,16 +532,14 @@ def test_sync_occurrences_missing_creds(monkeypatch):
         sync_gbif.sync_occurrences()
 
 
-def test_sync_occurrences_already_up_to_date(httpx_mock: HTTPXMock, capsys):
-    httpx_mock.add_response(json=_crawl_response())
+def test_sync_occurrences_already_up_to_date(served_crawl, httpx_mock: HTTPXMock, capsys):
     sync_gbif.save_sync_state({"gbif_occurrences": {"crawl_finished": CRAWL_TS}})
     result = sync_gbif.sync_occurrences()
     assert result is False
     assert "Already up to date" in capsys.readouterr().out
 
 
-def test_sync_occurrences_new_crawl(httpx_mock: HTTPXMock):
-    httpx_mock.add_response(json=_crawl_response())
+def test_sync_occurrences_new_crawl(served_crawl, httpx_mock: HTTPXMock):
     httpx_mock.add_response(text=f'"{DOWNLOAD_KEY}"')
 
     with patch("scripts.sync_gbif._find_existing_download", return_value=None), \
@@ -505,16 +567,14 @@ def test_main_missing_creds(monkeypatch):
         sync_gbif.main()
 
 
-def test_main_already_up_to_date(httpx_mock: HTTPXMock, capsys):
-    httpx_mock.add_response(json=_crawl_response())
+def test_main_already_up_to_date(served_crawl, httpx_mock: HTTPXMock, capsys):
     sync_gbif.save_sync_state({"gbif_taxonomy": {"crawl_finished": CRAWL_TS}})
     result = sync_gbif.main()
     assert result is False
     assert "Already up to date" in capsys.readouterr().out
 
 
-def test_main_new_crawl(httpx_mock: HTTPXMock):
-    httpx_mock.add_response(json=_crawl_response())
+def test_main_new_crawl(served_crawl, httpx_mock: HTTPXMock):
     httpx_mock.add_response(text=f'"{DOWNLOAD_KEY}"')
 
     with patch("scripts.sync_gbif._find_existing_download", return_value=None), \
@@ -547,8 +607,7 @@ def test_sync_all_missing_creds(monkeypatch):
         sync_gbif.sync_all()
 
 
-def test_sync_all_already_up_to_date(httpx_mock: HTTPXMock, capsys):
-    httpx_mock.add_response(json=_crawl_response())
+def test_sync_all_already_up_to_date(served_crawl, httpx_mock: HTTPXMock, capsys):
     sync_gbif.save_sync_state({
         "gbif_taxonomy": {"crawl_finished": CRAWL_TS},
         "gbif_occurrences": {"crawl_finished": CRAWL_TS},
@@ -558,12 +617,11 @@ def test_sync_all_already_up_to_date(httpx_mock: HTTPXMock, capsys):
     assert "Already up to date" in capsys.readouterr().out
 
 
-def test_sync_all_requests_both_before_polling_either(httpx_mock: HTTPXMock):
+def test_sync_all_requests_both_before_polling_either(served_crawl, httpx_mock: HTTPXMock):
     # The whole point of sync_all over main()+sync_occurrences() run
     # sequentially: both GBIF downloads must be *requested* before either is
     # polled, so they prepare concurrently on GBIF's side instead of one
     # only starting after the other has fully finished (~1hr each).
-    httpx_mock.add_response(json=_crawl_response())
     httpx_mock.add_response(text=f'"{DOWNLOAD_KEY}"')
     httpx_mock.add_response(text=f'"{OCCURRENCE_DOWNLOAD_KEY}"')
     call_order = []
@@ -597,13 +655,12 @@ def test_sync_all_requests_both_before_polling_either(httpx_mock: HTTPXMock):
     assert call_order == [
         "request_taxonomy",
         "request_occurrences",
-        f"poll:{DOWNLOAD_KEY}",
         f"poll:{OCCURRENCE_DOWNLOAD_KEY}",
+        f"poll:{DOWNLOAD_KEY}",
     ]
 
 
-def test_sync_all_new_crawl_both(httpx_mock: HTTPXMock):
-    httpx_mock.add_response(json=_crawl_response())
+def test_sync_all_new_crawl_both(served_crawl, httpx_mock: HTTPXMock):
     httpx_mock.add_response(text=f'"{DOWNLOAD_KEY}"')
     httpx_mock.add_response(text=f'"{OCCURRENCE_DOWNLOAD_KEY}"')
 
@@ -623,8 +680,7 @@ def test_sync_all_new_crawl_both(httpx_mock: HTTPXMock):
     assert state["gbif_occurrences"]["download_key"] == OCCURRENCE_DOWNLOAD_KEY
 
 
-def test_sync_all_only_occurrences_stale(httpx_mock: HTTPXMock):
-    httpx_mock.add_response(json=_crawl_response())
+def test_sync_all_only_occurrences_stale(served_crawl, httpx_mock: HTTPXMock):
     httpx_mock.add_response(text=f'"{OCCURRENCE_DOWNLOAD_KEY}"')
     sync_gbif.save_sync_state({"gbif_taxonomy": {"crawl_finished": CRAWL_TS}})
 
@@ -643,3 +699,37 @@ def test_sync_all_only_occurrences_stale(httpx_mock: HTTPXMock):
     assert state["gbif_taxonomy"]["crawl_finished"] == CRAWL_TS
     assert state["gbif_occurrences"]["crawl_finished"] == CRAWL_TS
     assert state["gbif_occurrences"]["download_key"] == OCCURRENCE_DOWNLOAD_KEY
+
+
+def _sync_all_with_exports(stale: list[bool]):
+    with patch("scripts.sync_gbif.served_crawl", return_value=CRAWL), \
+         patch("scripts.sync_gbif._is_stale_export", side_effect=stale), \
+         patch("scripts.sync_gbif.request_download", return_value="taxa") as taxa, \
+         patch("scripts.sync_gbif.request_occurrence_download", side_effect=[f"occ{i}" for i in range(len(stale))]) as occ, \
+         patch("scripts.sync_gbif.poll_until_ready", return_value=GBIF_META), \
+         patch("scripts.sync_gbif.download_zip") as download, \
+         patch("scripts.sync_gbif.extract"), \
+         patch("scripts.sync_gbif.check_species_list_roots"), \
+         patch("scripts.sync_gbif._cleanup_occurrences_dir"), \
+         patch("scripts.sync_gbif.time.sleep"):
+        try:
+            sync_gbif.sync_all()
+        finally:
+            requested = [c.args[0] for c in occ.call_args_list]
+            assert [c.args[0] for c in taxa.call_args_list] == requested
+            downloads = download.call_count
+    return requested, downloads
+
+
+def test_sync_all_requests_again_while_export_is_stale():
+    requested, downloads = _sync_all_with_exports([True, False])
+    assert requested[0] == SERVED_SINCE
+    assert requested[1] > SERVED_SINCE  # so that the stale export isn't reused
+    assert downloads == 2
+    assert sync_gbif.load_sync_state()["gbif_occurrences"]["download_key"] == "occ1"
+
+
+def test_sync_all_gives_up_on_stale_exports():
+    with pytest.raises(RuntimeError, match="still holds older data"):
+        _sync_all_with_exports([True] * sync_gbif._MAX_EXPORT_ATTEMPTS)
+    assert sync_gbif.load_sync_state() == {}
